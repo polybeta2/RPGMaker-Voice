@@ -1,0 +1,681 @@
+"""Chunked remote-loopback batch synthesis over Colab (`colab upload` + `colab exec` + `colab download`).
+
+Eliminates per-line HTTP tunnel overhead (Cloudflare 429s & single-threaded SSH proxy-mode bottlenecks)
+by driving Irodori-TTS-Server over 127.0.0.1 loopback inside the Colab GPU VM at full dynamic batch_size,
+running ffmpeg Ogg post-processing on Colab's multi-core CPU, and transferring compressed `.tar` chunks.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+import tarfile
+import tempfile
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+import httpx
+
+from rpgv.cloud.colab_ctl import _exec_with_retry, _run_colab
+from rpgv.config import COLAB_DIR
+from rpgv.db import ProjectDB
+
+
+def _parse_chunk_result(stdout: str, stderr: str = "") -> dict[str, Any]:
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("RPGV_CHUNK_RESULT="):
+            return json.loads(line.split("=", 1)[1])
+    err_tail = ("\n--- STDERR ---\n" + "\n".join(stderr.splitlines()[-20:])) if stderr.strip() else ""
+    raise RuntimeError(
+        "Failed to find RPGV_CHUNK_RESULT in Colab chunk output. Tail:\n"
+        + "\n".join(stdout.splitlines()[-25:])
+        + err_tail
+    )
+
+
+def _colab_xfer_retry(args: list[str], *, timeout: int = 180, retries: int = 5) -> None:
+    last_exc: Exception | None = None
+    for att in range(1, retries + 1):
+        try:
+            _run_colab(args, check=True, timeout=timeout)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if att < retries:
+                time.sleep(min(15.0, 2.5 * att))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _colab_ls_retry(session: str, remote_dir: str = "/tmp/tts_work", *, retries: int = 5) -> set[str]:
+    """Stateless HTTPS-REST directory listing on Colab VM (immune to Jupyter WebSocket drops)."""
+    last_exc: Exception | None = None
+    for att in range(1, retries + 1):
+        try:
+            res = _run_colab(["ls", "-s", session, remote_dir], capture=True, check=True, timeout=30)
+            names: set[str] = set()
+            for raw in (res.stdout or "").splitlines():
+                ln = raw.strip()
+                if not ln or ln.startswith("[colab]"):
+                    continue
+                names.add(ln.rstrip("/"))
+            return names
+        except Exception as exc:
+            last_exc = exc
+            if att < retries:
+                time.sleep(min(12.0, 2.0 * att))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _ensure_remote_chunk_daemon(session: str, td: Path) -> None:
+    """Upload remote_synth_chunk.py and launch it once as a background daemon on Colab.
+
+    After this 1-second spawn, all chunks run over 100% stateless HTTPS REST (upload/ls/download)
+    with ZERO `colab exec` / Jupyter WebSocket calls per chunk.
+    """
+    chunk_script = COLAB_DIR / "remote_synth_chunk.py"
+    _colab_xfer_retry(["upload", "-s", session, str(chunk_script), "/tmp/tts_work/remote_synth_chunk.py"], timeout=60)
+
+    launcher = td / "spawn_chunk_daemon.py"
+    launcher.write_text(
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "w = Path('/tmp/tts_work')\n"
+        "w.mkdir(parents=True, exist_ok=True)\n"
+        "subprocess.run(['pkill', '-f', 'remote_synth_chunk.py'], check=False)\n"
+        "time.sleep(0.5)\n"
+        "(w / 'worker_alive.json').unlink(missing_ok=True)\n"
+        "(w / 'chunk_go.json').unlink(missing_ok=True)\n"
+        "logf = (w / 'worker.log').open('wb')\n"
+        "subprocess.Popen([sys.executable, '/tmp/tts_work/remote_synth_chunk.py', '--daemon'], stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)\n"
+        "for _ in range(30):\n"
+        "    if (w / 'worker_alive.json').exists():\n"
+        "        print('RPGV_DAEMON_OK', flush=True)\n"
+        "        break\n"
+        "    time.sleep(0.3)\n"
+        "else:\n"
+        "    raise RuntimeError('remote_synth_chunk daemon failed to write worker_alive.json')\n",
+        encoding="utf-8",
+    )
+    _exec_with_retry(session, launcher, exec_timeout=35, wall_timeout=60, capture=True, max_retries=2)
+    launcher.unlink(missing_ok=True)
+
+
+def _fire_kernel_keepalive(session: str) -> None:
+    """Fire-and-forget 1-second Jupyter kernel touch so Colab's ~60-90m idle reaper never terminates
+    an active L4/A100/G4 whose work runs outside the kernel via our stateless REST daemon."""
+    def _ping() -> None:
+        try:
+            _run_colab(
+                ["exec", "-s", session, "--timeout", "15"],
+                input_text="_rpgv_keepalive = 1\n",
+                capture=True,
+                check=False,
+                timeout=25,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_ping, daemon=True).start()
+
+
+def _wait_remote_chunk_done(
+    session: str,
+    job_id: str,
+    td: Path,
+    *,
+    timeout_sec: int = 900,
+    poll_sec: float = 10.0,
+    progress_label: str = "",
+    on_live_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Poll /tmp/tts_work via stateless HTTPS REST until chunk_done_<job_id>.json appears, printing live 20s progress."""
+    done_name = f"chunk_done_{job_id}.json"
+    err_name = f"chunk_err_{job_id}.json"
+    deadline = time.monotonic() + max(120, int(timeout_sec))
+    consecutive_ls_err = 0
+    last_prog_fetch = 0.0
+    last_prog_key: tuple[int, int] | None = None
+
+    while time.monotonic() < deadline:
+        try:
+            entries = _colab_ls_retry(session, "/tmp/tts_work", retries=3)
+            consecutive_ls_err = 0
+        except Exception as exc:
+            consecutive_ls_err += 1
+            if consecutive_ls_err >= 5:
+                raise RuntimeError(f"Colab REST ls failed 5 consecutive times on '{session}': {exc}") from exc
+            time.sleep(poll_sec)
+            continue
+
+        if done_name in entries:
+            local_done = td / done_name
+            local_done.unlink(missing_ok=True)
+            _colab_xfer_retry(["download", "-s", session, f"/tmp/tts_work/{done_name}", str(local_done)], timeout=60)
+            data = json.loads(local_done.read_text(encoding="utf-8"))
+            local_done.unlink(missing_ok=True)
+            return data
+
+        if err_name in entries:
+            local_err = td / err_name
+            local_err.unlink(missing_ok=True)
+            _colab_xfer_retry(["download", "-s", session, f"/tmp/tts_work/{err_name}", str(local_err)], timeout=60)
+            err_data = json.loads(local_err.read_text(encoding="utf-8"))
+            local_err.unlink(missing_ok=True)
+            raise RuntimeError(f"Remote chunk daemon error on '{session}': {err_data.get('error', err_data)}")
+
+        # Pull tiny ~100B worker_progress.json every ~20s so local log always shows live synthesis progress!
+        now_m = time.monotonic()
+        if "worker_progress.json" in entries and (now_m - last_prog_fetch) >= 18.0:
+            last_prog_fetch = now_m
+            prog_local = td / "worker_progress.json"
+            try:
+                _run_colab(
+                    ["download", "-s", session, "/tmp/tts_work/worker_progress.json", str(prog_local)],
+                    capture=True,
+                    check=True,
+                    timeout=20,
+                )
+                p = json.loads(prog_local.read_text(encoding="utf-8"))
+                prog_local.unlink(missing_ok=True)
+                if str(p.get("job_id") or "") == job_id:
+                    done_n = int(p.get("done") or 0)
+                    tot_n = max(1, int(p.get("total") or 1))
+                    key = (done_n, int(p.get("elapsed_s") or 0))
+                    if key != last_prog_key:
+                        last_prog_key = key
+                        msg = (
+                            f"    [live {progress_label}] {done_n}/{tot_n} ({done_n * 100.0 / tot_n:.1f}%) "
+                            f"ok={p.get('ok', 0)} fail={p.get('fail', 0)} "
+                            f"rate={p.get('rate', 0)}/s elapsed={p.get('elapsed_s', 0)}s"
+                        )
+                        if on_live_progress:
+                            on_live_progress(msg)
+                        else:
+                            print(msg, flush=True)
+            except Exception:
+                pass
+
+        time.sleep(poll_sec)
+
+    raise TimeoutError(f"Timed out after {timeout_sec}s waiting for '{done_name}' on Colab session '{session}'.")
+
+
+_SESSION_CACHE_LOCK = threading.Lock()
+
+
+def _load_colab_session_endpoint(session: str) -> tuple[str, str] | None:
+    """Read Colab runtime proxy (url, token) from ~/.config/colab-cli/sessions.json for raw binary /files/ streaming."""
+    sess_file = Path.home() / ".config" / "colab-cli" / "sessions.json"
+    if not sess_file.exists():
+        return None
+    try:
+        data = json.loads(sess_file.read_text(encoding="utf-8"))
+        ent = data.get(session)
+        if isinstance(ent, dict) and ent.get("url") and ent.get("token"):
+            return str(ent["url"]).rstrip("/"), str(ent["token"])
+    except Exception:
+        pass
+    return None
+
+
+def _download_part_direct_or_cli(session: str, remote_name: str, dst: Path) -> Path:
+    """Stream a binary part directly from Jupyter `/files/` (zero Base64 +33% bloat, zero subprocess startup),
+    falling back to `colab download` if the direct endpoint is unavailable."""
+    remote_rel = f"tmp/tts_work/{remote_name}"
+    refreshed_once = False
+
+    for att in range(1, 5):
+        ep = _load_colab_session_endpoint(session)
+        if ep is None:
+            break
+        base_url, token = ep
+        url = f"{base_url}/files/{remote_rel}"
+        tmp_dst = dst.with_suffix(dst.suffix + ".dl")
+        try:
+            with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=45.0, write=15.0, pool=15.0), follow_redirects=True) as cli:
+                with cli.stream("GET", url, params={"authuser": "0", "colab-runtime-proxy-token": token}) as resp:
+                    if resp.status_code in (401, 403) and not refreshed_once:
+                        refreshed_once = True
+                        with _SESSION_CACHE_LOCK:
+                            _run_colab(["status", "-s", session], capture=True, check=False, timeout=20)
+                        continue
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+                    with tmp_dst.open("wb") as out_f:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if chunk:
+                                out_f.write(chunk)
+            if tmp_dst.exists() and tmp_dst.stat().st_size > 0:
+                tmp_dst.replace(dst)
+                return dst
+            raise RuntimeError("empty body")
+        except Exception:
+            tmp_dst.unlink(missing_ok=True)
+            if att < 4:
+                time.sleep(min(8.0, 1.5 * att))
+
+    # Fallback to standard colab CLI download
+    if dst.exists():
+        dst.unlink(missing_ok=True)
+    _colab_xfer_retry(
+        ["download", "-s", session, f"/tmp/tts_work/{remote_name}", str(dst)],
+        timeout=90,
+        retries=5,
+    )
+    return dst
+
+
+def _download_chunk_tar(
+    session: str,
+    summary: dict[str, Any],
+    td: Path,
+    local_tar: Path,
+) -> float:
+    """Download chunk_out.tar via 3 MB parallel raw binary `/files/` parts and return download elapsed seconds."""
+    if local_tar.exists():
+        local_tar.unlink(missing_ok=True)
+    t_dl = time.monotonic()
+    parts = [str(p) for p in (summary.get("parts") or []) if str(p)]
+    if not parts:
+        _colab_xfer_retry(["download", "-s", session, "/tmp/tts_work/chunk_out.tar", str(local_tar)], timeout=300)
+        return max(0.1, time.monotonic() - t_dl)
+
+    def _dl_part(pname: str) -> Path:
+        dst = td / pname
+        if dst.exists():
+            dst.unlink(missing_ok=True)
+        return _download_part_direct_or_cli(session, pname, dst)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(parts))) as ex:
+        part_files = list(ex.map(_dl_part, parts))
+
+    with local_tar.open("wb") as out_f:
+        for pf in part_files:
+            out_f.write(pf.read_bytes())
+            pf.unlink(missing_ok=True)
+
+    dl_s = max(0.1, time.monotonic() - t_dl)
+    kb = local_tar.stat().st_size // 1024
+    print(f"    [download] {len(parts)} parts ({kb} KB) via raw /files/ in {dl_s:.1f}s ({kb / dl_s:.0f} KB/s)", flush=True)
+    return dl_s
+
+
+def _download_and_extract_chunk(
+    session: str,
+    summary: dict[str, Any],
+    td: Path,
+    audio_root: Path,
+    job_id: str,
+) -> tuple[list[dict[str, Any]], float]:
+    """Download & atomically extract a completed chunk's Oggs (safe to run in background thread while GPU runs next chunk)."""
+    local_tar = td / f"chunk_out_{job_id}.tar"
+    dl_s = _download_chunk_tar(session, summary, td, local_tar)
+
+    chunk_results: list[dict[str, Any]] = []
+    with tarfile.open(local_tar, "r") as tf:
+        res_member = tf.extractfile("results.json")
+        if res_member is not None:
+            chunk_results = json.loads(res_member.read().decode("utf-8"))
+        for m in tf.getmembers():
+            if m.name == "results.json" or not m.isfile():
+                continue
+            rel = Path(m.name)
+            if rel.is_absolute() or ".." in rel.parts:
+                continue
+            dst = audio_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src_f = tf.extractfile(m)
+            if src_f is not None:
+                tmp_dst = dst.with_name(f"{dst.stem}.{session}.ogg.tmp")
+                tmp_dst.write_bytes(src_f.read())
+                tmp_dst.replace(dst)
+    local_tar.unlink(missing_ok=True)
+    return chunk_results, dl_s
+
+
+def _filter_still_pending(db: ProjectDB, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop any dedup_key already marked 'done' by a concurrent GPU worker."""
+    if not candidates:
+        return []
+    keys = [str(g["dedup_key"]) for g in candidates]
+    done_keys: set[str] = set()
+    # SQLite variable limit safety (batches of 500)
+    for i in range(0, len(keys), 500):
+        batch = keys[i : i + 500]
+        ph = ",".join("?" for _ in batch)
+        rows = db.conn.execute(
+            f"SELECT DISTINCT dedup_key FROM lines WHERE dedup_key IN ({ph}) AND status = 'done'",
+            batch,
+        ).fetchall()
+        for r in rows:
+            done_keys.add(str(r[0]))
+    if not done_keys:
+        return candidates
+    return [g for g in candidates if str(g["dedup_key"]) not in done_keys]
+
+
+def run_remote_chunked_synthesis(
+    db: ProjectDB,
+    workspace_dir: Path,
+    *,
+    session: str,
+    api_key: str,
+    tier_filter: str = "all",
+    scene_filter: str = "all",
+    require_locked_voice: bool = True,
+    limit: int | None = None,
+    chunk_size: int = 500,
+    concurrency: int = 24,
+    ffmpeg_workers: int = 8,
+    model_label: str = "v5-Small-MF",
+    gpu_label: str = "L4",
+    order: Literal["asc", "desc"] = "asc",
+    live_refresh: bool = True,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    on_first_chunk_done: Callable[[dict[str, Any]], None] | None = None,
+    on_chunk_done: Callable[[int, dict[str, Any]], None] | None = None,
+    stop_check: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Synthesize all pending groups in chunks directly on the Colab VM loopback, committing each chunk to SQLite.
+
+    Supports multi-GPU concurrency: a secondary GPU uses `order='desc'` to chew from the opposite end
+    of the queue while `live_refresh=True` filters out any `dedup_key` already finished by another worker.
+    """
+    groups = db.get_pending_synth_groups(
+        limit=limit,
+        tier_filter=tier_filter,
+        scene_filter=scene_filter,
+        require_locked_voice=require_locked_voice,
+    )
+    total = len(groups)
+    if total == 0:
+        return {"total": 0, "succeeded": 0, "failed": 0, "skipped_already_done": 0, "total_audio_ms": 0, "cancelled": False}
+
+    # Sort by (speaker_id, length_bucket) so each chunk touches minimal new speakers AND packs similar lengths into dynamic batches
+    groups.sort(
+        key=lambda g: (
+            str(g.get("speaker_id") or ""),
+            len(str(g.get("tts_text") or "")) // 16,
+            int(g.get("first_line_id") or 0),
+        ),
+        reverse=(order == "desc"),
+    )
+
+    speakers_map = {s["speaker_id"]: s for s in db.get_speakers(enabled_only=False)}
+    audio_root = workspace_dir / "audio"
+    audio_root.mkdir(parents=True, exist_ok=True)
+
+    run_id = db.start_run(phase="synth", model_name=model_label, gpu_type=f"{gpu_label}-loopback")
+    uploaded_speakers: set[str] = set()
+
+    succeeded = 0
+    failed = 0
+    completed = 0
+    skipped_done = 0
+    total_audio_ms = 0
+    cancelled = False
+    first_chunk_hook_fired = False
+    t_all = time.monotonic()
+
+    eff_chunk_size = max(1, int(chunk_size))
+    chunk_wait_timeout = max(720, eff_chunk_size * 2)
+
+    with tempfile.TemporaryDirectory(prefix="rpgv_rchunk_") as td_s:
+        td = Path(td_s)
+
+        # 0. Start stateless chunk worker daemon ONCE on the Colab VM (eliminates all per-chunk `colab exec` WebSockets!)
+        _ensure_remote_chunk_daemon(session, td)
+
+        # Double-buffered pipelining: download & extract chunk N in a background thread
+        # while Colab GPU immediately synthesizes chunk N+1 (eliminates GPU idle gap!).
+        bg_dl_pool = ThreadPoolExecutor(max_workers=1)
+        pending_dl: tuple[Future[tuple[list[dict[str, Any]], float]], dict[str, Any]] | None = None
+        last_keepalive = time.monotonic()
+
+        def _commit_completed_dl(
+            fut: Future[tuple[list[dict[str, Any]], float]],
+            meta: dict[str, Any],
+        ) -> None:
+            nonlocal succeeded, failed, completed, total_audio_ms, first_chunk_hook_fired
+            chunk_results, dl_s = fut.result()
+            ch_ok = 0
+            ch_fail = 0
+            ch_ms = 0
+            for db_att in range(1, 6):
+                try:
+                    with db.conn:
+                        for r in chunk_results:
+                            dk = r["dedup_key"]
+                            if r.get("ok"):
+                                dur_ms = int(r.get("duration_ms") or 0)
+                                db.conn.execute(
+                                    """
+                                    UPDATE lines
+                                    SET status = 'done',
+                                        audio_relpath = ?,
+                                        duration_ms = ?,
+                                        model_used = ?,
+                                        error_msg = NULL,
+                                        updated_at = datetime('now')
+                                    WHERE dedup_key = ?
+                                    """,
+                                    (r["relpath"], dur_ms, model_label, dk),
+                                )
+                                ch_ok += 1
+                                ch_ms += dur_ms
+                            else:
+                                db.conn.execute(
+                                    """
+                                    UPDATE lines
+                                    SET status = 'failed',
+                                        attempts = attempts + 1,
+                                        error_msg = ?,
+                                        updated_at = datetime('now')
+                                    WHERE dedup_key = ? AND status != 'done'
+                                    """,
+                                    (str(r.get("error") or "remote_failed")[:500], dk),
+                                )
+                                ch_fail += 1
+                        db.bump_rev(commit=False)
+                    break
+                except sqlite3.OperationalError as db_exc:
+                    if "locked" in str(db_exc).lower() and db_att < 5:
+                        ch_ok = ch_fail = ch_ms = 0
+                        time.sleep(1.5 * db_att)
+                        continue
+                    raise
+
+            succeeded += ch_ok
+            failed += ch_fail
+            completed += len(chunk_results)
+            total_audio_ms += ch_ms
+
+            summary = meta["summary"]
+            gpu_s = max(0.1, float(summary.get("elapsed_s") or meta["gpu_wall"]))
+            overall_elapsed = max(0.1, time.monotonic() - t_all)
+            overall_rate = completed / overall_elapsed
+            remaining_est = max(0, total - completed - skipped_done)
+            eta_hr = remaining_est / max(overall_rate, 0.01) / 3600.0
+            skip_note = f" skip_done={skipped_done}" if skipped_done else ""
+            msg = (
+                f"[{gpu_label}/{order}] chunk {meta['chunk_idx']}/{total_chunks_est} | ok={ch_ok} fail={ch_fail} "
+                f"voices+={meta['voices_sent']}{skip_note} | gpu={summary.get('rate', 0)}/s "
+                f"dl={dl_s:.1f}s(pipe) overall={overall_rate:.2f}/s "
+                f"ETA={eta_hr:.2f}h ({summary.get('tar_kb', 0)} KB)"
+            )
+            if on_progress:
+                on_progress(completed + skipped_done, total, msg)
+
+            chunk_meta = {
+                "chunk_idx": meta["chunk_idx"],
+                "ok": ch_ok,
+                "fail": ch_fail,
+                "gpu_rate": summary.get("rate", 0),
+                "wall_rate": round(len(chunk_results) / gpu_s, 2),
+                "session": session,
+                "gpu": gpu_label,
+            }
+            if not first_chunk_hook_fired and ch_ok > 0 and on_first_chunk_done:
+                first_chunk_hook_fired = True
+                on_first_chunk_done(chunk_meta)
+            if on_chunk_done:
+                on_chunk_done(meta["chunk_idx"], chunk_meta)
+
+        cursor = 0
+        chunk_idx = 0
+        total_chunks_est = (total + eff_chunk_size - 1) // eff_chunk_size
+
+        try:
+            while cursor < total:
+                if stop_check and stop_check():
+                    cancelled = True
+                    break
+
+                # If previous background download already finished, commit it right away so DB stays fresh
+                if pending_dl is not None and pending_dl[0].done():
+                    _commit_completed_dl(pending_dl[0], pending_dl[1])
+                    pending_dl = None
+
+                # Fill up to `eff_chunk_size` live pending items (skipping anything another GPU already completed)
+                chunk: list[dict[str, Any]] = []
+                while cursor < total and len(chunk) < eff_chunk_size:
+                    need = eff_chunk_size - len(chunk)
+                    batch_raw = groups[cursor : cursor + need]
+                    cursor += len(batch_raw)
+                    if live_refresh:
+                        batch_live = _filter_still_pending(db, batch_raw)
+                        skipped_done += len(batch_raw) - len(batch_live)
+                        chunk.extend(batch_live)
+                    else:
+                        chunk.extend(batch_raw)
+
+                if not chunk:
+                    break
+
+                chunk_idx += 1
+
+                # 1. Pack & upload only newly needed reference WAVs for this chunk
+                new_sids = sorted({
+                    str(g["speaker_id"])
+                    for g in chunk
+                    if g.get("speaker_id") and str(g["speaker_id"]) not in uploaded_speakers
+                })
+                wavs_to_send: list[tuple[str, Path]] = []
+                for sid in new_sids:
+                    sp = speakers_map.get(sid)
+                    if sp and sp.get("ref_audio_path"):
+                        rf = workspace_dir / sp["ref_audio_path"]
+                        if rf.exists():
+                            wavs_to_send.append((sid, rf))
+
+                if wavs_to_send:
+                    vtar = td / "voices_delta.tar"
+                    with tarfile.open(vtar, "w") as tf:
+                        for sid, rf in wavs_to_send:
+                            tf.add(rf, arcname=f"{sid}.wav")
+                    _colab_xfer_retry(["upload", "-s", session, str(vtar), "/tmp/tts_work/voices_delta.tar"], timeout=180)
+                    vtar.unlink(missing_ok=True)
+                    for sid, _ in wavs_to_send:
+                        uploaded_speakers.add(sid)
+
+                # 2. Build & upload chunk_in.json
+                items_payload: list[dict[str, Any]] = []
+                for g in chunk:
+                    sid = str(g.get("speaker_id") or "narrator")
+                    sp = speakers_map.get(sid) or {}
+                    has_voice = sid in uploaded_speakers
+                    items_payload.append(
+                        {
+                            "dedup_key": g["dedup_key"],
+                            "speaker_id": sid,
+                            "tts_text": g["tts_text"],
+                            "style_caption": g.get("style_caption") or "",
+                            "voice": sid if has_voice else "none",
+                            "voice_caption": "" if has_voice else (sp.get("voice_caption") or ""),
+                        }
+                    )
+                cin = td / "chunk_in.json"
+                cin.write_text(
+                    json.dumps(
+                        {
+                            "api_key": api_key,
+                            "concurrency": concurrency,
+                            "ffmpeg_workers": ffmpeg_workers,
+                            "max_retries": 2,
+                            "items": items_payload,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                _colab_xfer_retry(["upload", "-s", session, str(cin), "/tmp/tts_work/chunk_in.json"], timeout=120)
+
+                # 3. Trigger stateless background daemon via chunk_go.json (GPU starts immediately!)
+                t_ch = time.monotonic()
+                if (t_ch - last_keepalive) >= 720.0:
+                    last_keepalive = t_ch
+                    _fire_kernel_keepalive(session)
+                job_id = f"c{chunk_idx}_{secrets.token_hex(4)}"
+                cgo = td / "chunk_go.json"
+                cgo.write_text(json.dumps({"job_id": job_id}), encoding="utf-8")
+                _colab_xfer_retry(["upload", "-s", session, str(cgo), "/tmp/tts_work/chunk_go.json"], timeout=60)
+
+                # 4. While GPU synthesizes THIS chunk on Colab, finish & commit PREVIOUS chunk's background download!
+                if pending_dl is not None:
+                    _commit_completed_dl(pending_dl[0], pending_dl[1])
+                    pending_dl = None
+
+                # 5. Wait for THIS chunk to finish on Colab (polling lightweight REST + 20s live progress)
+                summary = _wait_remote_chunk_done(
+                    session,
+                    job_id,
+                    td,
+                    timeout_sec=chunk_wait_timeout,
+                    poll_sec=10.0,
+                    progress_label=f"{gpu_label}/{order} chunk {chunk_idx}/{total_chunks_est}",
+                )
+                gpu_wall = max(0.1, time.monotonic() - t_ch)
+
+                # 6. Queue THIS chunk's download+extract in background thread so next loop iteration feeds GPU immediately!
+                dl_fut = bg_dl_pool.submit(_download_and_extract_chunk, session, summary, td, audio_root, job_id)
+                pending_dl = (
+                    dl_fut,
+                    {
+                        "chunk_idx": chunk_idx,
+                        "summary": summary,
+                        "voices_sent": len(wavs_to_send),
+                        "gpu_wall": gpu_wall,
+                    },
+                )
+        finally:
+            # Always drain & commit the final in-flight background download before returning
+            if pending_dl is not None:
+                try:
+                    _commit_completed_dl(pending_dl[0], pending_dl[1])
+                except Exception:
+                    pass
+                pending_dl = None
+            bg_dl_pool.shutdown(wait=True)
+
+    db.finish_run(
+        run_id,
+        succeeded=succeeded,
+        failed=failed,
+        total_audio_ms=total_audio_ms,
+        notes=f"remote_chunked, tier={tier_filter}, scene={scene_filter}, order={order}, chunk_size={eff_chunk_size}, gpu={gpu_label}",
+    )
+    return {
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped_already_done": skipped_done,
+        "total_audio_ms": total_audio_ms,
+        "cancelled": cancelled,
+    }

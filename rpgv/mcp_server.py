@@ -1,0 +1,685 @@
+"""Lightweight full-capability stdio MCP server (`rpgv mcp`) for RPGMaker-Voice."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from rpgv.ai.analyzer import analyze_speakers_with_llm
+from rpgv.ai.dossier import (
+    apply_character_analyses,
+    export_character_dossier,
+    pre_screen_minor_speakers,
+    select_diverse_samples,
+)
+from rpgv.ai.provider import LLMClient, load_llm_config
+from rpgv.ai.scripter import script_lines_with_llm
+from rpgv.assets.portraits import extract_workspace_assets
+from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
+from rpgv.cloud.tts_client import IrodoriTTSClient, run_batch_synthesis, run_cast_generation
+from rpgv.config import (
+    TEMPLATES_DIR,
+    TOOLS_DIR,
+    WORKSPACES_DIR,
+    WorkspaceConfig,
+    save_workspace_config,
+    slugify,
+)
+from rpgv.db import ProjectDB
+from rpgv.detect import decrypt_if_needed, detect_game
+from rpgv.extract.mv_mz import extract_mv_mz
+from rpgv.extract.rgss import extract_rgss
+from rpgv.inject.mv_mz_inject import inject_mv_mz, uninstall_mv_mz
+from rpgv.inject.vxace_inject import inject_vxace, uninstall_vxace
+from rpgv.pipeline import (
+    get_speaker_candidates,
+    get_workspace_overview,
+    list_workspaces,
+    lock_custom_ref_audio,
+    lock_speaker_candidate,
+    open_workspace,
+    parse_speaker_row,
+    prepare_ready_from_jp,
+)
+from rpgv.script.chunks import export_ai_chunks, import_ai_chunks
+from rpgv.script.jp_resolver import resolve_japanese
+from rpgv.script.speaker import assign_speakers_in_db, build_cast_file, sync_cast_file_to_db
+
+_MCP_INSTRUCTIONS = (
+    "MANDATORY BEFORE FIRST USE: Read the project's GEMINI.md / operational SOP before calling any tool in this server. "
+    "At the start of a voice-acting workflow, ALWAYS ask the user whether they want to launch the local "
+    "visual Web Studio (`rpgv ui` at http://127.0.0.1:8765), which stays live-synced with all MCP edits "
+    "for portrait inspection, character curation, and audio auditioning. "
+    "Follow all hard invariants: zero R18 data on Google Drive, never mutate original game maps/events, "
+    "validate all Irodori-TTS v5 tags, and always stop Colab GPU billing after casting/synthesis."
+)
+
+mcp = FastMCP("rpgmaker-voice", instructions=_MCP_INSTRUCTIONS)
+
+
+def _dump(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _open(slug: str) -> tuple[Path, WorkspaceConfig, ProjectDB]:
+    return open_workspace(slug, WORKSPACES_DIR)
+
+
+@mcp.tool()
+def workspace_manage(
+    action: str,
+    slug: str = "",
+    game_dir: str = "",
+    jp_source: str = "",
+    mtool_json: str = "",
+    include_troops: bool = False,
+    narrator: bool = False,
+) -> str:
+    """Manage RPGMaker-Voice workspaces (Stage 1).
+
+    IMPORTANT: Before first use in a session, read the `rpgmaker-voice` skill
+    (SKILL.md) and ask the user whether to launch the visual Web Studio (`rpgv ui`).
+
+    Actions:
+      - list: List all workspaces with summary counts.
+      - status: Return full overview, stage readiness, and L4 cost estimate for `slug`.
+      - init: Detect RPG Maker engine at `game_dir`, decrypt if needed, and create workspace.
+      - extract: Extract dialogue blocks + Show Picture 231 hints, assign speakers, resolve JP, and extract portraits.
+      - refresh_assets: Re-crop 4x2 character faces and rank Show Picture portraits for `slug`.
+    """
+    act = action.strip().lower()
+    if act == "list":
+        return _dump({"workspaces": list_workspaces(WORKSPACES_DIR)})
+
+    if act == "status":
+        if not slug:
+            return _dump({"error": "slug is required for status"})
+        return _dump(get_workspace_overview(slug, WORKSPACES_DIR))
+
+    if act == "init":
+        if not game_dir:
+            return _dump({"error": "game_dir is required for init"})
+        det = detect_game(Path(game_dir))
+        ws_slug = slug.strip() or slugify(Path(game_dir).name)
+        ws = WORKSPACES_DIR / ws_slug
+        ws.mkdir(parents=True, exist_ok=True)
+        decrypted_dir = ws / "decrypted"
+        data_dir = decrypt_if_needed(det, decrypted_dir, TOOLS_DIR)
+        resolved_mtool = mtool_json or (str(det.mtool_json) if det.mtool_json else "")
+        cfg = WorkspaceConfig(
+            slug=ws_slug,
+            game_dir=str(det.root_dir),
+            engine=det.engine,
+            data_dir=str(data_dir),
+            audio_dir=str(det.audio_dir or ""),
+            decrypted_dir=str(decrypted_dir) if det.encrypted and det.data_dir is None else "",
+            jp_source_dir=jp_source,
+            mtool_json=resolved_mtool,
+            narrator_enabled=narrator,
+        )
+        save_workspace_config(cfg, ws / "workspace.json")
+        with ProjectDB(ws / "project.db") as db:
+            db.init_schema()
+        return _dump({"ok": True, "slug": ws_slug, "config": cfg.model_dump()})
+
+    if act == "extract":
+        if not slug:
+            return _dump({"error": "slug is required for extract"})
+        ws, cfg, db = _open(slug)
+        try:
+            data_dir = Path(cfg.data_dir)
+            lines, actors = (
+                extract_mv_mz(
+                    data_dir,
+                    include_troops=include_troops,
+                    actor_overrides=cfg.actor_name_overrides,
+                    extra_skip_patterns=cfg.skip_patterns,
+                )
+                if cfg.engine in ("mv", "mz")
+                else extract_rgss(
+                    data_dir,
+                    include_troops=include_troops,
+                    actor_overrides=cfg.actor_name_overrides,
+                    extra_skip_patterns=cfg.skip_patterns,
+                )
+            )
+            rows = [
+                {
+                    "loc_key": ln.loc_key,
+                    "source_file": ln.source_file,
+                    "map_id": ln.map_id,
+                    "event_id": ln.event_id,
+                    "page_index": ln.page_index,
+                    "cmd_index": ln.cmd_index,
+                    "face_name": ln.face_name,
+                    "face_index": ln.face_index,
+                    "picture_name": ln.picture_name,
+                    "raw_speaker": ln.raw_speaker,
+                    "raw_text": ln.raw_text,
+                    "clean_text": ln.clean_text,
+                    "text_hash": ln.text_hash,
+                    "status": "skipped" if ln.skip_reason else "pending",
+                    "skip_reason": ln.skip_reason,
+                }
+                for ln in lines
+            ]
+            db.insert_lines(rows)
+            spk_stats = assign_speakers_in_db(db, narrator_enabled=cfg.narrator_enabled)
+
+            jp_mirror = None
+            if cfg.jp_source_dir and Path(cfg.jp_source_dir).exists():
+                jp_det = detect_game(Path(cfg.jp_source_dir))
+                if jp_det.data_dir:
+                    jp_lines, _ = (
+                        extract_mv_mz(jp_det.data_dir)
+                        if jp_det.engine in ("mv", "mz")
+                        else extract_rgss(jp_det.data_dir)
+                    )
+                    jp_mirror = {ln.loc_key: ln for ln in jp_lines}
+            mtool_path = Path(cfg.mtool_json) if cfg.mtool_json else None
+            jp_stats = resolve_japanese(db, mtool_json=mtool_path, jp_mirror_lines=jp_mirror)
+            asset_stats = extract_workspace_assets(cfg, db, ws)
+            build_cast_file(db, ws / "cast" / "cast.json")
+            return _dump({
+                "ok": True,
+                "blocks": len(rows),
+                "actors": len(actors),
+                "speakers": spk_stats["speakers"],
+                "jp_resolution": jp_stats,
+                "assets": asset_stats,
+                "data_rev": db.get_data_rev(),
+            })
+        finally:
+            db.close()
+
+    if act == "refresh_assets":
+        if not slug:
+            return _dump({"error": "slug is required for refresh_assets"})
+        ws, cfg, db = _open(slug)
+        try:
+            stats = extract_workspace_assets(cfg, db, ws)
+            return _dump({"ok": True, "assets": stats, "data_rev": db.get_data_rev()})
+        finally:
+            db.close()
+
+    return _dump({"error": f"Unknown action '{action}'. Expected list|status|init|extract|refresh_assets."})
+
+
+@mcp.tool()
+def speaker_inspect(
+    slug: str,
+    speaker_id: str = "",
+    tier: str = "",
+    enabled_only: bool = False,
+    analysis_status: str = "",
+    min_lines: int = 0,
+    search: str = "",
+    limit: int = 100,
+) -> str:
+    """Inspect speakers for a workspace (Stages 2-4).
+
+    IMPORTANT: Follow the `rpgmaker-voice` skill workflow (read SKILL.md first; ask user if they want Web Studio open).
+
+    When `speaker_id` is provided, returns the speaker's full profile, ABSOLUTE file paths
+    of cropped face & candidate portraits (which multimodal Agents can view via read_file),
+    up to 15 diverse sample dialogue lines, and generated candidate audio paths.
+    Otherwise returns a filtered list of speakers.
+    """
+    ws, _, db = _open(slug)
+    try:
+        if speaker_id:
+            row = db.get_speaker(speaker_id)
+            if not row:
+                return _dump({"error": f"Speaker '{speaker_id}' not found"})
+            sp = parse_speaker_row(row, ws)
+            abs_portraits = [str((ws / rel).resolve()) for rel in sp["portraits"] if (ws / rel).exists()]
+            abs_candidates = [
+                {**c, "abs_path": str((ws / c["relpath"]).resolve())} for c in sp["candidates"]
+            ]
+            samples = select_diverse_samples(db, speaker_id, limit=15)
+            return _dump({
+                "speaker": sp,
+                "image_abs_paths": abs_portraits,
+                "candidates_abs": abs_candidates,
+                "sample_lines": samples,
+            })
+
+        rows = db.get_speakers(enabled_only=enabled_only)
+        out: list[dict[str, Any]] = []
+        q = search.strip().lower()
+        for r in rows:
+            sp = parse_speaker_row(r, ws)
+            if tier and sp["role_tier"] != tier:
+                continue
+            if analysis_status and sp["analysis_status"] != analysis_status:
+                continue
+            if min_lines > 0 and sp["line_count"] < min_lines:
+                continue
+            if q:
+                hay = f"{sp['speaker_id']} {sp['display_name']} {sp['persona_summary']} {' '.join(sp['aliases'])}".lower()
+                if q not in hay:
+                    continue
+            out.append(sp)
+            if len(out) >= max(1, min(limit, 500)):
+                break
+        return _dump({"total_returned": len(out), "speakers": out})
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def speaker_update(
+    slug: str,
+    updates: list[dict[str, Any]] | None = None,
+    bulk_action: dict[str, Any] | None = None,
+    merge_from: list[str] | None = None,
+    merge_into: str = "",
+) -> str:
+    """Batch-update speakers, apply bulk enable/disable rules, or merge duplicate speakers.
+
+    Syncs immediately to project.db + cast/cast.json and bumps `data_rev` so Web Studio refreshes live.
+    `updates`: list of dicts with `speaker_id` and any of: `enabled`, `display_name`, `role_tier`,
+      `persona_summary`, `ai_reason`, `voice_caption`, `sample_text`, `portrait_path`, `analysis_status`.
+    `bulk_action`: optional dict `{"action": "disable_below_lines"|"disable_by_tier"|"enable_tiers_only"|"enable_all"|"disable_all"|"pre_screen_minor", "min_lines": 5, "tiers": [...]}`.
+    `merge_from` + `merge_into`: merge duplicate speaker IDs into `merge_into`.
+    """
+    ws, _, db = _open(slug)
+    try:
+        result: dict[str, Any] = {"ok": True, "updated": 0, "bulk_affected": 0, "merged": None, "errors": []}
+        if merge_from and merge_into:
+            result["merged"] = db.merge_speakers(merge_from, merge_into)
+
+        if updates:
+            for idx, item in enumerate(updates):
+                sid = str(item.get("speaker_id") or "").strip()
+                if not sid or not db.get_speaker(sid):
+                    result["errors"].append(f"updates[{idx}]: unknown speaker_id '{sid}'")
+                    continue
+                if "recommended_enabled" in item and "enabled" not in item:
+                    item = {**item, "enabled": bool(item["recommended_enabled"])}
+                kwargs: dict[str, Any] = {}
+                for f in (
+                    "display_name",
+                    "role_tier",
+                    "persona_summary",
+                    "ai_reason",
+                    "portrait_path",
+                    "analysis_status",
+                    "voice_caption",
+                    "sample_text",
+                ):
+                    if f in item and item[f] is not None:
+                        val = str(item[f])
+                        if f == "voice_caption":
+                            val = val[:200]
+                        kwargs[f] = val
+                if "enabled" in item and item["enabled"] is not None:
+                    kwargs["enabled"] = bool(item["enabled"])
+                if "voice_caption" in kwargs or "persona_summary" in kwargs or "role_tier" in kwargs:
+                    kwargs.setdefault("analysis_status", "done")
+                db.update_speaker_cast(sid, **kwargs)
+                result["updated"] += 1
+
+        if bulk_action:
+            act = str(bulk_action.get("action") or "").strip()
+            if act == "pre_screen_minor":
+                pre = pre_screen_minor_speakers(
+                    db,
+                    min_lines=int(bulk_action.get("min_lines", 5)),
+                    only_unanalyzed=bool(bulk_action.get("only_unanalyzed", True)),
+                )
+                result["bulk_affected"] = pre["pre_screened"]
+            elif act:
+                result["bulk_affected"] = db.bulk_update_speakers(
+                    act,
+                    min_lines=int(bulk_action.get("min_lines", 5)),
+                    tiers=bulk_action.get("tiers"),
+                    speaker_ids=bulk_action.get("speaker_ids"),
+                )
+
+        build_cast_file(db, ws / "cast" / "cast.json")
+        result["data_rev"] = db.get_data_rev()
+        return _dump(result)
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def dossier_export(
+    slug: str,
+    only_unanalyzed: bool = False,
+    min_lines: int = 1,
+    pre_screen_minor: bool = False,
+) -> str:
+    """Export structured character dossier (profiles/dossier.json) with portrait paths and diverse sample lines."""
+    ws, _, db = _open(slug)
+    try:
+        pre = (
+            pre_screen_minor_speakers(db, min_lines=max(2, min_lines), only_unanalyzed=only_unanalyzed)
+            if pre_screen_minor
+            else {"pre_screened": 0}
+        )
+        res = export_character_dossier(db, ws, only_unanalyzed=only_unanalyzed, min_lines=min_lines)
+        return _dump({
+            "ok": True,
+            "dossier_path": res["dossier_path"],
+            "speaker_count": res["count"],
+            "pre_screened_minor": pre["pre_screened"],
+            "data_rev": db.get_data_rev(),
+        })
+    finally:
+        db.close()
+
+
+@mcp.tool()
+async def ai_analyze_speakers(
+    slug: str,
+    speaker_ids: list[str] | None = None,
+    only_unanalyzed: bool = True,
+    min_lines: int = 1,
+    with_images: bool = True,
+    pre_screen_minor: bool = True,
+) -> str:
+    """Run configured external LLM/VLM API to analyze characters' dialogue & portraits and write results to DB."""
+    llm_cfg = load_llm_config()
+    if not llm_cfg.api_key and "localhost" not in llm_cfg.base_url and "127.0.0.1" not in llm_cfg.base_url:
+        return _dump({
+            "error": "No LLM API key configured in .env. Use speaker_inspect + read_file + speaker_update directly, or configure API settings in Web Studio."
+        })
+    ws, _, db = _open(slug)
+    try:
+        async with LLMClient(llm_cfg) as client:
+            res = await analyze_speakers_with_llm(
+                db,
+                ws,
+                client,
+                speaker_ids=speaker_ids,
+                only_unanalyzed=only_unanalyzed,
+                min_lines=min_lines,
+                with_images=with_images,
+                pre_screen_minor=pre_screen_minor,
+            )
+        return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def lines_query(
+    slug: str,
+    speaker_id: str = "",
+    status: str = "",
+    missing_jp: bool = False,
+    enabled_only: bool = False,
+    source_file: str = "",
+    search: str = "",
+    offset: int = 0,
+    limit: int = 50,
+    with_context: bool = False,
+) -> str:
+    """Query dialogue lines with pagination, filtering, and optional 2-line surrounding context."""
+    _, _, db = _open(slug)
+    try:
+        res = db.query_lines(
+            speaker_id=speaker_id or None,
+            status=status or None,
+            missing_jp=missing_jp,
+            enabled_only=enabled_only,
+            source_file=source_file or None,
+            search=search or None,
+            offset=offset,
+            limit=limit,
+            with_context=with_context,
+        )
+        return _dump(res)
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def lines_update(
+    slug: str,
+    action: str,
+    updates: list[dict[str, Any]] | None = None,
+    speaker: str = "",
+    chunk_size: int = 60,
+    only_missing_jp: bool = False,
+) -> str:
+    """Update or prepare dialogue lines (Stage 5).
+
+    Actions:
+      - patch: Batch-update `jp_text`, `style_caption`, `tts_text`, `speaker_id`, `status` (strictly validates Irodori v5 tags).
+      - mark_ready_from_jp: Mark enabled speakers' existing Japanese lines as `prepared` (0 LLM cost).
+      - export_chunks: Export JSONL chunks to workspaces/<slug>/chunks/in/.
+      - import_chunks: Validate and import JSONL chunks from workspaces/<slug>/chunks/out/.
+    """
+    ws, _, db = _open(slug)
+    try:
+        act = action.strip().lower()
+        if act == "patch":
+            res = db.patch_lines(updates or [])
+            return _dump({"ok": res["errors"] == 0, **res, "data_rev": db.get_data_rev()})
+        if act == "mark_ready_from_jp":
+            res = prepare_ready_from_jp(db, speaker_filter=speaker or None)
+            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+        if act == "export_chunks":
+            out_dir = ws / "chunks" / "in"
+            files = export_ai_chunks(
+                db,
+                out_dir,
+                chunk_size=chunk_size,
+                only_missing_jp=only_missing_jp,
+                speaker_filter=speaker or None,
+            )
+            return _dump({"ok": True, "files": [str(p) for p in files]})
+        if act == "import_chunks":
+            res = import_ai_chunks(db, ws / "chunks" / "out")
+            db.bump_rev()
+            build_cast_file(db, ws / "cast" / "cast.json")
+            return _dump({"ok": res["errors"] == 0, **res, "data_rev": db.get_data_rev()})
+        return _dump({"error": f"Unknown action '{action}'"})
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def cloud_control(
+    action: str,
+    mode: str = "synth",
+    gpu: str = "L4",
+    max_batch: int = 12,
+    reuse: bool = False,
+    use_drive: bool = False,
+    session: str = "rpgvoice-gpu",
+) -> str:
+    """Manage Google Colab GPU Irodori-TTS-Server sessions (status | start | stop).
+    Follow `rpgmaker-voice` skill invariants: ALWAYS stop GPU billing immediately when done.
+    """
+    act = action.strip().lower()
+    if act == "status":
+        st = load_cloud_state()
+        return _dump({"active": st is not None, "state": st.model_dump() if st else None})
+    if act == "start":
+        if mode not in ("cast", "synth", "full"):
+            return _dump({"error": "mode must be cast, synth, or full"})
+        st = start_gpu_server(
+            mode=mode,  # type: ignore[arg-type]
+            gpu=gpu,
+            session=session,
+            max_batch_size=max_batch,
+            reuse_session=reuse,
+            use_drive=use_drive,
+        )
+        return _dump({"ok": True, "state": st.model_dump()})
+    if act == "stop":
+        stop_gpu_server(session=session or None)
+        return _dump({"ok": True, "stopped": True})
+    return _dump({"error": f"Unknown action '{action}'. Expected status|start|stop."})
+
+
+@mcp.tool()
+async def cast_manage(
+    slug: str,
+    action: str,
+    speaker_id: str = "",
+    candidates: int = 2,
+    candidate_index: int = 1,
+    ref_wav_path: str = "",
+    force: bool = False,
+    auto_lock: bool = False,
+) -> str:
+    """Generate, list, or lock character voice candidates (Stage 4).
+
+    Actions:
+      - list_candidates: Return generated candidate WAVs for `speaker_id` (or all enabled speakers).
+      - generate: Generate candidates on active Colab cast server.
+      - lock: Lock `candidate_index` (or custom `ref_wav_path`) as canonical cast/<speaker_id>.wav.
+    """
+    ws, _, db = _open(slug)
+    try:
+        act = action.strip().lower()
+        if act == "list_candidates":
+            if speaker_id:
+                cands = get_speaker_candidates(ws, speaker_id)
+                return _dump({"speaker_id": speaker_id, "candidates": cands})
+            out = {
+                sp["speaker_id"]: get_speaker_candidates(ws, sp["speaker_id"])
+                for sp in db.get_speakers(enabled_only=True)
+            }
+            return _dump({"candidates_by_speaker": out})
+
+        if act == "lock":
+            if not speaker_id:
+                return _dump({"error": "speaker_id is required for lock"})
+            if ref_wav_path:
+                res = lock_custom_ref_audio(ws, db, speaker_id, Path(ref_wav_path))
+            else:
+                res = lock_speaker_candidate(ws, db, speaker_id, candidate_index)
+            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+
+        if act == "generate":
+            st = load_cloud_state()
+            if not st:
+                return _dump({"error": "No active cloud TTS server. Call cloud_control(action='start', mode='cast') first."})
+            cast_path = ws / "cast" / "cast.json"
+            build_cast_file(db, cast_path)
+            async with IrodoriTTSClient(st.url, st.api_key) as client:
+                res = await run_cast_generation(
+                    client,
+                    cast_path,
+                    ws,
+                    candidates=candidates,
+                    speaker_filter=speaker_id or None,
+                    auto_lock_first=auto_lock,
+                    force=force,
+                )
+            sync_cast_file_to_db(db, cast_path)
+            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+
+        return _dump({"error": f"Unknown action '{action}'. Expected list_candidates|generate|lock."})
+    finally:
+        db.close()
+
+
+@mcp.tool()
+async def synth_run(
+    slug: str,
+    dry_run: bool = False,
+    limit: int = 0,
+    speaker: str = "",
+    file_filter: str = "",
+    concurrency: int = 24,
+    response_format: str = "flac",
+    m4a: bool = False,
+    auto_stop_cloud: bool = True,
+) -> str:
+    """Run batch synthesis for prepared lines of enabled speakers (Stage 5) with try/finally Colab auto-stop.
+    Read `rpgmaker-voice` skill first and confirm user approved cast/audition before full synthesis.
+    """
+    st = None if dry_run else load_cloud_state()
+    if not dry_run and not st:
+        return _dump({"error": "No active cloud server. Call cloud_control(action='start', mode='synth') or set dry_run=True."})
+
+    ws, _, db = _open(slug)
+    try:
+        if (ws / "cast" / "cast.json").exists():
+            sync_cast_file_to_db(db, ws / "cast" / "cast.json")
+        if dry_run:
+            res = await run_batch_synthesis(
+                db,
+                ws,
+                client=None,
+                dry_run=True,
+                concurrency=concurrency,
+                limit=limit if limit > 0 else None,
+                speaker_filter=speaker or None,
+                file_filter=file_filter or None,
+                also_m4a=m4a,
+            )
+            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+        assert st is not None
+        async with IrodoriTTSClient(st.url, st.api_key) as client:
+            res = await run_batch_synthesis(
+                db,
+                ws,
+                client=client,
+                dry_run=False,
+                concurrency=concurrency,
+                response_format=response_format,
+                limit=limit if limit > 0 else None,
+                speaker_filter=speaker or None,
+                file_filter=file_filter or None,
+                also_m4a=m4a,
+                model_label=st.checkpoint or st.mode,
+                gpu_label=st.gpu,
+            )
+        return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+    finally:
+        db.close()
+        if not dry_run and auto_stop_cloud:
+            try:
+                await asyncio.to_thread(stop_gpu_server)
+            except Exception:
+                pass
+
+
+@mcp.tool()
+def game_inject(slug: str, action: str = "inject") -> str:
+    """Non-destructively inject voice pack + player plugin into game dir, or cleanly uninstall and restore backups."""
+    ws, cfg, db = _open(slug)
+    try:
+        act = action.strip().lower()
+        if act == "inject":
+            if cfg.engine in ("mv", "mz"):
+                res = inject_mv_mz(cfg, db, ws, TEMPLATES_DIR)
+            elif cfg.engine == "vxace":
+                res = inject_vxace(cfg, db, ws, TEMPLATES_DIR)
+            else:
+                return _dump({"error": f"Injector not implemented for engine '{cfg.engine}'"})
+            db.bump_rev()
+            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+        if act == "uninstall":
+            if cfg.engine in ("mv", "mz"):
+                res = uninstall_mv_mz(cfg)
+            elif cfg.engine == "vxace":
+                res = uninstall_vxace(cfg)
+            else:
+                return _dump({"error": f"Uninstaller not implemented for engine '{cfg.engine}'"})
+            db.bump_rev()
+            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+        return _dump({"error": f"Unknown action '{action}'. Expected inject|uninstall."})
+    finally:
+        db.close()
+
+
+def run_mcp_server() -> None:
+    """Start the FastMCP server over stdio transport."""
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    run_mcp_server()

@@ -1,0 +1,142 @@
+# GEMINI.md — RPGMaker-Voice
+
+Project-level engineering guide for AI agents maintaining, extending, or operating **RPGMaker-Voice** — a reusable 5-stage AI voice-acting studio, CLI, and MCP server for RPG Maker games (XP / VX / VX Ace / MV / MZ) powered by **Aratako/Irodori-TTS v5-Small + v5-Small-MF**, supporting **BOTH Local NVIDIA GPUs (12GB+ VRAM / self-hosted LAN/Docker)** and **Google Colab GPUs (L4 / A100-40GB / A100-80GB / G4)**.
+
+> **Full Design & Plan:** See `docs/superpowers/specs/2026-12-12-rpgmaker-voice-design.md` and `docs/superpowers/plans/2026-12-12-studio-pipeline-mcp-plan.md`.
+
+---
+
+## 1. Architecture Overview
+
+```text
+Game Dir (Read-Only until inject)
+  │
+  ├─[1. init]    detect.py       -> Engine detect (MV/MZ/VXAce/VX/XP) + optional LynxShu/uuksu decrypt
+  ├─[2. extract] extract/        -> Read-only JSON or Ruby Marshal 4.8 -> SQLite `project.db`
+  ├─[3. prepare] script/         -> Speaker clustering + Native/Mirror/MTool JP resolve + AI JSONL chunks
+  ├─[4. cast]    cloud/ + colab/ -> Colab L4 `v5-Small` (40-step) voice_caption -> lock `cast/<spk>.wav`
+  ├─[5. synth]   cloud/ + colab/ -> Colab L4 `v5-Small-MF` (4-step, max_batch=12, flac wire, length-bucketed) -> local ffmpeg `-16 LUFS` `.ogg`
+  └─[6. inject]  inject/         -> Non-destructive plugin (`RPGVoicePlayer.js`/`.rb`) + `voice_manifest.json` + `.rpgv.bak`
+```
+
+- **Local PC** owns all state (`workspaces/<slug>/project.db`), cast WAVs, scripts, local ONNX emotion tagging, ffmpeg post-processing, and audio files.
+- **Dual TTS Backends**:
+  1. **Local NVIDIA GPU / Self-Hosted (`rpgv local ...` or `--tts-url`)**: Auto-detects VRAM via `nvidia-smi` (12GB–96GB profiles), clones & installs `Aratako/Irodori-TTS-Server` locally (`rpgv local install`), launches managed background server (`rpgv local start --mode cast|synth`), or attaches to any existing LAN/Docker/RunPod/Vast.ai server (`rpgv local connect --url ...`).
+  2. **Google Colab Cloud GPU (`rpgv cloud ...` / `rpgv cloud snipe`)**: Supports single or multi-GPU reverse chunking (`asc` + `desc` with live SQLite deduplication), stateless HTTPS-REST chunk daemon, overlapped double-buffered pipelining, raw `/files/` binary streaming, 12-min Jupyter kernel keepalive, and adaptive time-window GPU sniping (`G4 -> A100-80GB -> A100-40GB`).
+- **Dual Emotion/Style Tagging (Stage 5A)**: Users can choose between the **0-Token built-in local small model** (`rpgv style local` / Web UI `annotate_local`, combining CPU `ModernBERT-30m` INT8 ONNX + structural Japanese prosody rules + optional distilled joblib model) OR **LLM API** (`annotate_style`) for context-aware tagging.
+- **Non-Destructive Injection & Protagonist Toggle**: VX Ace emits both `Data/voice_manifest.json` and C-native `Data/voice_manifest.rvdata2` (sub-second `Marshal.load` for 250k+ lines), automatically inserts `RPGVoicePlayer` before the first active `rgss_main` wrapper, and supports a dedicated protagonist mute toggle (`F5` hotkey + toast + persistent prefs + native `Window_SoundConfig` UI option).
+
+---
+
+## 2. Repository Layout & Module Boundaries
+
+| Path | Responsibility | Key Interfaces |
+| --- | --- | --- |
+| `rpgv/config.py` | Pydantic models & path constants | `WorkspaceConfig`, `CloudState`, `CastEntry`, `workspace_dir()` |
+| `rpgv/db.py` | SQLite WAL state machine (`speakers`, `lines`, `runs`) | `ProjectDB` (`insert_lines`, `get_pending_synth_groups`, `mark_dedup_done`) |
+| `rpgv/detect.py` | Engine detection & external decrypter routing | `detect_game()`, `decrypt_if_needed()` (LynxShu MV/MZ, uuksu RGSS) |
+| `rpgv/extract/common.py` | Control-code stripping, `101+401` grouping, cross-lang hash | `ExtractedLine`, `fnv1a_djb2_hash()`, `clean_rpg_text()`, `extract_command_list()` |
+| `rpgv/extract/mv_mz.py` | MV / MZ JSON read-only extractor | `extract_mv_mz()` |
+| `rpgv/extract/rgss.py` | Pure-Python Ruby Marshal 4.8 read-only extractor | `extract_rgss()` (recursively scans `Data/**/Map*.rvdata2`) |
+| `rpgv/script/speaker.py` | Priority speaker ID & `cast/cast.json` sync | `detect_speaker_from_line()`, `assign_speakers_in_db()`, `build_cast_file()` |
+| `rpgv/script/jp_resolver.py` | Native JP check, JP mirror align, MTool reverse lookup | `is_japanese_text()`, `resolve_japanese()` |
+| `rpgv/script/chunks.py` | Context-windowed AI JSONL export, tag validation, import | `validate_irodori_tags()`, `export_ai_chunks()`, `import_ai_chunks()`, `compute_dedup_key()` |
+| `rpgv/cloud/audio_post.py` | Local `ffmpeg` silence trim, `-16 LUFS` loudnorm, Ogg/M4A, quality gate | `process_wav_to_ogg()`, `check_audio_quality()`, `generate_mock_ogg()` |
+| `rpgv/cloud/tts_client.py` | Async HTTP client for `Irodori-TTS-Server`, retries, `--dry-run` | `IrodoriTTSClient`, `run_cast_generation()`, `run_batch_synthesis()` |
+| `rpgv/cloud/colab_ctl.py` | `colab` CLI orchestrator with kernel-restart retry & timeouts | `cache_models_on_cpu()`, `start_gpu_server()`, `stop_gpu_server()` |
+| `rpgv/inject/manifest.py` | Build `voice_manifest.json` (`by_loc` + dual-language `by_hash`) | `build_manifest()`, `write_manifest()` |
+| `rpgv/inject/mv_mz_inject.py` | MV/MZ plugin & `plugins.js` patcher + rollback | `inject_mv_mz()`, `uninstall_mv_mz()` |
+| `rpgv/inject/vxace_inject.py` | VX Ace binary-safe Marshal `Scripts.rvdata2` patcher + rollback | `BinarySafeReader`, `BinarySafeWriter`, `inject_vxace()`, `uninstall_vxace()` |
+| `rpgv/pipeline.py` | Shared high-level pipeline ops (list/overview, ready-from-JP, candidate/custom WAV lock) | `list_workspaces()`, `get_workspace_overview()`, `prepare_ready_from_jp()`, `lock_speaker_candidate()` |
+| `rpgv/assets/portraits.py` | Read-only MV/MZ XOR image decoder, 4×2 face cropper, `231` portrait heuristic ranker | `decrypt_mv_mz_image_bytes()`, `crop_face_image()`, `extract_workspace_assets()` |
+| `rpgv/ai/` | Dual-mode VLM/LLM provider (`.env`), dossier, character analyzer, scoped line scripter | `LLMClient`, `export_character_dossier()`, `analyze_speakers_with_llm()`, `script_lines_with_llm()` |
+| `rpgv/server/` | Local Starlette + Uvicorn REST/SSE studio backend & async `JobManager` (`127.0.0.1:8765`) | `create_app()`, `run_studio_server()`, `EventHub`, `JobManager` |
+| `rpgv/mcp_server.py` | Lightweight 11-tool `FastMCP` stdio server (`rpgv mcp`) synced live with Web Studio | `workspace_manage`, `speaker_inspect`, `speaker_update`, `lines_query/update`, `cloud_control`, `cast_manage`, `synth_run`, `game_inject` |
+| `web/` | Node.js React 19 + Vite 6 + TypeScript + Tailwind 4 visual 5-stage Web Studio (`web/dist/`) | Run `rpgv ui` (or `cd web && npm run dev`) |
+| `rpgv/cli.py` | Click CLI (`rpgv` / `python -m rpgv`) | `init`, `extract`, `assets`, `analyze`, `prepare`, `cast`, `cloud`, `synth`, `inject`, `uninstall`, `status`, `ui`, `mcp` |
+| `colab/*.py` | Remote scripts pushed to Colab VM via `colab exec -f` | `cache_models_cpu.py`, `install_server.py`, `start_tts_server.py`, `stop_tts_server.py` |
+| `templates/RPGVoicePlayer.js` | MV/MZ standalone `WebAudio` voice player (`F7` mute, `F8` vol) | Hooks `Game_Interpreter.setup/command117/command101`, `Window_Message` |
+| `templates/RPGVoicePlayer.rb` | VX Ace RGSS3 Ruby 1.9.2 hook + flat JSON parser (`F7`/`F8`) | Hooks `Game_Interpreter#setup/command_117/command_101`, `Scene_Base#update` |
+| `tests/` | pytest suite (22 tests covering all modules + Node JS hash parity) | Run `pytest -v` |
+| `workspaces/` *(gitignored)* | Per-game isolated DB, cast WAVs, chunks, synthesized `.ogg` | Never commit |
+| `.env` *(gitignored)* | Holds read-only `HF_TOKEN=...` for fast zero-click HF pulls | **NEVER commit or echo secrets** |
+
+---
+
+## 3. Hard Invariants (DO NOT Violate)
+
+1. **Zero R18 content on Google Drive**: Game scripts, cast reference WAVs, and generated voice clips live ONLY on local disk (`workspaces/`) and Colab ephemeral `/tmp/tts_work` (wiped on stop). Drive is never mounted by default (`use_drive=False`); when `--use-drive` is used, Drive stores ONLY public HF model weights.
+2. **Never modify game map/event data files**: `Map*.json`, `Map*.rvdata2`, `CommonEvents.*` are strictly read-only. Only `inject` writes into the game directory (`RPGVoicePlayer.*`, `voice_manifest.json`, `audio/voice/` or `Audio/Voice/`), and MUST create `.rpgv.bak` on first inject (never overwrite an existing `.rpgv.bak`) so `uninstall` restores byte-identically.
+3. **Always stop Colab GPU billing**: Every automated GPU workflow MUST wrap execution in `try / finally` calling `rpgv cloud stop` (which has wall-clock timeout guards so a dropped kernel WebSocket never blocks `colab stop`).
+4. **Strict Irodori-TTS v5 tag grammar**:
+   - Allowed scoped tags ONLY (must be balanced): `<whisper>`, `<emphasis>`, `<soft>`, `<fast>`, `<slow>`, `<stress>`, `<forceful>`.
+   - Free-form delivery/non-verbal cues use English in square brackets: `[pause]`, `[soft breathy giggle]`, `[gasp]`, `[panting softly]`, `[breathy moan]`.
+   - Never leave RPG Maker control codes (`\C[n]`, `\N[n]`, `\V[n]`, `\.`, `\|`) in `tts_text`.
+5. **Do not commit secrets or runtime files**: `.env`, `.cloud_state.json`, `workspaces/`, `tools/lynxshu/`, `tools/uuksu/` are gitignored.
+
+---
+
+## 4. Real-World Pitfalls Already Solved (Do Not Regress!)
+
+These bugs were discovered against real games and live Colab VMs. Keep all regression tests intact when editing related modules:
+
+1. **Cross-Language `text_hash` Parity (`common.py` / `RPGVoicePlayer.js` / `RPGVoicePlayer.rb`)**
+   - RGSS3 Ruby 1.9.2 does NOT bundle `digest/sha1`. All 3 runtimes compute `fnv1a32 (8 hex) + djb2_32 (8 hex)` over UTF-8 bytes of `normalize_for_hash(text)`.
+   - In JS, MUST use `Math.imul(fnv ^ b, 0x01000193) >>> 0` (plain `*` loses precision above 2^53). Verified by `tests/test_inject.py::test_js_and_python_hash_parity` running Node.js.
+2. **VX Ace `Scripts.rvdata2` ivar-wrapped Zlib Bytes (`vxace_inject.py`)**
+   - Real RGSS3 `Scripts.rvdata2` files often store `0x78 0xda` zlib blobs inside Ruby 1.9 `I"` (`ivar`-encoded) strings. Stock `rubymarshal.reader.loads` crashes trying to UTF-8 decode them.
+   - `BinarySafeReader` & `BinarySafeWriter` preserve raw `bytes` inside `RubyString` untouched; verified 100% lossless on 10.7 MB `Monmusu Quest! RPG(3.06)` (308 scripts) and `勇者大战魔物娘20220930` (136 scripts).
+3. **Chinese Translations Borrowing `ー` and `・` (`jp_resolver.py`)**
+   - `is_japanese_text()` MUST exclude `\u30fb` (`・`) and `\u30fc` (`ー`) from `_RE_KANA` (`[\u3041-\u3096\u30a1-\u30fa]`) and strip leading `【Name】`, otherwise Chinese lines like `救救我啊ー！` misclassify as Japanese.
+4. **Speaker-Prefixed Empty Punctuation Lines (`speaker.py`)**
+   - Lines like `【村民】\n……………………` only become punctuation-only *after* stripping the speaker prefix. `assign_speakers_in_db()` checks `_RE_NON_CONTENT` on the stripped `body` and marks them `skipped`.
+5. **MTool `*_translated.json` Punctuation Stripping (`jp_resolver.py`)**
+   - MTool strips trailing `。！？!?……` from keys/values. `_build_mtool_reverse_dict()` indexes both full normalized strings and trailing-punctuation-stripped cores, and `_lookup_mtool()` falls back to line-by-line + quote-unwrapped matching (raising `mq_rpg_306` reverse-lookup hit rate from 2.2% to **80.8% / 161,118 lines**).
+6. **Google Drive FUSE Breaks HF Hub Symlinks (`colab/start_tts_server.py`, `colab/cache_models_cpu.py`)**
+   - Storing Hugging Face `cache_dir` on Google Drive FUSE corrupts `snapshots/* -> ../../blobs/*` symlinks (`safetensors_rust.SafetensorError: header too large`).
+   - Fix: Default `rpgv cloud start` skips Drive mount entirely (`use_drive=False`, zero OAuth clicks) and pulls directly to Colab NVMe `/content/hf_local_cache` using `.env`'s `HF_TOKEN` (~15s). Optional `--use-drive` uses concrete symlink-free `local_dir` folders staged to `/content/models/`.
+7. **Colab CLI Transient Kernel Drops (`colab_ctl.py`)**
+   - `colab exec` can drop its WebSocket (`RuntimeError: Connection was lost.`). `_exec_with_retry()` auto-recovers via `colab restart-kernel`, merges config + `start_tts_server.py` into one exec, and `start_tts_server.py` checks `proc.poll()` to fail fast on server errors.
+
+---
+
+## 5. Development, Testing & Verification
+
+### Local Environment
+- Python 3.11+, Node.js 20+, `ffmpeg`, optional `uv` (local GPU TTS) or `colab` CLI (`google-colab-cli`).
+- Editable install: `python -m pip install -e .`
+
+### Launch Web Studio & MCP Server
+```bash
+# Build frontend once (if web/dist missing):
+cd web && npm install && npm run build && cd ..
+# Launch local Web Studio (http://127.0.0.1:8765):
+rpgv ui
+# Or run stdio MCP server:
+python -m rpgv mcp
+```
+
+### Run Tests (Zero GPU)
+```bash
+pytest -v
+```
+
+### Zero-GPU End-to-End Dry Run
+```bash
+python -m rpgv init "<game_dir>" --slug test_game
+python -m rpgv extract test_game
+python -m rpgv prepare resolve test_game
+python -m rpgv synth test_game --dry-run --limit 10
+python -m rpgv inject test_game
+python -m rpgv uninstall test_game   # verifies byte-identical backup restore
+```
+
+### Scale Tiers Verified
+1. **Small RPG Maker MV** (~500 lines / ~30 speakers)
+2. **Medium RPG Maker VX Ace** (~2,000 lines / ~40 speakers)
+3. **Mega RPG Maker VX Ace** (nested `Data/Map/` + `Data/Map2/`, 10.7 MB `Scripts.rvdata2`, 53 MB MTool JSON, 250k+ dialogue lines, 1,444 enabled speakers, 9.4 GB OGG)
+
+### Extension Guidelines
+- **Adding XP / VX injectors**: Follow `vxace_inject.py`'s pattern (`BinarySafeReader`/`BinarySafeWriter`, `.rpgv.bak` once-only backup, round-trip verification before write), adjusting script archive name (`Scripts.rxdata` / `Scripts.rvdata`) and Ruby 1.8 syntax compatibility (XP/VX use RGSS1/RGSS2 Ruby 1.8.1 without `force_encoding` or `.bytes`).
+- **Changing TTS server options**: Verify env vars against upstream `Aratako/Irodori-TTS-Server` (`.env.example`); keep `IRODORI_DEFAULT_NUM_STEPS` unset so RF defaults to 40 and MeanFlow defaults to 4.
+- **Changing `normalize_for_hash` or `fnv1a_djb2_hash`**: Update ALL THREE implementations (`rpgv/extract/common.py`, `templates/RPGVoicePlayer.js`, `templates/RPGVoicePlayer.rb`) together and run `pytest tests/test_inject.py`.

@@ -1,0 +1,223 @@
+"""Tests for zero-cost local Python + optional distilled ML style_caption & Irodori-TTS v5 tag engine."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from rpgv.ai.local_style import (
+    OnnxEmotionModel,
+    PersonaProfile,
+    annotate_lines_locally,
+    generate_line_style,
+    infer_persona_profile,
+    train_local_style_model,
+)
+from rpgv.ai.scripter import validate_annotated_line
+from rpgv.db import ProjectDB
+
+_RE_STRIP = re.compile(r"</?[a-zA-Z0-9_]+>|\[[^\[\]]+\]")
+
+
+def test_sfw_rules_preserve_text_and_apply_irodori_v5_tags():
+    cases = [
+        ("（馬鹿に皮肉は通じませんか……）", PersonaProfile(cool=True), "<whisper>"),
+        ("……っと、当事者が仲間にいるではないか。", PersonaProfile(dignified=True), "<soft>……っと、</soft>"),
+        ("ぐすっ……ぐすん……", PersonaProfile(shy=True), "[trembling breath]"),
+        ("そんなわけないでしょ……！\nおかしい、どこに消えたのだ……！？", PersonaProfile(), "[sharp gasp]"),
+        ("裏山は、村の北だったよね。\n急がないと、ハンスさんが……！", PersonaProfile(), "<fast>"),
+        ("……いつまで過去の憎悪に踊らされているのです！\nしがらみなど捨て、未来に目を向けなさい！", PersonaProfile(dignified=True), "<forceful>"),
+        ("ふふっ、数千人が収容できる広さはあるぞ。\nこの城を、拠点として使うが良い。", PersonaProfile(dignified=True), "[soft breathy chuckle]"),
+        ("裏山でみんなが集めた品物だよ。\nどしどし買っていってね♪", PersonaProfile(cheerful=True), "[cheerful, animated]"),
+    ]
+    for jp, prof, expected_substr in cases:
+        style, tts = generate_line_style(jp, is_r18=False, persona=prof)
+        assert expected_substr in tts, f"Expected {expected_substr!r} in {tts!r}"
+        assert _RE_STRIP.sub("", tts) == jp, f"Verbatim JP altered: {tts!r}"
+        assert validate_annotated_line(jp, style, tts) == [], f"Invalid annotation: {style!r} / {tts!r}"
+
+
+def test_persona_differentiates_identical_sfw_lines():
+    jp = "その宝玉だが、今は行方不明ではなかったか？\n過去に、ラミア族とスキュラ族の争いで――"
+    p_young = infer_persona_profile("元気な少女", "明るい少女の声")
+    p_queen = infer_persona_profile("威厳ある魔王・女王", "冷たく重厚な声")
+    st1, tts1 = generate_line_style(jp, is_r18=False, persona=p_young)
+    st2, tts2 = generate_line_style(jp, is_r18=False, persona=p_queen)
+    assert st1 != st2
+    assert "<slow>" in tts2
+    assert _RE_STRIP.sub("", tts1) == jp
+    assert _RE_STRIP.sub("", tts2) == jp
+
+
+def test_r18_rules_cover_teasing_breathless_and_stutter():
+    r18_cases = [
+        ("ふふっ……どうかしら？　気持ちいいでしょう♡", PersonaProfile(seductive=True), "[soft breathy giggle]"),
+        ("あ、あんっ……や、やめて……っ", PersonaProfile(shy=True), "[trembling breath]"),
+        ("んぁっ……はぁ……っ！", PersonaProfile(), "[breathy panting]"),
+        ("きゃっ……やめてっ！！", PersonaProfile(), "[sharp gasp]"),
+    ]
+    for jp, prof, expected in r18_cases:
+        style, tts = generate_line_style(jp, is_r18=True, persona=prof, ev_stage="mid")
+        assert expected in tts, f"Expected {expected!r} in {tts!r}"
+        assert _RE_STRIP.sub("", tts) == jp
+        assert validate_annotated_line(jp, style, tts) == []
+
+
+def test_db_batch_auto_style_and_distilled_model_roundtrip(tmp_path: Path):
+    with ProjectDB(tmp_path / "project.db") as db:
+        db.init_schema()
+        db.upsert_speaker("alice", "Alice", enabled=True)
+        db.update_speaker_cast("alice", role_tier="main", persona_summary="威厳ある魔王の少女")
+
+        rows = []
+        # 220 synthetic pre-annotated rows so train_local_style_model can distill
+        for i in range(220):
+            is_tease = i % 2 == 0
+            jp = f"ふふっ、どうかしら？{i}♡" if is_tease else f"はぁ……んぁっ……{i}っ"
+            st = "妖艶にからかうように甘く囁く" if is_tease else "息を乱しながら甘く喘ぐ"
+            rows.append({
+                "loc_key": f"ce:2001:ev:2001:pg:0:idx:{i}",
+                "source_file": "CommonEvents.rvdata2",
+                "event_id": 2001,
+                "cmd_index": i,
+                "picture_name": "ev_test_1" if i == 0 else "",
+                "raw_text": jp,
+                "clean_text": jp,
+                "text_hash": f"h{i:05d}",
+                "speaker_id": "alice",
+                "jp_text": jp,
+                "style_caption": st,
+                "tts_text": jp,
+                "dedup_key": f"dk_pre_{i}",
+                "status": "prepared",
+            })
+        # 2 unannotated rows (1 SFW, 1 R18) + 1 already done row (must NOT be touched!)
+        rows.extend([
+            {
+                "loc_key": "map:001:ev:1:pg:0:idx:0",
+                "source_file": "Map001.rvdata2",
+                "event_id": 1,
+                "cmd_index": 0,
+                "raw_text": "余に刃向かうとはいい度胸だ！",
+                "clean_text": "余に刃向かうとはいい度胸だ！",
+                "text_hash": "sfw_u1",
+                "speaker_id": "alice",
+                "jp_text": "余に刃向かうとはいい度胸だ！",
+                "status": "prepared",
+            },
+            {
+                "loc_key": "ce:2001:ev:2001:pg:0:idx:999",
+                "source_file": "CommonEvents.rvdata2",
+                "event_id": 2001,
+                "cmd_index": 999,
+                "raw_text": "ほら、もっと近くに来なさい……♡",
+                "clean_text": "ほら、もっと近くに来なさい……♡",
+                "text_hash": "r18_u1",
+                "speaker_id": "alice",
+                "jp_text": "ほら、もっと近くに来なさい……♡",
+                "status": "prepared",
+            },
+            {
+                "loc_key": "map:001:ev:2:pg:0:idx:0",
+                "source_file": "Map001.rvdata2",
+                "event_id": 2,
+                "cmd_index": 0,
+                "raw_text": "すでに合成済みの台詞。",
+                "clean_text": "すでに合成済みの台詞。",
+                "text_hash": "done_1",
+                "speaker_id": "alice",
+                "jp_text": "すでに合成済みの台詞。",
+                "tts_text": "すでに合成済みの台詞。",
+                "dedup_key": "dk_done_1",
+                "status": "done",
+            },
+        ])
+        db.insert_lines(rows)
+
+        model_path = tmp_path / "style.joblib"
+        train_res = train_local_style_model(db, model_path, max_features=5000)
+        assert model_path.exists()
+        assert train_res["val_accuracy"] >= 0.9
+
+        res = annotate_lines_locally(db, scene_filter="all", model_path=model_path)
+        assert res["updated"] == 2
+        assert res["sfw"] == 1
+        assert res["r18"] == 1
+        assert res["model_used"] is True
+
+        # Ensure status='done' line was NOT modified
+        done_row = db.conn.execute("SELECT style_caption, status FROM lines WHERE loc_key='map:001:ev:2:pg:0:idx:0'").fetchone()
+        assert done_row["status"] == "done"
+        assert done_row["style_caption"] == ""
+
+
+def test_universal_neural_emotion_fusion_covers_all_10_classes(tmp_path: Path):
+    # Graceful fallback when ONNX directory is missing
+    assert OnnxEmotionModel.try_load(tmp_path / "does_not_exist") is None
+
+    # Plain ambiguous SFW lines without punctuation cues gain rich emotion via neural_emotion
+    cases = [
+        ("そんなこと、二度と口にしないでください。", "Angry", 0.78, "[angry, fierce]"),
+        ("まったく、汚らわしい話ですね。", "Disgusted", 0.72, "[disgusted, cold]"),
+        ("そ、そんなに見つめられると困ります。", "Embarrassed", 0.75, "[embarrassed, flustered]"),
+        ("誰か……そこにいるのですか。", "Fearful", 0.74, "[fearful, trembling]"),
+        ("今日はとてもいい天気ですね。", "Happy", 0.80, "[cheerful, animated]"),
+        ("もう二度と会えないのですね……", "Sad", 0.76, "[sorrowful, soft]"),
+        ("えっ、あなたがその勇者様だったのですか。", "Surprised", 0.78, "[astonished, flustered]"),
+        ("ここは港町の宿屋です。", "Neutral", 0.85, "[calm, polite]"),
+        # Game-agnostic intimate detection even when is_r18=False (no ev_/cg_/♡ cues!)
+        ("はぁ……もっと近くに来て……", "Sexual1", 0.82, "[breathless, breathy]"),
+        ("んっ……あぁ……", "Sexual2", 0.80, "[breathy moan]"),
+    ]
+    for jp, emo, conf, expected in cases:
+        style, tts = generate_line_style(
+            jp,
+            is_r18=False,
+            persona=PersonaProfile(),
+            neural_emotion=emo,
+            neural_confidence=conf,
+        )
+        assert expected in tts, f"For {emo}: expected {expected!r} in {tts!r}"
+        assert _RE_STRIP.sub("", tts) == jp
+        assert validate_annotated_line(jp, style, tts) == []
+
+    # Hard structural cues (inner thought) are NOT overwritten by neural emotion
+    st, tts = generate_line_style(
+        "（まずいな、今すぐ逃げないと……）",
+        is_r18=False,
+        neural_emotion="Fearful",
+        neural_confidence=0.90,
+    )
+    assert "<whisper>" in tts
+    assert validate_annotated_line("（まずいな、今すぐ逃げないと……）", st, tts) == []
+
+    # Happy multi-exclamation clears leftover <forceful> tag
+    st_h, tts_h = generate_line_style(
+        "やったぁ！　ついに勝ったよ！",
+        is_r18=False,
+        neural_emotion="Happy",
+        neural_confidence=0.95,
+    )
+    assert "[cheerful, animated]" in tts_h
+    assert "<forceful>" not in tts_h
+    assert validate_annotated_line("やったぁ！　ついに勝ったよ！", st_h, tts_h) == []
+
+
+def test_real_universal_onnx_model_if_present():
+    model_dir = Path(__file__).resolve().parent.parent / "models" / "universal_style_ja"
+    model = OnnxEmotionModel.try_load(model_dir)
+    if model is None:
+        return  # Optional local artifact; skip cleanly in clean CI checkouts
+
+    texts = [
+        "よくも仲間を傷つけたな！　絶対に許さない！",
+        "やったぁ！　ついに魔王城の扉が開いたよ！　みんなありがとう！",
+        "ごめんね……私、約束を守れなかった……もう会えないんだね。",
+        "えっ！？　まさか、あなたが伝説の勇者様だったんですか！？",
+    ]
+    labels, confs, probs = model.predict_batch(texts, batch_size=4)
+    assert labels == ["Angry", "Happy", "Sad", "Surprised"]
+    assert all(c >= 0.70 for c in confs)
+    assert all(abs(sum(p.values()) - 1.0) < 0.02 for p in probs)
+
+

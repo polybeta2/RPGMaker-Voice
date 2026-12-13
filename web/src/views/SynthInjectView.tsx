@@ -1,0 +1,809 @@
+import {
+  Ban,
+  CheckCircle2,
+  Cpu,
+  Download,
+  FlaskConical,
+  Languages,
+  Play,
+  RotateCcw,
+  Save,
+  Search,
+  Sparkles,
+  Trash2,
+  Zap,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { api, mediaUrl } from "../api";
+import { AudioPlayer } from "../components/AudioPlayer";
+import type { CloudStatus, DialogueLine, JobRecord, LocalGpuHardware, Speaker, WorkspaceOverview } from "../types";
+
+interface SynthInjectViewProps {
+  slug: string;
+  overview: WorkspaceOverview;
+  speakers: Speaker[];
+  cloud: CloudStatus;
+  jobs: JobRecord[];
+  dataRev: number;
+  onJobStarted: (job: JobRecord) => void;
+  onRefresh: () => void;
+}
+
+export function SynthInjectView({
+  slug,
+  overview,
+  speakers,
+  cloud,
+  jobs,
+  dataRev,
+  onJobStarted,
+  onRefresh,
+}: SynthInjectViewProps) {
+  const [concurrency, setConcurrency] = useState(24);
+  const [responseFormat, setResponseFormat] = useState<"flac" | "wav" | "opus">("flac");
+  const [autoStopCloud, setAutoStopCloud] = useState(true);
+  const [dryRun, setDryRun] = useState(false);
+  const [busy, setBusy] = useState("");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Local / self-hosted TTS state
+  const [localHw, setLocalHw] = useState<LocalGpuHardware | null>(null);
+  const [localStyleLabel, setLocalStyleLabel] = useState("本地内置小模型");
+  const [extUrl, setExtUrl] = useState("http://127.0.0.1:8088");
+  const [extKey, setExtKey] = useState("");
+
+  // Protagonist mute config for Stage 5C injection
+  const [protagonistId, setProtagonistId] = useState<string>(
+    (overview.config.protagonist_speakers && overview.config.protagonist_speakers[0]) || ""
+  );
+  const [muteProtagonistDefault, setMuteProtagonistDefault] = useState<boolean>(
+    Boolean(overview.config.mute_protagonist_default)
+  );
+
+  // Line inspector state
+  const [lines, setLines] = useState<DialogueLine[]>([]);
+  const [linesTotal, setLinesTotal] = useState(0);
+  const [lineOffset, setLineOffset] = useState(0);
+  const [lineSpeaker, setLineSpeaker] = useState("");
+  const [lineStatus, setLineStatus] = useState("");
+  const [lineSearch, setLineSearch] = useState("");
+  const [editingLine, setEditingLine] = useState<DialogueLine | null>(null);
+  const [lineError, setLineError] = useState("");
+
+  const activeSynthJob = jobs.find((j) => j.kind === "synth" && j.slug === slug && j.status === "running") || null;
+  const lastSynthJob = jobs.find((j) => j.kind === "synth" && j.slug === slug) || null;
+  const s = overview.summary;
+
+  const fetchLines = async () => {
+    try {
+      const res = await api.queryLines(slug, {
+        speaker_id: lineSpeaker || undefined,
+        status: lineStatus || undefined,
+        search: lineSearch || undefined,
+        enabled_only: true,
+        offset: lineOffset,
+        limit: 25,
+      });
+      setLines(res.items);
+      setLinesTotal(res.total);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void fetchLines();
+  }, [slug, lineSpeaker, lineStatus, lineSearch, lineOffset, dataRev]);
+
+  useEffect(() => {
+    setProtagonistId((overview.config.protagonist_speakers && overview.config.protagonist_speakers[0]) || "");
+    setMuteProtagonistDefault(Boolean(overview.config.mute_protagonist_default));
+  }, [slug, overview.config.protagonist_speakers, overview.config.mute_protagonist_default]);
+
+  useEffect(() => {
+    api
+      .detectLocalTts()
+      .then((res) => setLocalHw(res.hardware))
+      .catch(() => {});
+    api
+      .getLocalStyleStatus()
+      .then((res) => setLocalStyleLabel(res.engine_label || "本地内置小模型"))
+      .catch(() => {});
+  }, []);
+
+  const markReadyFromJp = async () => {
+    setBusy("ready");
+    setMsg(null);
+    try {
+      const res = await api.prepareReady(slug);
+      setMsg({ ok: true, text: `已将 ${res.prepared} 句已有日文的台词置为待合成就绪（0 Token 消耗）。` });
+      onRefresh();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const runLineScript = async (mode: "translate_missing" | "annotate_style" | "annotate_local") => {
+    setBusy(mode);
+    setMsg(null);
+    try {
+      const res = await api.prepareScript(slug, { mode });
+      onJobStarted(res.job);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const startColabSynth = async (reuse: boolean) => {
+    setBusy("cloud_synth");
+    setMsg(null);
+    try {
+      const res = await api.startCloud({ mode: "synth", gpu: "L4", max_batch: 12, reuse });
+      onJobStarted(res.job);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const startLocalSynth = async () => {
+    setBusy("local_start");
+    setMsg(null);
+    try {
+      const res = await api.startLocalTts({ mode: "synth" });
+      onJobStarted(res.job);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const installLocalServer = async () => {
+    setBusy("local_install");
+    setMsg(null);
+    try {
+      const res = await api.installLocalTts(false);
+      onJobStarted(res.job);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const connectExternalServer = async () => {
+    setBusy("local_connect");
+    setMsg(null);
+    try {
+      const res = await api.connectLocalTts({ url: extUrl, api_key: extKey, mode: "synth" });
+      setMsg({ ok: true, text: `已连接本地/自建 TTS 服务：${res.state?.url || extUrl}` });
+      onRefresh();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const runSynth = async (limit = 0) => {
+    setBusy("synth");
+    setMsg(null);
+    try {
+      const res = await api.startSynth(slug, {
+        dry_run: dryRun,
+        concurrency,
+        response_format: responseFormat,
+        limit: limit > 0 ? limit : undefined,
+        auto_stop_cloud: dryRun ? false : autoStopCloud,
+      });
+      onJobStarted(res.job);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const runInject = async (uninstall = false) => {
+    setBusy(uninstall ? "uninstall" : "inject");
+    setMsg(null);
+    try {
+      const res = uninstall
+        ? await api.uninstallGame(slug)
+        : await api.injectGame(slug, {
+            protagonist_speakers: protagonistId ? [protagonistId] : [],
+            mute_protagonist_default: muteProtagonistDefault,
+          });
+      setMsg({
+        ok: true,
+        text: uninstall
+          ? `已干净卸载并恢复原始备份：${JSON.stringify(res)}`
+          : `注入成功！游戏内按 F5 切换主角语音、F7 静音、F8 调音量：${JSON.stringify(res)}`,
+      });
+      onRefresh();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const saveEditedLine = async () => {
+    if (!editingLine) return;
+    setLineError("");
+    try {
+      await api.patchLine(slug, editingLine.line_id, {
+        jp_text: editingLine.jp_text || "",
+        style_caption: editingLine.style_caption || "",
+        tts_text: editingLine.tts_text || "",
+        status: "prepared",
+      });
+      setEditingLine(null);
+      void fetchLines();
+      onRefresh();
+    } catch (err) {
+      setLineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h2 className="text-lg font-semibold text-zinc-100">⑤ 可选台词润色、全量批量合成与游戏注入</h2>
+        <p className="text-xs text-zinc-400">
+          所有操作仅针对已启用角色：先确认台词就绪 → 切 Colab <code className="text-amber-300">v5-Small-MF</code> 全量合成并自动停机 → 一键非破坏性注入游戏
+        </p>
+      </div>
+
+      {msg && (
+        <div
+          className={`rounded-lg p-3 text-xs ${
+            msg.ok ? "bg-emerald-500/10 text-emerald-300" : "bg-rose-500/10 text-rose-300"
+          }`}
+        >
+          {msg.text}
+        </div>
+      )}
+
+      {/* 5A: Optional Line Prep */}
+      <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-[#141822] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-100">5A · 已选角色台词就绪与语气/情感标注</h3>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              已启用角色共 <strong className="text-zinc-200">{s.enabled_total_lines.toLocaleString()}</strong> 句：
+              待就绪日文 <strong className="text-amber-300">{s.enabled_pending_jp.toLocaleString()}</strong> 句 ·
+              缺少日文 <strong className="text-rose-300">{s.enabled_missing_jp.toLocaleString()}</strong> 句 ·
+              已加情感标签 <strong className="text-sky-300">{s.enabled_styled.toLocaleString()}</strong> 句
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy !== "" || s.enabled_pending_jp === 0}
+              onClick={() => void markReadyFromJp()}
+              className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+            >
+              <Zap className="h-3.5 w-3.5" /> 已有日文直接就绪（0 Token）
+            </button>
+            <button
+              type="button"
+              disabled={busy !== "" || s.enabled_missing_jp === 0}
+              onClick={() => void runLineScript("translate_missing")}
+              className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+            >
+              <Languages className="h-3.5 w-3.5" /> AI 仅补缺翻译 ({s.enabled_missing_jp})
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => void runLineScript("annotate_local")}
+              className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+              title={`无需 API Key，使用 ${localStyleLabel} 极速自动标注 style_caption 与 Irodori-TTS 情感标签`}
+            >
+              <Cpu className="h-3.5 w-3.5" /> 本地小模型加语气（0 Token）
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => void runLineScript("annotate_style")}
+              className="flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/25 disabled:opacity-40"
+              title="调用已配置的 LLM API 生成更细腻的上下文语气描述"
+            >
+              <Sparkles className="h-3.5 w-3.5" /> AI API 加情感标签
+            </button>
+          </div>
+        </div>
+        <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] text-zinc-400">
+          💡 <strong className="text-zinc-200">语气标注双方案可选</strong>：
+          <span className="text-amber-300">① 本地内置小模型</span>（当前引擎：<code className="text-zinc-200">{localStyleLabel}</code>，0 API 费用、CPU 秒级跑完万句、100% 保留原文防错标签）；
+          <span className="text-violet-300">② AI API</span>（上下文理解更细腻，适合重点剧情/主角精修，需配置 LLM Key）。
+        </div>
+      </div>
+
+      {/* 5B: Full Batch Synthesis Dashboard */}
+      <div className="rounded-xl border border-amber-500/25 bg-[#141822] p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-100">5B · 全量批量合成（v5-Small-MF 4-step MeanFlow）</h3>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              去重待合成 <strong className="text-amber-300">{overview.estimate.unique_pending_synth.toLocaleString()}</strong> 句 ·
+              已完成 <strong className="text-emerald-300">{s.unique_done.toLocaleString()}</strong> 句 ·
+              预估 L4 耗时 <strong className="text-zinc-200">~{overview.estimate.est_minutes_l4} 分钟</strong>（约 {overview.estimate.est_cu_l4} CU）
+            </p>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {cloud.active ? (
+              cloud.state?.mode !== "synth" && cloud.state?.backend === "colab" && (
+                <button
+                  type="button"
+                  disabled={busy !== ""}
+                  onClick={() => void startColabSynth(true)}
+                  className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                >
+                  <Cpu className="h-3.5 w-3.5" /> 复用 L4 切换 Synth 模式
+                </button>
+              )
+            ) : (
+              <>
+                {localHw?.available && (
+                  localHw.server_installed ? (
+                    <button
+                      type="button"
+                      disabled={busy !== ""}
+                      onClick={() => void startLocalSynth()}
+                      className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                      title={`使用本机 ${localHw.primary_name} (${localHw.vram_gb} GB) 直接运行，无需 Colab`}
+                    >
+                      <Cpu className="h-3.5 w-3.5" /> 启动本地 GPU ({localHw.primary_name})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy !== ""}
+                      onClick={() => void installLocalServer()}
+                      className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                    >
+                      <Download className="h-3.5 w-3.5" /> 安装本地 Irodori-TTS-Server
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  disabled={busy !== ""}
+                  onClick={() => void startColabSynth(false)}
+                  className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                >
+                  <Cpu className="h-3.5 w-3.5" /> 启动 Colab L4 (Synth 模式)
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Optional self-hosted / LAN / Docker / Local TTS URL connector */}
+        {!cloud.active && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-xs">
+            <span className="text-zinc-400">已有本地 / 局域网 / Docker Irodori-TTS 服务？</span>
+            <input
+              type="text"
+              value={extUrl}
+              onChange={(e) => setExtUrl(e.target.value)}
+              placeholder="http://127.0.0.1:8088"
+              className="w-48 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-zinc-100"
+            />
+            <input
+              type="password"
+              value={extKey}
+              onChange={(e) => setExtKey(e.target.value)}
+              placeholder="可选 API Key"
+              className="w-32 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-zinc-100"
+            />
+            <button
+              type="button"
+              disabled={busy !== "" || !extUrl.trim()}
+              onClick={() => void connectExternalServer()}
+              className="rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+            >
+              直连服务
+            </button>
+            {localHw && (
+              <span className="ml-auto text-[11px] text-zinc-500">
+                {localHw.available
+                  ? `检测到本机 GPU: ${localHw.primary_name} (${localHw.vram_gb} GB · 建议 batch=${localHw.recommended.max_batch})`
+                  : "未检测到本机 NVIDIA GPU，可使用 Colab 或填远程地址"}
+              </span>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-4 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-3 text-xs">
+          <label className="flex items-center gap-1.5 text-zinc-300">
+            并发数
+            <input
+              type="number"
+              min={1}
+              max={64}
+              value={concurrency}
+              onChange={(e) => setConcurrency(Math.max(1, Number(e.target.value) || 24))}
+              className="w-16 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-center font-mono text-zinc-100"
+            />
+          </label>
+          <label className="flex items-center gap-1.5 text-zinc-300">
+            传输格式
+            <select
+              value={responseFormat}
+              onChange={(e) => setResponseFormat(e.target.value as "flac" | "wav" | "opus")}
+              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-zinc-100"
+            >
+              <option value="flac">flac (推荐)</option>
+              <option value="wav">wav</option>
+              <option value="opus">opus</option>
+            </select>
+          </label>
+          <label className="flex cursor-pointer items-center gap-1.5 text-emerald-300">
+            <input
+              type="checkbox"
+              checked={autoStopCloud}
+              onChange={(e) => setAutoStopCloud(e.target.checked)}
+              className="accent-emerald-500"
+            />
+            合成结束后自动关闭 Colab GPU 停计费
+          </label>
+          <label className="flex cursor-pointer items-center gap-1.5 text-zinc-400">
+            <input
+              type="checkbox"
+              checked={dryRun}
+              onChange={(e) => setDryRun(e.target.checked)}
+              className="accent-amber-500"
+            />
+            <FlaskConical className="h-3.5 w-3.5" /> Dry-Run（本地 0-GPU 演练）
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={Boolean(activeSynthJob) || (!dryRun && !cloud.active) || overview.estimate.unique_pending_synth === 0}
+            onClick={() => void runSynth(30)}
+            className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+          >
+            <Play className="h-3.5 w-3.5" /> 先抽样合成 30 句试听
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(activeSynthJob) || (!dryRun && !cloud.active) || overview.estimate.unique_pending_synth === 0}
+            onClick={() => void runSynth(0)}
+            className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+          >
+            <Zap className="h-3.5 w-3.5" /> 开始全量合成 ({overview.estimate.unique_pending_synth.toLocaleString()} 句)
+          </button>
+          {activeSynthJob && (
+            <button
+              type="button"
+              onClick={() => void api.cancelJob(activeSynthJob.job_id)}
+              className="flex items-center gap-1.5 rounded-lg bg-rose-500/20 px-3.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/30"
+            >
+              <Ban className="h-3.5 w-3.5" /> 中止合成（保留断点）
+            </button>
+          )}
+        </div>
+
+        {/* Live synthesis progress bar & recent audition strip */}
+        {lastSynthJob && (
+          <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-zinc-200">
+                任务 #{lastSynthJob.job_id} ·{" "}
+                <span className="font-mono text-amber-300 uppercase">{lastSynthJob.status}</span>
+              </span>
+              <span className="font-mono text-zinc-400">
+                {lastSynthJob.done}/{lastSynthJob.total} · {lastSynthJob.rate_per_min} lines/min
+                {lastSynthJob.eta_sec > 0 ? ` · ETA ${Math.ceil(lastSynthJob.eta_sec)}s` : ""}
+              </span>
+            </div>
+            {lastSynthJob.total > 0 && (
+              <div className="h-2 overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-amber-500 to-emerald-400 transition-all"
+                  style={{ width: `${Math.min(100, Math.round((lastSynthJob.done / lastSynthJob.total) * 100))}%` }}
+                />
+              </div>
+            )}
+            {lastSynthJob.recent_items.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 pt-1 md:grid-cols-2">
+                {lastSynthJob.recent_items.slice(0, 4).map((it) => (
+                  <div key={it.dedup_key} className="rounded-lg border border-zinc-800/80 bg-zinc-900/70 p-2 text-xs">
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="truncate text-zinc-200">{it.tts_text}</span>
+                      <span className="shrink-0 font-mono text-[10px] text-zinc-500">{it.speaker_id}</span>
+                    </div>
+                    {it.ok ? (
+                      <AudioPlayer src={mediaUrl(slug, `audio/${it.audio_relpath}`, dataRev)} compact />
+                    ) : (
+                      <div className="truncate font-mono text-[11px] text-rose-400">{it.error}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 5C: Non-Destructive Game Injection */}
+      <div className="space-y-3 rounded-xl border border-zinc-800 bg-[#141822] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-zinc-100">5C · 非破坏性游戏注入与一键还原</h3>
+              {overview.injected && (
+                <span className="flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                  <CheckCircle2 className="h-3 w-3" /> 已注入游戏目录
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-xs text-zinc-400">
+              绝不修改地图/事件数据，首次注入自动创建 <code className="text-zinc-200">.rpgv.bak</code> 备份；游戏内快捷键{" "}
+              <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-200">F5</kbd> 开关主角语音 /{" "}
+              <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-200">F7</kbd> 静音 /{" "}
+              <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-200">F8</kbd> 调节音量。
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={busy !== "" || s.unique_done === 0}
+              onClick={() => void runInject(false)}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+            >
+              <Download className="h-3.5 w-3.5" /> 注入语音包到游戏
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => void runInject(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> 卸载并还原备份
+            </button>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-4 rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-xs">
+          <label className="flex items-center gap-2 text-zinc-300">
+            主角语音独立开关（F5 / 游戏内音量菜单）
+            <select
+              value={protagonistId}
+              onChange={(e) => setProtagonistId(e.target.value)}
+              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
+            >
+              <option value="">不单独指定主角</option>
+              {speakers
+                .filter((sp) => sp.enabled)
+                .slice(0, 60)
+                .map((sp) => (
+                  <option key={sp.speaker_id} value={sp.speaker_id}>
+                    {sp.display_name} ({sp.line_count} 句)
+                  </option>
+                ))}
+            </select>
+          </label>
+          {protagonistId && (
+            <label className="flex cursor-pointer items-center gap-1.5 text-zinc-300">
+              <input
+                type="checkbox"
+                checked={muteProtagonistDefault}
+                onChange={(e) => setMuteProtagonistDefault(e.target.checked)}
+                className="accent-amber-500"
+              />
+              默认静音主角（增强代入感）
+            </label>
+          )}
+        </div>
+      </div>
+
+      {/* Line Browser & Inline Tag-Validated Editor */}
+      <div className="rounded-xl border border-zinc-800 bg-[#141822] p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-zinc-100">台词审校与试听（共 {linesTotal.toLocaleString()} 句）</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-zinc-500" />
+              <input
+                value={lineSearch}
+                onChange={(e) => {
+                  setLineOffset(0);
+                  setLineSearch(e.target.value);
+                }}
+                placeholder="搜索台词..."
+                className="w-44 rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pr-2.5 pl-8 text-xs text-zinc-100"
+              />
+            </div>
+            <select
+              value={lineSpeaker}
+              onChange={(e) => {
+                setLineOffset(0);
+                setLineSpeaker(e.target.value);
+              }}
+              className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200"
+            >
+              <option value="">全部已启用角色</option>
+              {speakers
+                .filter((sp) => sp.enabled)
+                .map((sp) => (
+                  <option key={sp.speaker_id} value={sp.speaker_id}>
+                    {sp.display_name}
+                  </option>
+                ))}
+            </select>
+            <select
+              value={lineStatus}
+              onChange={(e) => {
+                setLineOffset(0);
+                setLineStatus(e.target.value);
+              }}
+              className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200"
+            >
+              <option value="">全部状态</option>
+              <option value="done">已合成 (done)</option>
+              <option value="prepared">待合成 (prepared)</option>
+              <option value="pending">待处理 (pending)</option>
+              <option value="failed">失败 (failed)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-zinc-800 text-[11px] text-zinc-500 uppercase">
+              <tr>
+                <th className="py-2 pr-3">角色</th>
+                <th className="py-2 pr-3">日文 / TTS 文本</th>
+                <th className="py-2 pr-3">语气 style_caption</th>
+                <th className="py-2 pr-3">状态</th>
+                <th className="py-2">试听 / 编辑</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-800/60">
+              {lines.map((ln) => (
+                <tr key={ln.line_id} className="hover:bg-zinc-900/50">
+                  <td className="py-2.5 pr-3 align-top font-medium whitespace-nowrap text-zinc-200">
+                    {ln.speaker_display_name || ln.speaker_id}
+                    <div className="font-mono text-[10px] text-zinc-500">{ln.source_file}</div>
+                  </td>
+                  <td className="max-w-md py-2.5 pr-3 align-top">
+                    <div className="text-zinc-100">{ln.tts_text || ln.jp_text || ln.clean_text}</div>
+                    {ln.jp_text && ln.clean_text !== ln.jp_text && (
+                      <div className="mt-0.5 text-[11px] text-zinc-500">{ln.clean_text}</div>
+                    )}
+                    {ln.error_msg && <div className="mt-0.5 font-mono text-[10px] text-rose-400">{ln.error_msg}</div>}
+                  </td>
+                  <td className="py-2.5 pr-3 align-top text-zinc-400">{ln.style_caption || "—"}</td>
+                  <td className="py-2.5 pr-3 align-top">
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                        ln.status === "done"
+                          ? "bg-emerald-500/15 text-emerald-300"
+                          : ln.status === "failed"
+                          ? "bg-rose-500/15 text-rose-300"
+                          : ln.status === "prepared"
+                          ? "bg-amber-500/15 text-amber-300"
+                          : "bg-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      {ln.status}
+                    </span>
+                  </td>
+                  <td className="py-2.5 align-top">
+                    <div className="flex items-center gap-2">
+                      {ln.audio_relpath && (
+                        <AudioPlayer src={mediaUrl(slug, `audio/${ln.audio_relpath}`, dataRev)} compact />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLineError("");
+                          setEditingLine({ ...ln });
+                        }}
+                        className="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                      >
+                        编辑
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="flex items-center justify-between pt-2 text-xs text-zinc-400">
+          <span>
+            第 {lineOffset + 1} - {Math.min(lineOffset + 25, linesTotal)} 条 / 共 {linesTotal} 条
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={lineOffset === 0}
+              onClick={() => setLineOffset((o) => Math.max(0, o - 25))}
+              className="rounded border border-zinc-800 bg-zinc-900 px-3 py-1 hover:bg-zinc-800 disabled:opacity-40"
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              disabled={lineOffset + 25 >= linesTotal}
+              onClick={() => setLineOffset((o) => o + 25)}
+              className="rounded border border-zinc-800 bg-zinc-900 px-3 py-1 hover:bg-zinc-800 disabled:opacity-40"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Inline Line Editor Modal */}
+      {editingLine && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-xl border border-zinc-800 bg-[#141720] p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between">
+              <h4 className="text-sm font-semibold text-zinc-100">编辑台词 #{editingLine.line_id}</h4>
+              <span className="font-mono text-[11px] text-zinc-500">{editingLine.loc_key}</span>
+            </div>
+            <div className="rounded-lg bg-zinc-950 p-2.5 text-xs text-zinc-400">原文：{editingLine.clean_text}</div>
+            {lineError && <div className="rounded-lg bg-rose-500/10 p-2.5 text-xs text-rose-300">{lineError}</div>}
+            <div className="text-xs">
+              <label className="mb-1 block text-zinc-400">日文文本 jp_text</label>
+              <textarea
+                rows={2}
+                value={editingLine.jp_text || ""}
+                onChange={(e) => setEditingLine({ ...editingLine, jp_text: e.target.value })}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-2 text-zinc-100"
+              />
+            </div>
+            <div className="text-xs">
+              <label className="mb-1 block text-zinc-400">TTS 合成文本（支持 &lt;whisper&gt; / &lt;soft&gt; / [gasp]）</label>
+              <textarea
+                rows={2}
+                value={editingLine.tts_text || ""}
+                onChange={(e) => setEditingLine({ ...editingLine, tts_text: e.target.value })}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-2 text-zinc-100"
+              />
+            </div>
+            <div className="text-xs">
+              <label className="mb-1 block text-zinc-400">语气描述 style_caption</label>
+              <input
+                value={editingLine.style_caption || ""}
+                onChange={(e) => setEditingLine({ ...editingLine, style_caption: e.target.value })}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingLine(null)}
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => void saveEditedLine()}
+                className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+              >
+                <Save className="h-3.5 w-3.5" /> 保存并标为待重合成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

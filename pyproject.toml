@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rpgmaker-voice"
+version = "0.2.0"
+description = "End-to-end AI voice-acting studio & CLI for RPG Maker games (XP/VX/VXAce/MV/MZ) with Local NVIDIA GPU & Google Colab Irodori-TTS v5 backends, local ONNX emotion tagging, and non-destructive injection"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+keywords = ["rpg-maker", "tts", "voice-acting", "irodori-tts", "ai-dubbing", "game-modding"]
+dependencies = [
+    "click>=8.1",
+    "httpx>=0.27",
+    "mcp>=1.0",
+    "pillow>=10.0",
+    "pydantic>=2.6",
+    "rubymarshal>=1.2",
+    "starlette>=0.38",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+local-style = [
+    "onnxruntime>=1.18",
+    "tokenizers>=0.19",
+    "numpy>=1.26",
+    "scikit-learn>=1.5",
+    "joblib>=1.4",
+]
+colab = [
+    "google-colab-cli>=0.1",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+rpgv = "rpgv.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["rpgv*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
