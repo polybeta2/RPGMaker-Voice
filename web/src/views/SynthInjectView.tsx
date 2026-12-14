@@ -125,7 +125,9 @@ export function SynthInjectView({
     }
   };
 
-  const runLineScript = async (mode: "translate_missing" | "annotate_style" | "annotate_local") => {
+  const runLineScript = async (
+    mode: "translate_missing" | "annotate_style" | "annotate_local" | "annotate_hybrid"
+  ) => {
     setBusy(mode);
     setMsg(null);
     try {
@@ -305,25 +307,35 @@ export function SynthInjectView({
               disabled={busy !== ""}
               onClick={() => void runLineScript("annotate_local")}
               className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
-              title={`无需 API Key，使用 ${localStyleLabel} 极速自动标注 style_caption 与 Irodori-TTS 情感标签`}
+              title={`无需 API Key，使用 ${localStyleLabel} + 场景时序平滑/表情锚定极速自动标注`}
             >
-              <Cpu className="h-3.5 w-3.5" /> 本地小模型加语气（0 Token）
+              <Cpu className="h-3.5 w-3.5" /> 本地场景平滑加语气（0 Token）
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => void runLineScript("annotate_hybrid")}
+              className="flex items-center gap-1.5 rounded-lg border border-fuchsia-500/45 bg-fuchsia-500/15 px-3 py-1.5 text-xs font-medium text-fuchsia-200 hover:bg-fuchsia-500/25 disabled:opacity-40"
+              title="推荐：先让 LLM 通读整场戏输出低耗 Scene Beat Map，再由本地模型融合生成逐句复合语气（输出省 10~20 倍）"
+            >
+              <Sparkles className="h-3.5 w-3.5" /> 场景导演混合加语气（推荐）
             </button>
             <button
               type="button"
               disabled={busy !== ""}
               onClick={() => void runLineScript("annotate_style")}
               className="flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/25 disabled:opacity-40"
-              title="调用已配置的 LLM API 生成更细腻的上下文语气描述"
+              title="全量 LLM 场景滑动窗口精标（含旁白/表情切换/跨批记忆，适合重点剧情）"
             >
-              <Sparkles className="h-3.5 w-3.5" /> AI API 加情感标签
+              <Sparkles className="h-3.5 w-3.5" /> AI 场景精标（全量）
             </button>
           </div>
         </div>
         <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] text-zinc-400">
-          💡 <strong className="text-zinc-200">语气标注双方案可选</strong>：
-          <span className="text-amber-300">① 本地内置小模型</span>（当前引擎：<code className="text-zinc-200">{localStyleLabel}</code>，0 API 费用、CPU 秒级跑完万句、100% 保留原文防错标签）；
-          <span className="text-violet-300">② AI API</span>（上下文理解更细腻，适合重点剧情/主角精修，需配置 LLM Key）。
+          💡 <strong className="text-zinc-200">语气标注三档可选（均已支持场景连续性防跳戏）</strong>：
+          <span className="text-amber-300">① 本地场景平滑</span>（当前引擎：<code className="text-zinc-200">{localStyleLabel}</code>，0 API 费用、含表情差分惯性锁 + BGM/气泡先验）；
+          <span className="text-fuchsia-300">② 场景导演混合</span>（性价比最高：LLM 通读整场戏定情绪分段，本地模型逐句融合微调，Token 省 10~20 倍）；
+          <span className="text-violet-300">③ AI 场景全量精标</span>（带旁白上下文与滑动窗口记忆，适合核心主线精修）。
         </div>
       </div>
 

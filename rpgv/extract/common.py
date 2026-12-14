@@ -33,6 +33,60 @@ DEFAULT_SYSTEM_SKIP_PATTERNS = [
 ]
 
 
+# Standard RPG Maker balloon icon IDs (command 213: Show Balloon Icon)
+_BALLOON_ICON_NAMES: dict[int, str] = {
+    1: "exclamation",
+    2: "question",
+    3: "music",
+    4: "heart",
+    5: "anger",
+    6: "sweat",
+    7: "frustration",
+    8: "silence",
+    9: "lightbulb",
+    10: "zzz",
+}
+
+# Notable dramatic SE filename keywords (command 250: Play SE); skips noisy cursor/menu ticks
+_RE_DRAMATIC_SE = re.compile(
+    r"(?:damage|slash|blow|crash|thunder|scream|heart|kiss|slap|gasp|boom|explosion|"
+    r"shock|bell|cry|laugh|cough|hit|sword|gun|magic|dark|roar|growl|monster|fall|collapse|"
+    r"door|knock|kiss|moan|pant|heartbeat|alarm|warning|surprise|stomp|punch|kick)",
+    re.IGNORECASE,
+)
+
+
+def _decode_audio_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if hasattr(val, "text"):
+        val = getattr(val, "text")
+    if isinstance(val, bytes):
+        for enc in ("utf-8", "cp932", "gb18030"):
+            try:
+                return val.decode(enc).strip()
+            except UnicodeDecodeError:
+                continue
+        return val.decode("utf-8", errors="replace").strip()
+    return str(val).strip()
+
+
+def _extract_audio_name(param: Any) -> str:
+    """Extract BGM/SE filename from MV/MZ dict, RGSS RubyObject (@name), or string."""
+    if param is None:
+        return ""
+    if isinstance(param, str):
+        return param.strip()
+    if isinstance(param, dict):
+        return _decode_audio_str(param.get("name"))
+    attrs = getattr(param, "attributes", None)
+    if isinstance(attrs, dict):
+        for k in ("@name", b"@name", "name", b"name"):
+            if k in attrs:
+                return _decode_audio_str(attrs[k])
+    return ""
+
+
 class ExtractedLine(BaseModel):
     loc_key: str
     source_file: str
@@ -43,6 +97,8 @@ class ExtractedLine(BaseModel):
     face_name: str = ""
     face_index: int = 0
     picture_name: str = ""
+    bgm_name: str = ""
+    scene_cues: str = ""
     raw_speaker: str = ""
     raw_text: str
     clean_text: str
@@ -125,12 +181,15 @@ def extract_command_list(
     actor_names: dict[int, str],
     extra_skip_patterns: list[str] | None = None,
 ) -> list[ExtractedLine]:
-    """Group contiguous 101 + 401... event commands into ExtractedLine items."""
+    """Group contiguous 101 + 401... event commands into ExtractedLine items with native RPG Maker scene signals."""
     cmd_list = list(commands)
     results: list[ExtractedLine] = []
     active_pics: dict[int, str] = {}
     last_pic_name = ""
     last_pic_idx = -999
+    current_bgm = ""
+    # Pending one-shot director cues: list of (cmd_index, cue_label) attached to the next nearby dialogue block
+    pending_cues: list[tuple[int, str]] = []
     i = 0
     n = len(cmd_list)
 
@@ -141,8 +200,62 @@ def extract_command_list(
             return next(iter(active_pics.values()))
         return ""
 
+    def _consume_cues(cur_idx: int) -> str:
+        nonlocal pending_cues
+        if not pending_cues:
+            return ""
+        kept: list[str] = []
+        seen: set[str] = set()
+        for c_idx, label in pending_cues:
+            if (cur_idx - c_idx) <= 8 and label not in seen:
+                seen.add(label)
+                kept.append(label)
+        pending_cues = []
+        return ",".join(kept)
+
     while i < n:
         code, params = cmd_list[i]
+        if code == 241:
+            # Play BGM: params[0] = AudioFile / RPG::BGM
+            if params:
+                current_bgm = _extract_audio_name(params[0])
+            i += 1
+            continue
+        if code == 242:
+            # Fadeout BGM
+            current_bgm = ""
+            i += 1
+            continue
+        if code == 213:
+            # Show Balloon Icon: params[0]=character_id, params[1]=balloon_id
+            if len(params) >= 2:
+                try:
+                    bid = int(params[1])
+                except (TypeError, ValueError):
+                    bid = 0
+                bname = _BALLOON_ICON_NAMES.get(bid)
+                if bname:
+                    pending_cues.append((i, f"balloon:{bname}"))
+            i += 1
+            continue
+        if code == 224:
+            # Screen Flash
+            pending_cues.append((i, "flash"))
+            i += 1
+            continue
+        if code == 225:
+            # Screen Shake
+            pending_cues.append((i, "shake"))
+            i += 1
+            continue
+        if code == 250:
+            # Play SE: only capture notable dramatic SEs (skip UI ticks)
+            if params:
+                se_name = _extract_audio_name(params[0])
+                if se_name and _RE_DRAMATIC_SE.search(se_name):
+                    pending_cues.append((i, f"se:{se_name}"))
+            i += 1
+            continue
         if code == 231:
             # Show Picture: params[0]=picture_id, params[1]=name
             if len(params) >= 2 and isinstance(params[1], str) and params[1].strip():
@@ -172,6 +285,7 @@ def extract_command_list(
         if code == 101:
             start_idx = i
             pic_name = _resolve_picture(start_idx)
+            cues_str = _consume_cues(start_idx)
             face_name = str(params[0]) if len(params) > 0 and params[0] is not None else ""
             face_index = int(params[1]) if len(params) > 1 and isinstance(params[1], int) else 0
             mz_speaker = str(params[4]).strip() if len(params) > 4 and params[4] is not None else ""
@@ -200,6 +314,8 @@ def extract_command_list(
                     face_name=face_name,
                     face_index=face_index,
                     picture_name=pic_name,
+                    bgm_name=current_bgm,
+                    scene_cues=cues_str,
                     raw_speaker=raw_speaker,
                     raw_text=raw_text,
                     clean_text=clean_text,
@@ -211,6 +327,7 @@ def extract_command_list(
             # Orphan 401 block without preceding 101
             start_idx = i
             pic_name = _resolve_picture(start_idx)
+            cues_str = _consume_cues(start_idx)
             text_lines = []
             while i < n and cmd_list[i][0] == 401:
                 p = cmd_list[i][1]
@@ -230,6 +347,8 @@ def extract_command_list(
                     page_index=page_index,
                     cmd_index=start_idx,
                     picture_name=pic_name,
+                    bgm_name=current_bgm,
+                    scene_cues=cues_str,
                     raw_speaker=inline_speaker,
                     raw_text=raw_text,
                     clean_text=clean_text,

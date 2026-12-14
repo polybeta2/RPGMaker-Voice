@@ -173,10 +173,13 @@ export const api = {
   prepareScript: (
     slug: string,
     payload: {
-      mode: "translate_missing" | "annotate_style" | "annotate_local";
+      mode: "translate_missing" | "annotate_style" | "annotate_local" | "annotate_hybrid";
       speaker_id?: string;
       limit?: number;
       overwrite?: boolean;
+      scene_smoothing?: boolean;
+      use_scene_beats?: boolean;
+      context_overlap?: number;
     }
   ) =>
     req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/prepare/script`, {

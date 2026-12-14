@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS lines (
     face_name      TEXT NOT NULL DEFAULT '',
     face_index     INTEGER NOT NULL DEFAULT 0,
     picture_name   TEXT NOT NULL DEFAULT '',
+    bgm_name       TEXT NOT NULL DEFAULT '',
+    scene_cues     TEXT NOT NULL DEFAULT '',
     raw_speaker    TEXT NOT NULL DEFAULT '',
     raw_text       TEXT NOT NULL,
     clean_text     TEXT NOT NULL,
@@ -72,6 +74,18 @@ CREATE INDEX IF NOT EXISTS idx_lines_speaker ON lines(speaker_id, status);
 CREATE INDEX IF NOT EXISTS idx_lines_dedup ON lines(dedup_key);
 CREATE INDEX IF NOT EXISTS idx_lines_text_hash ON lines(text_hash);
 CREATE INDEX IF NOT EXISTS idx_lines_source_event ON lines(source_file, event_id);
+CREATE INDEX IF NOT EXISTS idx_lines_scene_order ON lines(source_file, event_id, page_index, cmd_index);
+
+CREATE TABLE IF NOT EXISTS scene_beats (
+    scene_key       TEXT PRIMARY KEY,
+    source_file     TEXT NOT NULL,
+    event_id        INTEGER,
+    page_index      INTEGER NOT NULL DEFAULT 0,
+    scene_mood      TEXT NOT NULL DEFAULT '',
+    beats_json      TEXT NOT NULL DEFAULT '[]',
+    model_used      TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 CREATE TABLE IF NOT EXISTS runs (
     run_id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,6 +112,8 @@ _SPEAKER_MIGRATIONS: list[tuple[str, str]] = [
 
 _LINE_MIGRATIONS: list[tuple[str, str]] = [
     ("picture_name", "TEXT NOT NULL DEFAULT ''"),
+    ("bgm_name", "TEXT NOT NULL DEFAULT ''"),
+    ("scene_cues", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -605,7 +621,8 @@ class ProjectDB:
     def insert_lines(self, rows: Iterable[dict[str, Any]]) -> int:
         cols = [
             "loc_key", "source_file", "map_id", "event_id", "page_index", "cmd_index",
-            "face_name", "face_index", "picture_name", "raw_speaker", "raw_text", "clean_text",
+            "face_name", "face_index", "picture_name", "bgm_name", "scene_cues",
+            "raw_speaker", "raw_text", "clean_text",
             "text_hash", "alt_text_hash", "speaker_id", "jp_text", "jp_source",
             "style_caption", "tts_text", "dedup_key", "status", "skip_reason",
             "audio_relpath", "duration_ms", "model_used",
@@ -621,6 +638,8 @@ class ProjectDB:
             face_name = excluded.face_name,
             face_index = excluded.face_index,
             picture_name = CASE WHEN excluded.picture_name != '' THEN excluded.picture_name ELSE lines.picture_name END,
+            bgm_name = CASE WHEN excluded.bgm_name != '' THEN excluded.bgm_name ELSE lines.bgm_name END,
+            scene_cues = CASE WHEN excluded.scene_cues != '' THEN excluded.scene_cues ELSE lines.scene_cues END,
             raw_speaker = excluded.raw_speaker,
             updated_at = datetime('now')
         """
@@ -636,6 +655,8 @@ class ProjectDB:
                 r.get("face_name", ""),
                 r.get("face_index", 0),
                 r.get("picture_name", ""),
+                r.get("bgm_name", ""),
+                r.get("scene_cues", ""),
                 r.get("raw_speaker", ""),
                 r["raw_text"],
                 r["clean_text"],
@@ -1101,3 +1122,73 @@ class ProjectDB:
         )
         self.bump_rev(commit=False)
         self.conn.commit()
+
+    # --- Scene Beat Maps (Hybrid LLM Scene Director) ---
+
+    @staticmethod
+    def make_scene_key(source_file: str, event_id: int | None, page_index: int = 0) -> str:
+        ev_str = "none" if event_id is None else str(int(event_id))
+        return f"{source_file}::ev={ev_str}::pg={int(page_index)}"
+
+    def upsert_scene_beat(
+        self,
+        *,
+        source_file: str,
+        event_id: int | None,
+        page_index: int,
+        scene_mood: str,
+        beats: list[dict[str, Any]],
+        model_used: str = "",
+    ) -> str:
+        skey = self.make_scene_key(source_file, event_id, page_index)
+        beats_json = json.dumps(beats, ensure_ascii=False)
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO scene_beats (
+                    scene_key, source_file, event_id, page_index, scene_mood, beats_json, model_used, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(scene_key) DO UPDATE SET
+                    scene_mood = excluded.scene_mood,
+                    beats_json = excluded.beats_json,
+                    model_used = excluded.model_used,
+                    updated_at = datetime('now')
+                """,
+                (skey, source_file, event_id, int(page_index), scene_mood, beats_json, model_used),
+            )
+            self.bump_rev(commit=False)
+        return skey
+
+    def get_scene_beat(self, source_file: str, event_id: int | None, page_index: int = 0) -> dict[str, Any] | None:
+        skey = self.make_scene_key(source_file, event_id, page_index)
+        row = self.conn.execute("SELECT * FROM scene_beats WHERE scene_key = ?", (skey,)).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["beats"] = json.loads(d.get("beats_json") or "[]")
+        except json.JSONDecodeError:
+            d["beats"] = []
+        return d
+
+    def get_all_scene_beats(self) -> dict[str, dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM scene_beats").fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            try:
+                d["beats"] = json.loads(d.get("beats_json") or "[]")
+            except json.JSONDecodeError:
+                d["beats"] = []
+            out[str(d["scene_key"])] = d
+        return out
+
+    def count_scene_beats(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) FROM scene_beats").fetchone()
+        return int(row[0]) if row else 0
+
+    def clear_scene_beats(self) -> int:
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM scene_beats")
+            self.bump_rev(commit=False)
+        return int(cur.rowcount or 0)

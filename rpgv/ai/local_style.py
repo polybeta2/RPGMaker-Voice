@@ -53,6 +53,32 @@ _RE_PAIN_WORD = re.compile(r"苦し|痛い|痛っ|くっ…|ぐっ…|うぐっ|
 _RE_TEASE_WORD = re.compile(r"どうかしら|どうかな|気持ちいい|いいでしょ|可愛い|かわいい|お似合い|逃げる|ほら[、,]|さあ[、,]")
 _RE_EMPHASIS_ADVERB = re.compile(r"(絶対に|必ず|決して|本当に|まったく|厚かましくも|盗人のように|どしどし|今すぐ|余の沽券)")
 
+# Stage direction / narrator & BGM / scene-cue emotion detectors (Part A + D)
+_RE_NARRATOR_AFFECTION = re.compile(
+    r"頬を赤らめ|照れ|甘え|すり寄|抱きつ|寄り添|微笑|優しく|くすくす|可愛|うっとり|顔を赤く|撫で|キス|口づけ"
+)
+_RE_NARRATOR_TENSE = re.compile(r"殺気|睨み|剣を抜|襲い掛|爆発|震え|悲鳴|血|倒れ|怒鳴|激昂|敵意|戦闘")
+_RE_NARRATOR_SAD = re.compile(r"涙|泣き|すすり|悲し|俯き|寂し|別れ|失っ|項垂れ|静かに目を閉じ")
+
+_RE_BGM_BATTLE = re.compile(r"boss|battle|crisis|danger|enemy|war|fight|chaos|attack|sitenno|combat|urgent", re.IGNORECASE)
+_RE_BGM_SAD = re.compile(r"sad|sorrow|requiem|elegy|cry|tear|melancholy|memory|tragic|lonely|farewell", re.IGNORECASE)
+_RE_BGM_WARM = re.compile(r"sweet|love|romance|gentle|warm|inn|town|village|daily|peace|comedy|fun|happy|heal|home|mura", re.IGNORECASE)
+_RE_BGM_INTIMATE = re.compile(r"ero|ecchi|night|seduce|lust|tempt|h_scene|scene_h|pink|bedroom", re.IGNORECASE)
+_RE_BGM_TENSE = re.compile(r"horror|dark|creepy|dungeon|ominous|mystery|castle|demon|maou|cave|danger", re.IGNORECASE)
+
+EMOTION_CLASSES: tuple[str, ...] = (
+    "Angry",
+    "Disgusted",
+    "Embarrassed",
+    "Fearful",
+    "Happy",
+    "Sad",
+    "Surprised",
+    "Neutral",
+    "Sexual1",
+    "Sexual2",
+)
+
 # Canonical archetype -> (Japanese style_caption, Tier-1 English delivery tag)
 ARCHETYPE_MAP: dict[str, tuple[str, str]] = {
     # SFW archetypes
@@ -60,6 +86,11 @@ ARCHETYPE_MAP: dict[str, tuple[str, str]] = {
     "sfw_polite": ("落ち着いた丁寧な口調で", "calm, polite"),
     "sfw_dignified": ("威厳をもって落ち着いた口調で", "authoritative, calm"),
     "sfw_gentle": ("優しく穏やかな口調で", "gentle, warm"),
+    "sfw_affectionate": ("甘えるように柔らかな口調で", "affectionate, warm"),
+    "sfw_playful_strict": ("甘えるような柔らかな空気を保ちつつ、少し強がる口調で", "playful, assertive"),
+    "sfw_gentle_firm": ("優しさと落ち着きを保ちつつ、芯のある口調で", "gentle, steady"),
+    "sfw_tease_proud": ("余裕と可愛げを滲ませながら、得意げに語る", "playful, boastful"),
+    "sfw_warm_reassure": ("相手を気遣うように温かく寄り添う声で", "warm, reassuring"),
     "sfw_cheerful": ("明るく軽快に弾む声で", "cheerful, animated"),
     "sfw_playful": ("楽しげにお茶目な口調で", "playful, amused"),
     "sfw_teasing": ("余裕をもってからかうように", "playful, teasing"),
@@ -90,6 +121,383 @@ ARCHETYPE_MAP: dict[str, tuple[str, str]] = {
     "r18_flustered": ("戸惑いながら息を乱して慌てる", "flustered, breathless"),
     "r18_tremble_breath": ("息を乱しながら震える声で", "breathy, trembling"),
 }
+
+_BEAT_MOOD_PRIORS: dict[str, dict[str, float]] = {
+    "affectionate": {"Happy": 0.40, "Embarrassed": 0.30, "Sexual1": 0.12, "Neutral": 0.18},
+    "playful": {"Happy": 0.58, "Embarrassed": 0.12, "Neutral": 0.30},
+    "gentle": {"Happy": 0.36, "Neutral": 0.48, "Embarrassed": 0.10, "Sad": 0.06},
+    "comedic": {"Happy": 0.55, "Surprised": 0.20, "Neutral": 0.25},
+    "intimate": {"Sexual1": 0.45, "Embarrassed": 0.25, "Sexual2": 0.15, "Happy": 0.15},
+    "sad": {"Sad": 0.62, "Neutral": 0.26, "Fearful": 0.12},
+    "tense": {"Fearful": 0.40, "Angry": 0.28, "Surprised": 0.14, "Neutral": 0.18},
+    "angry": {"Angry": 0.64, "Disgusted": 0.16, "Neutral": 0.20},
+    "serious": {"Neutral": 0.58, "Angry": 0.16, "Fearful": 0.14, "Sad": 0.12},
+    "neutral": {"Neutral": 0.72, "Happy": 0.14, "Sad": 0.14},
+}
+
+_WARM_SCENE_MOODS = frozenset({"affectionate", "playful", "gentle", "comedic", "intimate"})
+
+
+def _normalize_probs(raw: dict[str, float]) -> dict[str, float]:
+    out = {c: max(0.0, float(raw.get(c, 0.0))) for c in EMOTION_CLASSES}
+    tot = sum(out.values())
+    if tot <= 1e-9:
+        out["Neutral"] = 1.0
+        return out
+    return {c: v / tot for c, v in out.items()}
+
+
+def _infer_bgm_prior(bgm_name: str) -> dict[str, float] | None:
+    b = (bgm_name or "").strip()
+    if not b:
+        return None
+    if _RE_BGM_INTIMATE.search(b):
+        return _normalize_probs({"Sexual1": 0.42, "Embarrassed": 0.28, "Happy": 0.15, "Neutral": 0.15})
+    if _RE_BGM_BATTLE.search(b):
+        return _normalize_probs({"Angry": 0.38, "Fearful": 0.28, "Surprised": 0.12, "Neutral": 0.22})
+    if _RE_BGM_SAD.search(b):
+        return _normalize_probs({"Sad": 0.55, "Neutral": 0.30, "Fearful": 0.15})
+    if _RE_BGM_WARM.search(b):
+        return _normalize_probs({"Happy": 0.48, "Neutral": 0.38, "Embarrassed": 0.14})
+    if _RE_BGM_TENSE.search(b):
+        return _normalize_probs({"Fearful": 0.38, "Neutral": 0.42, "Angry": 0.20})
+    return None
+
+
+def _infer_cue_signals(scene_cues: str) -> tuple[dict[str, float] | None, bool]:
+    """Parse comma-separated RPG Maker scene cues into (emotion_prior, is_turning_point)."""
+    raw = (scene_cues or "").strip().lower()
+    if not raw:
+        return None, False
+    tokens = [t.strip() for t in raw.split(",") if t.strip()]
+    acc: dict[str, float] = {c: 0.0 for c in EMOTION_CLASSES}
+    has_emo = False
+    turning_point = False
+    for tok in tokens:
+        if tok == "balloon:heart":
+            acc["Happy"] += 0.45
+            acc["Embarrassed"] += 0.35
+            acc["Sexual1"] += 0.20
+            has_emo = True
+        elif tok == "balloon:anger":
+            acc["Angry"] += 0.78
+            acc["Disgusted"] += 0.22
+            has_emo = True
+            turning_point = True
+        elif tok == "balloon:sweat":
+            acc["Embarrassed"] += 0.48
+            acc["Fearful"] += 0.32
+            acc["Neutral"] += 0.20
+            has_emo = True
+        elif tok == "balloon:exclamation":
+            acc["Surprised"] += 0.75
+            acc["Fearful"] += 0.15
+            acc["Neutral"] += 0.10
+            has_emo = True
+            turning_point = True
+        elif tok == "balloon:music":
+            acc["Happy"] += 0.80
+            acc["Neutral"] += 0.20
+            has_emo = True
+        elif tok in ("balloon:silence", "balloon:frustration"):
+            acc["Sad"] += 0.40
+            acc["Disgusted"] += 0.25
+            acc["Neutral"] += 0.35
+            has_emo = True
+        elif tok in ("shake", "flash") or tok.startswith("se:"):
+            turning_point = True
+            if tok in ("shake", "flash"):
+                acc["Surprised"] += 0.30
+                acc["Fearful"] += 0.25
+                acc["Angry"] += 0.20
+                acc["Neutral"] += 0.25
+                has_emo = True
+    return (_normalize_probs(acc) if has_emo else None), turning_point
+
+
+def _synthesize_rule_probs(text: str, *, is_narrator: bool = False, is_r18: bool = False) -> dict[str, float]:
+    """Fallback soft emotion vector when ONNX probabilities are absent (works in pure-rule mode too)."""
+    raw = (text or "").strip()
+    scores: dict[str, float] = {"Neutral": 0.45}
+    if not raw:
+        return _normalize_probs(scores)
+
+    if is_narrator:
+        if _RE_NARRATOR_AFFECTION.search(raw):
+            return _normalize_probs({"Happy": 0.42, "Embarrassed": 0.36, "Sexual1": 0.12, "Neutral": 0.10})
+        if _RE_NARRATOR_TENSE.search(raw):
+            return _normalize_probs({"Angry": 0.38, "Fearful": 0.34, "Surprised": 0.18, "Neutral": 0.10})
+        if _RE_NARRATOR_SAD.search(raw):
+            return _normalize_probs({"Sad": 0.65, "Neutral": 0.25, "Fearful": 0.10})
+        return _normalize_probs({"Neutral": 0.80, "Happy": 0.10, "Sad": 0.10})
+
+    n_heart = raw.count("♡") + raw.count("♥")
+    n_excl = raw.count("！") + raw.count("!")
+    if n_heart >= 1:
+        scores["Sexual1"] = scores.get("Sexual1", 0.0) + (0.50 if is_r18 else 0.28)
+        scores["Embarrassed"] = scores.get("Embarrassed", 0.0) + 0.32
+        scores["Happy"] = scores.get("Happy", 0.0) + 0.30
+    if _RE_LAUGH_WARM.search(raw) or "♪" in raw:
+        scores["Happy"] = scores.get("Happy", 0.0) + 0.65
+    if _RE_LAUGH_TEASE.search(raw) or _RE_TEASE_WORD.search(raw):
+        scores["Happy"] = scores.get("Happy", 0.0) + 0.48
+        scores["Embarrassed"] = scores.get("Embarrassed", 0.0) + 0.15
+    if _RE_SOB.search(raw):
+        scores["Sad"] = scores.get("Sad", 0.0) + 0.78
+    if _RE_SHOCK.search(raw) or "！？" in raw:
+        scores["Surprised"] = scores.get("Surprised", 0.0) + 0.68
+    if _RE_SCOLD.search(raw) and n_excl >= 1:
+        scores["Angry"] = scores.get("Angry", 0.0) + 0.62
+    if _RE_URGENT.search(raw) and n_excl >= 1:
+        scores["Fearful"] = scores.get("Fearful", 0.0) + 0.58
+    if _RE_STUTTER.search(raw):
+        scores["Embarrassed"] = scores.get("Embarrassed", 0.0) + 0.34
+        scores["Fearful"] = scores.get("Fearful", 0.0) + 0.22
+    if _RE_DEFLATED_END.search(raw):
+        scores["Sad"] = scores.get("Sad", 0.0) + 0.35
+    if is_r18 and len(_RE_SMALL_KANA.findall(raw)) >= 1:
+        scores["Sexual1"] = scores.get("Sexual1", 0.0) + 0.45
+        scores["Sexual2"] = scores.get("Sexual2", 0.0) + 0.25
+    return _normalize_probs(scores)
+
+
+def _derive_scene_mood(probs: dict[str, float], *, cues: str = "", beat_mood_tag: str = "") -> str:
+    tag = (beat_mood_tag or "").strip().lower()
+    if tag in _BEAT_MOOD_PRIORS:
+        return tag
+    warm_mass = probs.get("Happy", 0.0) + probs.get("Embarrassed", 0.0) + probs.get("Sexual1", 0.0)
+    if "balloon:heart" in (cues or "").lower():
+        return "affectionate"
+    if probs.get("Sexual1", 0.0) + probs.get("Sexual2", 0.0) >= 0.44:
+        return "intimate"
+    if warm_mass >= 0.46 and (
+        probs.get("Embarrassed", 0.0) >= 0.15 or probs.get("Sexual1", 0.0) >= 0.12
+    ):
+        return "affectionate"
+    if probs.get("Happy", 0.0) >= 0.42:
+        return "playful"
+    if probs.get("Sad", 0.0) >= 0.42:
+        return "sad"
+    if probs.get("Fearful", 0.0) >= 0.42:
+        return "tense"
+    if probs.get("Angry", 0.0) >= 0.48:
+        return "angry"
+    return ""
+
+
+def smooth_scene_emotions(
+    scene_rows: list[dict[str, Any]],
+    *,
+    raw_probs_by_lid: dict[int, dict[str, float]] | None = None,
+    beat_mood_by_lid: dict[int, str] | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Scene-level bidirectional context + same-speaker expression-anchored emotion smoothing.
+
+    Preserves continuity across a scene so an affectionate/playful scene does not abruptly snap
+    into harsh/commanding delivery just because a single line uses archaic pronouns or '!'.
+    """
+    n = len(scene_rows)
+    if n == 0:
+        return {}
+
+    raw_map = raw_probs_by_lid or {}
+    beat_map = beat_mood_by_lid or {}
+
+    # 1. Build base per-line 10-class distributions (ONNX softmax or rule fallback + cue/BGM/beat priors)
+    base_probs: list[dict[str, float]] = []
+    cue_turns: list[bool] = []
+    for r in scene_rows:
+        lid = int(r["line_id"])
+        sid = str(r.get("speaker_id") or "narrator")
+        is_narr = sid == "narrator"
+        text = str(r.get("jp_text") or r.get("clean_text") or "")
+        is_r18 = bool(r.get("is_r18"))
+
+        if lid in raw_map and raw_map[lid]:
+            p = _normalize_probs(raw_map[lid])
+        else:
+            p = _synthesize_rule_probs(text, is_narrator=is_narr, is_r18=is_r18)
+
+        cue_p, is_turn = _infer_cue_signals(str(r.get("scene_cues") or ""))
+        cue_turns.append(is_turn)
+        if cue_p is not None:
+            p = _normalize_probs({c: 0.65 * p[c] + 0.35 * cue_p[c] for c in EMOTION_CLASSES})
+
+        bgm_p = _infer_bgm_prior(str(r.get("bgm_name") or ""))
+        if bgm_p is not None:
+            p = _normalize_probs({c: 0.88 * p[c] + 0.12 * bgm_p[c] for c in EMOTION_CLASSES})
+
+        btag = (beat_map.get(lid) or "").strip().lower()
+        if btag in _BEAT_MOOD_PRIORS:
+            bp = _normalize_probs(_BEAT_MOOD_PRIORS[btag])
+            p = _normalize_probs({c: 0.62 * p[c] + 0.38 * bp[c] for c in EMOTION_CLASSES})
+
+        base_probs.append(p)
+
+    # 2. Detect scene turning points (face change, picture/BGM change, shake/flash/anger/exclamation)
+    face_locked_flags: list[bool] = [False] * n
+    face_changed_flags: list[bool] = [False] * n
+    scene_break_flags: list[bool] = [False] * n
+    last_face_by_spk: dict[str, tuple[str, int]] = {}
+    prev_pic = ""
+    prev_bgm = ""
+    for i, r in enumerate(scene_rows):
+        sid = str(r.get("speaker_id") or "narrator")
+        fn = str(r.get("face_name") or "")
+        fi = int(r.get("face_index") or 0)
+        pic = str(r.get("picture_name") or "")
+        bgm = str(r.get("bgm_name") or "")
+        if fn:
+            cur_face = (fn, fi)
+            prev_face = last_face_by_spk.get(sid)
+            if prev_face is not None:
+                if cur_face == prev_face:
+                    face_locked_flags[i] = True
+                else:
+                    face_changed_flags[i] = True
+            last_face_by_spk[sid] = cur_face
+        if (pic and prev_pic and pic != prev_pic) or (bgm and prev_bgm and bgm != prev_bgm) or cue_turns[i]:
+            scene_break_flags[i] = True
+        if pic:
+            prev_pic = pic
+        if bgm:
+            prev_bgm = bgm
+
+    # 3. Forward-backward neighborhood context (stops at explicit scene breaks!)
+    ctx_probs: list[dict[str, float]] = []
+    for i in range(n):
+        acc = {c: 0.0 for c in EMOTION_CLASSES}
+        w_sum = 0.0
+        for step in range(1, 5):
+            j = i - step
+            if j < 0:
+                break
+            if scene_break_flags[j + 1]:
+                break
+            w = 0.55 ** step
+            for c in EMOTION_CLASSES:
+                acc[c] += w * base_probs[j][c]
+            w_sum += w
+        for step in range(1, 4):
+            j = i + step
+            if j >= n:
+                break
+            if scene_break_flags[j]:
+                break
+            w = 0.45 ** step
+            for c in EMOTION_CLASSES:
+                acc[c] += w * base_probs[j][c]
+            w_sum += w
+        ctx_probs.append(_normalize_probs(acc) if w_sum > 0 else base_probs[i])
+
+    # 4. Sequential same-speaker inertia pass with face-lock anchoring & hostile-whiplash guard
+    spk_state: dict[str, dict[str, float]] = {}
+    out: dict[int, dict[str, Any]] = {}
+    for i, r in enumerate(scene_rows):
+        lid = int(r["line_id"])
+        sid = str(r.get("speaker_id") or "narrator")
+        p_self = base_probs[i]
+        p_ctx = ctx_probs[i]
+        prev_s = spk_state.get(sid)
+
+        if prev_s is None:
+            p_smooth = _normalize_probs({c: 0.72 * p_self[c] + 0.28 * p_ctx[c] for c in EMOTION_CLASSES})
+        else:
+            if face_locked_flags[i] and not scene_break_flags[i]:
+                w_self, w_spk, w_ctx = 0.44, 0.36, 0.20
+            elif face_changed_flags[i] or scene_break_flags[i]:
+                w_self, w_spk, w_ctx = 0.76, 0.12, 0.12
+            else:
+                w_self, w_spk, w_ctx = 0.56, 0.24, 0.20
+
+            prev_warm = prev_s["Happy"] + prev_s["Embarrassed"] + prev_s["Sexual1"]
+            if (
+                prev_warm >= 0.48
+                and not face_changed_flags[i]
+                and not scene_break_flags[i]
+                and p_self["Angry"] < 0.78
+                and "balloon:anger" not in str(r.get("scene_cues") or "").lower()
+            ):
+                p_self = _normalize_probs({
+                    c: (p_self[c] * 0.45 if c in ("Angry", "Disgusted") else p_self[c])
+                    for c in EMOTION_CLASSES
+                })
+
+            p_smooth = _normalize_probs({
+                c: w_self * p_self[c] + w_spk * prev_s[c] + w_ctx * p_ctx[c]
+                for c in EMOTION_CLASSES
+            })
+
+        spk_state[sid] = p_smooth
+        top_emo = max(EMOTION_CLASSES, key=lambda c: p_smooth[c])
+        top_conf = float(p_smooth[top_emo])
+        scene_mood = _derive_scene_mood(
+            p_smooth,
+            cues=str(r.get("scene_cues") or ""),
+            beat_mood_tag=beat_map.get(lid, ""),
+        )
+        out[lid] = {
+            "emotion": top_emo,
+            "confidence": round(top_conf, 4),
+            "probs": p_smooth,
+            "scene_mood": scene_mood,
+            "face_locked": face_locked_flags[i],
+            "face_changed": face_changed_flags[i],
+        }
+    return out
+
+
+def _fuse_beat_style_caption(
+    base_caption: str,
+    speaker_beat_mood: str,
+    *,
+    arch: str,
+) -> str:
+    """Blend a Scene Beat Map's speaker mood with a local archetype caption cleanly (<=64 chars)."""
+    beat = (speaker_beat_mood or "").strip().rstrip("。、, ")
+    if not beat:
+        return base_caption
+    if len(beat) > 48:
+        beat = beat[:46].rstrip("。、, ")
+
+    if arch in ("sfw_neutral", "sfw_polite", "sfw_dignified", "sfw_serious", "sfw_gentle", "sfw_affectionate"):
+        return beat
+
+    nuance_map: dict[str, str] = {
+        "sfw_playful_strict": "少し強がりながら",
+        "sfw_tease_proud": "得意げにからかいながら",
+        "sfw_gentle_firm": "芯を込めて",
+        "sfw_surprised": "驚いて声を上げながら",
+        "sfw_urgent": "焦って急かすように",
+        "sfw_angry": "怒りを滲ませて",
+        "sfw_command": "力強く言い切るように",
+        "sfw_crying": "涙ぐみながら",
+        "sfw_sad": "切なく声を落として",
+        "sfw_whisper": "声を潜めて囁くように",
+        "sfw_sigh": "小さく息をつきながら",
+        "sfw_hesitant": "少し戸惑いながら",
+        "sfw_embarrassed": "照れくさそうに",
+        "sfw_fearful": "怯えて震える声で",
+        "sfw_cheerful": "明るく弾む声で",
+        "sfw_playful": "お茶目に笑いながら",
+        "sfw_teasing": "からかうように",
+        "r18_pant_sweet": "息を乱しながら甘く喘ぐ",
+        "r18_tease_seductive": "妖艶にからかいながら",
+        "r18_shy_tremble": "恥ずかしそうに震えながら",
+        "r18_desperate_plead": "切羽詰まって訴えながら",
+        "r18_pain_gasp": "苦しげに息を詰まらせて",
+        "r18_scream_panic": "慌てて甲高く動揺しながら",
+        "r18_weak_sigh": "弱々しく吐息を漏らしながら",
+        "r18_flustered": "息を乱して戸惑いながら",
+        "r18_tremble_breath": "息を乱して震えながら",
+    }
+    nuance = nuance_map.get(arch, "")
+    if not nuance or nuance[:4] in beat:
+        return beat
+    combined = f"{beat}、{nuance}"
+    if len(combined) <= 64:
+        return combined
+    return beat
 
 
 @dataclass(frozen=True)
@@ -462,16 +870,30 @@ def generate_line_style(
     ml_confidence: float = 0.0,
     neural_emotion: str | None = None,
     neural_confidence: float = 0.0,
+    scene_mood: str = "",
+    speaker_beat_mood: str = "",
+    scene_cues: str = "",
+    bgm_name: str = "",
 ) -> tuple[str, str]:
     """Generate (style_caption, tts_text) locally with zero API calls and 100% Aratako Tier-1 tags.
 
-    Strictly preserves every character of `jp_text`.
+    Supports scene-level continuity (`scene_mood`, `speaker_beat_mood`, `scene_cues`, `bgm_name`)
+    so lexical register (e.g. archaic pronouns `余`/`のじゃ`) never causes tonal whiplash inside
+    affectionate/playful scenes. Strictly preserves every character of `jp_text`.
     """
     raw = (jp_text or "").strip()
     if not raw:
         return ("落ち着いた自然な口調で", "")
 
     prof = persona or PersonaProfile()
+    norm_scene_mood = (scene_mood or "").strip().lower()
+    is_warm_scene = norm_scene_mood in _WARM_SCENE_MOODS or ("balloon:heart" in (scene_cues or "").lower())
+    has_anger_cue = "balloon:anger" in (scene_cues or "").lower()
+    is_genuinely_hostile = bool(
+        has_anger_cue
+        or (_RE_SCOLD.search(raw) and (raw.count("！") + raw.count("!")) >= 2)
+        or (neural_emotion == "Angry" and neural_confidence >= 0.78)
+    )
     n = len(raw)
     n_excl = raw.count("！") + raw.count("!")
     n_q = raw.count("？") + raw.count("?")
@@ -515,9 +937,12 @@ def generate_line_style(
             scoped_tag = "fast"
             scoped_mode = "last_line" if has_newline else "full"
         elif (_RE_SCOLD.search(raw) or _RE_COMMAND.search(raw)) and n_excl >= 1:
-            arch = "sfw_angry" if _RE_SCOLD.search(raw) else "sfw_command"
-            scoped_tag = "forceful"
-            scoped_mode = "last_line" if has_newline else "full"
+            if is_warm_scene and not is_genuinely_hostile:
+                arch = "sfw_playful_strict"
+            else:
+                arch = "sfw_angry" if _RE_SCOLD.search(raw) else "sfw_command"
+                scoped_tag = "forceful"
+                scoped_mode = "last_line" if has_newline else "full"
         elif _RE_LAUGH_TEASE.search(raw):
             arch = "sfw_teasing" if (prof.seductive or prof.dignified or n_ell >= 2) else "sfw_playful"
             event_prefix = "[soft breathy chuckle]"
@@ -529,7 +954,9 @@ def generate_line_style(
             if _RE_LAUGH_WARM.search(raw):
                 event_prefix = "[soft breathy giggle]"
         elif n_excl >= 2:
-            if prof.dignified or _RE_ARCHAIC.search(raw):
+            if is_warm_scene and not is_genuinely_hostile:
+                arch = "sfw_tease_proud" if (prof.dignified or _RE_ARCHAIC.search(raw)) else "sfw_cheerful"
+            elif prof.dignified or _RE_ARCHAIC.search(raw):
                 arch = "sfw_proud"
                 scoped_tag = "forceful"
                 scoped_mode = "last_line" if has_newline else "full"
@@ -540,7 +967,14 @@ def generate_line_style(
                 scoped_tag = "forceful"
                 scoped_mode = "last_line" if has_newline else "full"
         elif n_excl == 1:
-            if _RE_ARCHAIC.search(raw) or prof.dignified:
+            if is_warm_scene and not is_genuinely_hostile:
+                if _RE_ARCHAIC.search(raw) or prof.dignified:
+                    arch = "sfw_playful_strict"
+                elif norm_scene_mood == "affectionate":
+                    arch = "sfw_affectionate"
+                else:
+                    arch = "sfw_cheerful"
+            elif _RE_ARCHAIC.search(raw) or prof.dignified:
                 arch = "sfw_proud"
                 scoped_tag = "forceful" if n >= 14 else None
                 scoped_mode = "excl_line" if has_newline else "full"
@@ -594,8 +1028,18 @@ def generate_line_style(
                 arch = "sfw_hesitant"
                 add_mid_pause = n >= 18
         else:
-            # Plain statement — adapt cleanly to speaker persona
-            if prof.dignified or _RE_ARCHAIC.search(raw):
+            # Plain statement — adapt cleanly to scene mood first, then speaker persona
+            if norm_scene_mood == "affectionate":
+                arch = "sfw_tease_proud" if (_RE_ARCHAIC.search(raw) and has_tilde) else "sfw_affectionate"
+            elif norm_scene_mood == "gentle":
+                arch = "sfw_warm_reassure" if prof.gentle else "sfw_gentle"
+            elif norm_scene_mood == "playful":
+                arch = "sfw_tease_proud" if (prof.dignified or _RE_ARCHAIC.search(raw)) else "sfw_playful"
+            elif norm_scene_mood == "sad":
+                arch = "sfw_sad"
+                scoped_tag = "soft"
+                scoped_mode = "last_line" if has_newline else "full"
+            elif prof.dignified or _RE_ARCHAIC.search(raw):
                 arch = "sfw_dignified"
             elif prof.seductive:
                 arch = "sfw_teasing" if has_tilde else "sfw_gentle"
@@ -649,10 +1093,15 @@ def generate_line_style(
                 neural_emotion != "Neutral" and neural_confidence >= 0.58
             ):
                 if neural_emotion == "Angry":
-                    arch = "sfw_command" if (prof.dignified or _RE_COMMAND.search(raw)) else "sfw_angry"
-                    if n_excl >= 1 or neural_confidence >= 0.65:
-                        scoped_tag = "forceful"
-                        scoped_mode = "last_line" if has_newline else "full"
+                    if is_warm_scene and not is_genuinely_hostile:
+                        arch = "sfw_playful_strict"
+                        if scoped_tag == "forceful":
+                            scoped_tag = None
+                    else:
+                        arch = "sfw_command" if (prof.dignified or _RE_COMMAND.search(raw)) else "sfw_angry"
+                        if n_excl >= 1 or neural_confidence >= 0.65:
+                            scoped_tag = "forceful"
+                            scoped_mode = "last_line" if has_newline else "full"
                 elif neural_emotion == "Disgusted":
                     if neural_confidence >= 0.55 or n_ell >= 2 or n_excl >= 1:
                         arch = "sfw_disgusted"
@@ -684,7 +1133,9 @@ def generate_line_style(
                         elif scoped_tag == "forceful":
                             scoped_tag = None
                 elif neural_emotion == "Happy":
-                    if prof.seductive and (n_q >= 1 or _RE_TEASE_WORD.search(raw) or has_tilde):
+                    if norm_scene_mood == "affectionate":
+                        arch = "sfw_playful_strict" if (n_excl >= 1 and (prof.dignified or _RE_ARCHAIC.search(raw))) else "sfw_affectionate"
+                    elif prof.seductive and (n_q >= 1 or _RE_TEASE_WORD.search(raw) or has_tilde):
                         arch = "sfw_teasing"
                     elif prof.gentle and n_excl == 0:
                         arch = "sfw_gentle"
@@ -708,8 +1159,14 @@ def generate_line_style(
                         scoped_tag = "fast"
                         scoped_mode = "last_line" if has_newline else "full"
                 elif neural_emotion == "Neutral":
-                    # Preserve persona-tuned calm baseline
-                    if prof.dignified or _RE_ARCHAIC.search(raw):
+                    # Preserve scene mood if active, else persona-tuned calm baseline
+                    if norm_scene_mood == "affectionate":
+                        arch = "sfw_playful_strict" if (n_excl >= 1 and (prof.dignified or _RE_ARCHAIC.search(raw))) else "sfw_affectionate"
+                    elif norm_scene_mood == "gentle":
+                        arch = "sfw_gentle"
+                    elif norm_scene_mood == "playful":
+                        arch = "sfw_playful"
+                    elif prof.dignified or _RE_ARCHAIC.search(raw):
                         arch = "sfw_dignified"
                     elif prof.gentle:
                         arch = "sfw_gentle"
@@ -860,6 +1317,10 @@ def generate_line_style(
                 scoped_tag = "forceful"
 
     style_caption, delivery_tag = ARCHETYPE_MAP[arch]
+    if speaker_beat_mood:
+        fused = _fuse_beat_style_caption(style_caption, speaker_beat_mood, arch=arch)
+        if not validate_annotated_line(raw, fused, raw):
+            style_caption = fused
 
     # ============================================================
     # 2. Assemble tts_text (100% verbatim jp_text + valid tags)
@@ -898,6 +1359,67 @@ def generate_line_style(
     return style_caption, tts_text
 
 
+def _match_beat_for_line(
+    beat_record: dict[str, Any] | None,
+    line_id: int,
+    speaker_id: str,
+    display_name: str = "",
+) -> tuple[str, str]:
+    """Return (mood_tag, speaker_beat_mood) from a persisted scene_beats record for `line_id`."""
+    if not beat_record:
+        return "", ""
+    beats = beat_record.get("beats") or []
+    matched: dict[str, Any] | None = None
+    for b in beats:
+        if not isinstance(b, dict):
+            continue
+        try:
+            s_id = int(b.get("start_line_id") or 0)
+            e_id = int(b.get("end_line_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if s_id <= line_id <= e_id:
+            matched = b
+            break
+    if matched is None and beats:
+        # Nearest beat fallback within the same scene
+        best_dist = 10**9
+        for b in beats:
+            if not isinstance(b, dict):
+                continue
+            try:
+                s_id = int(b.get("start_line_id") or 0)
+                e_id = int(b.get("end_line_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            dist = min(abs(line_id - s_id), abs(line_id - e_id))
+            if dist < best_dist:
+                best_dist = dist
+                matched = b
+
+    if matched is None:
+        return "", str(beat_record.get("scene_mood") or "").strip()
+
+    mood_tag = str(matched.get("mood_tag") or "").strip().lower()
+    spk_map = matched.get("speaker_moods") or {}
+    spk_mood = ""
+    if isinstance(spk_map, dict):
+        for key in (speaker_id, display_name, speaker_id.lower(), display_name.lower()):
+            if key and key in spk_map and str(spk_map[key]).strip():
+                spk_mood = str(spk_map[key]).strip()
+                break
+        if not spk_mood and display_name:
+            # Case-insensitive fallback lookup
+            dn_low = display_name.lower()
+            for k, v in spk_map.items():
+                if str(k).strip().lower() in (speaker_id.lower(), dn_low) and str(v).strip():
+                    spk_mood = str(v).strip()
+                    break
+    if not spk_mood:
+        spk_mood = str(matched.get("mood_ja") or beat_record.get("scene_mood") or "").strip()
+    return mood_tag, spk_mood
+
+
 def annotate_lines_locally(
     db: ProjectDB,
     *,
@@ -908,11 +1430,18 @@ def annotate_lines_locally(
     skip_done: bool = True,
     model_path: Path | None = None,
     onnx_model_dir: Path | None = None,
+    scene_smoothing: bool = True,
+    use_scene_beats: bool = True,
     limit: int | None = None,
     dry_run: bool = False,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Batch-annotate lines locally in Python at 0 API cost (universal CPU ONNX + prosody rules)."""
+    """Batch-annotate lines locally in Python at 0 API cost.
+
+    Combines universal CPU ONNX 10-class emotion probabilities, scene-level bidirectional +
+    expression-anchored temporal smoothing, BGM/Balloon/Shake RPG Maker cues, optional
+    LLM Scene Beat Maps (`scene_beats`), and verbatim Japanese prosody rules.
+    """
     t0 = time.monotonic()
 
     clauses = [
@@ -968,7 +1497,12 @@ def annotate_lines_locally(
     rows = db.conn.execute(
         f"""
         {cte_sql}
-        SELECT l.line_id, l.source_file, l.event_id, l.speaker_id, l.jp_text, l.status,
+        SELECT l.line_id, l.source_file, l.event_id, l.page_index, l.cmd_index,
+               l.face_name, l.face_index, l.picture_name,
+               COALESCE(l.bgm_name, '') AS bgm_name,
+               COALESCE(l.scene_cues, '') AS scene_cues,
+               l.speaker_id, l.jp_text, l.clean_text, l.status,
+               COALESCE(s.display_name, l.speaker_id, '') AS display_name,
                COALESCE(s.persona_summary, '') AS persona_summary,
                COALESCE(s.voice_caption, '') AS voice_caption,
                CASE WHEN {is_r18_expr} THEN 1 ELSE 0 END AS is_r18
@@ -976,7 +1510,7 @@ def annotate_lines_locally(
         LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
         LEFT JOIN r18_events re ON re.source_file = l.source_file AND re.event_id = l.event_id
         WHERE {' AND '.join(clauses)}
-        ORDER BY l.line_id ASC
+        ORDER BY l.source_file ASC, l.event_id ASC, l.page_index ASC, l.cmd_index ASC, l.line_id ASC
         {lim_sql}
         """,
         params,
@@ -992,17 +1526,22 @@ def annotate_lines_locally(
             "elapsed_sec": 0.0,
             "model_used": bool(model_path),
             "neural_model_used": bool(onnx_model_dir),
+            "scene_smoothing": scene_smoothing,
+            "scene_beats_applied": 0,
         }
 
-    # Precompute speaker persona profiles & per-event stage progression
+    # Precompute speaker persona profiles & per-scene stage progression
     persona_cache: dict[str, PersonaProfile] = {}
-    ev_lids: dict[tuple[str, int], list[int]] = defaultdict(list)
+    ev_lids: dict[tuple[str, int, int], list[int]] = defaultdict(list)
+    target_scenes: set[tuple[str, Any, int]] = set()
     for r in rows:
         sid = r["speaker_id"] or "narrator"
         if sid not in persona_cache:
             persona_cache[sid] = infer_persona_profile(r["persona_summary"], r["voice_caption"])
+        s_tuple = (str(r["source_file"]), r["event_id"], int(r["page_index"] or 0))
+        target_scenes.add(s_tuple)
         if r["is_r18"] and r["event_id"] is not None:
-            ev_lids[(r["source_file"], int(r["event_id"]))].append(int(r["line_id"]))
+            ev_lids[(str(r["source_file"]), int(r["event_id"]), int(r["page_index"] or 0))].append(int(r["line_id"]))
 
     ev_stage_map: dict[int, Literal["early", "mid", "climax"]] = {}
     for _, lids in ev_lids.items():
@@ -1012,16 +1551,79 @@ def annotate_lines_locally(
                 frac = idx / float(n_ev)
                 ev_stage_map[lid] = "early" if frac < 0.33 else ("mid" if frac < 0.67 else "climax")
 
-    # Universal CPU ONNX emotion model (runs on all target lines if available)
+    # Load optional Scene Beat Maps (Part C hybrid cache)
+    scene_beats_map: dict[str, dict[str, Any]] = db.get_all_scene_beats() if use_scene_beats else {}
+    beat_mood_by_lid: dict[int, str] = {}
+    speaker_beat_mood_by_lid: dict[int, str] = {}
+    if scene_beats_map:
+        for r in rows:
+            skey = db.make_scene_key(str(r["source_file"]), r["event_id"], int(r["page_index"] or 0))
+            rec = scene_beats_map.get(skey)
+            if rec:
+                lid = int(r["line_id"])
+                sid = str(r["speaker_id"] or "narrator")
+                m_tag, spk_m = _match_beat_for_line(rec, lid, sid, str(r["display_name"] or ""))
+                if m_tag:
+                    beat_mood_by_lid[lid] = m_tag
+                if spk_m:
+                    speaker_beat_mood_by_lid[lid] = spk_m
+
+    # Universal CPU ONNX emotion model (preserve full 10-class probability vectors!)
     neural_preds: dict[int, tuple[str, float]] = {}
+    raw_probs_by_lid: dict[int, dict[str, float]] = {}
     neural_dist: Counter[str] = Counter()
     onnx_model = OnnxEmotionModel.try_load(onnx_model_dir)
     if onnx_model is not None:
         all_texts = [r["jp_text"] for r in rows]
-        n_labels, n_confs, _ = onnx_model.predict_batch(all_texts, batch_size=64)
-        for r, nl, nc in zip(rows, n_labels, n_confs):
-            neural_preds[int(r["line_id"])] = (nl, nc)
+        n_labels, n_confs, n_prob_dicts = onnx_model.predict_batch(all_texts, batch_size=64)
+        for r, nl, nc, pd in zip(rows, n_labels, n_confs, n_prob_dicts):
+            lid = int(r["line_id"])
+            neural_preds[lid] = (nl, nc)
+            raw_probs_by_lid[lid] = pd
             neural_dist[nl] += 1
+
+    # Scene-level temporal smoothing + expression anchor + narrator/stage-cue context (Part A)
+    smoothed_by_lid: dict[int, dict[str, Any]] = {}
+    if scene_smoothing:
+        # Fetch full ordered scene rows (including narrators & neighbor lines) for accurate context
+        by_scene_rows: dict[tuple[str, Any, int], list[dict[str, Any]]] = defaultdict(list)
+        target_files = sorted({sf for sf, _, _ in target_scenes})
+        # Chunk file queries to stay safely below SQLite parameter limit
+        for f_start in range(0, len(target_files), 400):
+            f_chunk = target_files[f_start : f_start + 400]
+            ph = ",".join("?" for _ in f_chunk)
+            ctx_rows = db.conn.execute(
+                f"""
+                SELECT line_id, source_file, event_id, page_index, cmd_index,
+                       face_name, face_index, picture_name,
+                       COALESCE(bgm_name, '') AS bgm_name,
+                       COALESCE(scene_cues, '') AS scene_cues,
+                       speaker_id, jp_text, clean_text
+                FROM lines
+                WHERE status != 'skipped' AND source_file IN ({ph})
+                ORDER BY source_file ASC, event_id ASC, page_index ASC, cmd_index ASC, line_id ASC
+                """,
+                f_chunk,
+            ).fetchall()
+            for cr in ctx_rows:
+                st = (str(cr["source_file"]), cr["event_id"], int(cr["page_index"] or 0))
+                if st in target_scenes:
+                    by_scene_rows[st].append(dict(cr))
+
+        # Mark r18 flag for scene rows that are targets
+        r18_lids = {int(r["line_id"]) for r in rows if r["is_r18"]}
+        for st, s_rows in by_scene_rows.items():
+            # Skip script word tables (unrelated isolated battle/present phrases, not dialogue scenes)
+            if st[0].startswith("Scripts."):
+                continue
+            for sr in s_rows:
+                sr["is_r18"] = int(sr["line_id"]) in r18_lids
+            res_map = smooth_scene_emotions(
+                s_rows,
+                raw_probs_by_lid=raw_probs_by_lid,
+                beat_mood_by_lid=beat_mood_by_lid,
+            )
+            smoothed_by_lid.update(res_map)
 
     # Optional distilled ML batch prediction for R18 lines
     ml_preds: dict[int, tuple[str, float]] = {}
@@ -1039,6 +1641,7 @@ def annotate_lines_locally(
     updates: list[tuple[str, str, str, str, int]] = []
     sfw_cnt = 0
     r18_cnt = 0
+    beat_hits = 0
     style_dist: Counter[str] = Counter()
 
     for idx, r in enumerate(rows, start=1):
@@ -1046,7 +1649,23 @@ def annotate_lines_locally(
         sid = r["speaker_id"] or "narrator"
         is_r18 = bool(r["is_r18"])
         ml_arch, ml_conf = ml_preds.get(lid, (None, 0.0))
-        n_emo, n_conf = neural_preds.get(lid, (None, 0.0))
+
+        sm = smoothed_by_lid.get(lid)
+        if sm is not None:
+            # Use smoothed neural emotion when ONNX ran, or strong smoothed cue/beat emotion
+            if lid in neural_preds:
+                n_emo, n_conf = sm["emotion"], sm["confidence"]
+            else:
+                n_emo, n_conf = (sm["emotion"], sm["confidence"]) if sm["confidence"] >= 0.45 else (None, 0.0)
+            s_mood = sm["scene_mood"]
+        else:
+            n_emo, n_conf = neural_preds.get(lid, (None, 0.0))
+            s_mood = beat_mood_by_lid.get(lid, "")
+
+        spk_beat = speaker_beat_mood_by_lid.get(lid, "")
+        if spk_beat or lid in beat_mood_by_lid:
+            beat_hits += 1
+
         style_caption, tts_text = generate_line_style(
             r["jp_text"],
             is_r18=is_r18,
@@ -1056,6 +1675,10 @@ def annotate_lines_locally(
             ml_confidence=ml_conf,
             neural_emotion=n_emo,
             neural_confidence=n_conf,
+            scene_mood=s_mood,
+            speaker_beat_mood=spk_beat,
+            scene_cues=str(r["scene_cues"] or ""),
+            bgm_name=str(r["bgm_name"] or ""),
         )
         if is_r18:
             r18_cnt += 1
@@ -1096,6 +1719,8 @@ def annotate_lines_locally(
         "lines_per_sec": round(total / elapsed, 1),
         "model_used": bool(ml_preds),
         "neural_model_used": bool(neural_preds),
+        "scene_smoothing": scene_smoothing,
+        "scene_beats_applied": beat_hits,
         "neural_emotion_dist": dict(neural_dist.most_common()) if neural_dist else {},
         "dry_run": dry_run,
         "top_styles": style_dist.most_common(12),

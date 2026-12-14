@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from typing import Any, Callable, Literal
 
@@ -32,13 +32,20 @@ Set `tts_text` equal to `jp_text` (no RPG Maker control codes like \\C[n] or \\N
 Respond strictly as JSON: {"items": [{"line_id": 123, "jp_text": "...", "style_caption": "...", "tts_text": "..."}]}."""
 
 _ANNOTATE_SYSTEM = f"""You are a Japanese voice acting director annotating RPG dialogue lines for Aratako/Irodori-TTS v5.
-Preserve each line's exact Japanese `jp_text` wording without censoring, translating, truncating, or omitting any line_id. Produce:
-- `style_caption`: concise natural Japanese vocal delivery description (6-40 chars) capturing breathiness, pitch, tempo, and emotion (e.g. "恥ずかしそうに甘い声で", "息を乱しながら妖艶に囁く", "吐息混じりに震える声で", "明るく元気に")
+Preserve each line's exact Japanese `jp_text` wording without censoring, translating, truncating, or omitting any line_id.
+
+CRITICAL SCENE CONTINUITY RULES:
+1. Read `SCENE_CONTEXT` (narrator stage directions, previous scene state, BGM/face/balloon cues, and preceding annotated lines) BEFORE annotating `LINES_JSON`.
+2. Maintain emotional continuity across a scene. Do NOT abruptly flip a speaker into harsh/authoritative delivery merely because a line uses archaic pronouns (余/貴様/のじゃ) or exclamation marks! If a proud character is being affectionate/playful and their `face` stays unchanged (`face_changed` is absent/false), preserve the warm scene atmosphere with a composite `style_caption` (e.g. "甘えるような柔らかな空気を保ちつつ、少し強がる口調で").
+3. Treat explicit `face_changed: true`, BGM/CG switches, dramatic cues (`shake`/`flash`/`balloon:anger`), or narrator stage directions as real emotional turning points.
+
+Produce for EVERY input item in `LINES_JSON`:
+- `style_caption`: concise natural Japanese vocal delivery description (6-48 chars) capturing scene mood + breathiness, pitch, tempo, and emotion (e.g. "甘えるような柔らかな空気を保ちつつ、少し強がる", "恥ずかしそうに甘い声で", "息を乱しながら妖艶に囁く", "明るく元気に")
 - `tts_text`: `jp_text` enriched with expressive Irodori-TTS v5 inline delivery cues where appropriate, keeping the original Japanese spoken words verbatim.
   - ALLOWED scoped XML tags ONLY (must be properly balanced): {", ".join(sorted(ALLOWED_SCOPED_TAGS))}
   - Short English vocal cues in square brackets are allowed: [pause], [gasp], [sigh], [soft breathy giggle], [nervous laugh], [panting softly], [breathy moan], [whispering softly], [trembling breath]
   - NEVER output any other <tag>, non-English text inside [...], or RPG Maker control codes (\\C[n], \\N[n], etc.).
-Return EVERY input line_id strictly as JSON: {{"items": [{{"line_id": 123, "jp_text": "...", "style_caption": "...", "tts_text": "..."}}]}}."""
+Return STRICT JSON: {{"scene_state": "1 concise Japanese sentence summarizing the current scene mood & speakers' emotional states for the next chunk", "items": [{{"line_id": 123, "jp_text": "...", "style_caption": "...", "tts_text": "..."}}]}}."""
 
 
 def _safe_error_label(exc: Exception) -> str:
@@ -168,12 +175,12 @@ def audit_annotated_lines(db: ProjectDB, *, reset_bad: bool = False) -> dict[str
 
 
 def _build_scene_batches(targets: list[dict[str, Any]], batch_size: int) -> list[list[dict[str, Any]]]:
-    """Group consecutive lines within the same (source_file, event_id) into context-preserving batches."""
+    """Group consecutive lines within the same (source_file, event_id, page_index) into context-preserving batches."""
     batches: list[list[dict[str, Any]]] = []
     cur: list[dict[str, Any]] = []
-    cur_scene: tuple[str, Any] | None = None
+    cur_scene: tuple[str, Any, int] | None = None
     for row in targets:
-        scene_key = (str(row.get("source_file") or ""), row.get("event_id"))
+        scene_key = (str(row.get("source_file") or ""), row.get("event_id"), int(row.get("page_index") or 0))
         if cur and (len(cur) >= batch_size or scene_key != cur_scene):
             batches.append(cur)
             cur = []
@@ -184,6 +191,90 @@ def _build_scene_batches(targets: list[dict[str, Any]], batch_size: int) -> list
     return batches
 
 
+def _group_targets_by_scene(
+    targets: list[dict[str, Any]],
+    batch_size: int,
+) -> list[tuple[tuple[str, Any, int], list[list[dict[str, Any]]]]]:
+    """Group targets into ordered scenes, each split into sequential batches (parallel across scenes, serial within a scene)."""
+    by_scene: dict[tuple[str, Any, int], list[dict[str, Any]]] = defaultdict(list)
+    scene_order: list[tuple[str, Any, int]] = []
+    for row in targets:
+        skey = (str(row.get("source_file") or ""), row.get("event_id"), int(row.get("page_index") or 0))
+        if skey not in by_scene:
+            scene_order.append(skey)
+        by_scene[skey].append(row)
+
+    out: list[tuple[tuple[str, Any, int], list[list[dict[str, Any]]]]] = []
+    bs = max(1, batch_size)
+    for skey in scene_order:
+        rows = by_scene[skey]
+        chunks = [rows[i : i + bs] for i in range(0, len(rows), bs)]
+        out.append((skey, chunks))
+    return out
+
+
+def _format_scene_context_block(
+    *,
+    scene_key: tuple[str, Any, int],
+    scene_all_rows: list[dict[str, Any]],
+    batch: list[dict[str, Any]],
+    rolling_scene_state: str,
+    prev_annotated: list[dict[str, str]],
+    beat_summary: str = "",
+) -> str:
+    """Build a compact read-only SCENE_CONTEXT transcript (narrators, stage cues, overlap, rolling state)."""
+    if not batch:
+        return ""
+    lines_txt: list[str] = []
+    src, ev_id, pg = scene_key
+    lines_txt.append(f"Scene: {src} (event={ev_id}, page={pg})")
+    if beat_summary:
+        lines_txt.append(f"DirectorBeatHint: {beat_summary}")
+    if rolling_scene_state:
+        lines_txt.append(f"PreviousChunkState: {rolling_scene_state}")
+    if prev_annotated:
+        lines_txt.append("RecentAnnotatedLines (read-only continuity anchor):")
+        for pa in prev_annotated:
+            lines_txt.append(
+                f"  - L{pa['line_id']} [{pa['speaker']}] (style={pa['style']}): {pa['text']}"
+            )
+
+    # Extract surrounding & interleaved non-target lines (narrator stage directions, other NPCs)
+    if scene_all_rows:
+        target_ids = {int(b["line_id"]) for b in batch}
+        idx_map = {int(r["line_id"]): idx for idx, r in enumerate(scene_all_rows)}
+        batch_pos = [idx_map[lid] for lid in target_ids if lid in idx_map]
+        if batch_pos:
+            lo = max(0, min(batch_pos) - 4)
+            hi = min(len(scene_all_rows) - 1, max(batch_pos) + 2)
+            ctx_notes: list[str] = []
+            for j in range(lo, hi + 1):
+                r = scene_all_rows[j]
+                rlid = int(r["line_id"])
+                if rlid in target_ids:
+                    continue
+                spk = str(r.get("speaker_name") or r.get("speaker_id") or "Narrator")
+                txt = str(r.get("jp_text") or r.get("clean_text") or "").replace("\n", " ").strip()
+                if not txt:
+                    continue
+                if len(txt) > 80:
+                    txt = txt[:78] + "…"
+                meta_parts: list[str] = []
+                if r.get("bgm_name"):
+                    meta_parts.append(f"bgm={r['bgm_name']}")
+                if r.get("scene_cues"):
+                    meta_parts.append(f"cues={r['scene_cues']}")
+                if r.get("style_caption"):
+                    meta_parts.append(f"style={r['style_caption']}")
+                meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                ctx_notes.append(f"  - L{rlid} [{spk}]{meta_str}: {txt}")
+            if ctx_notes:
+                lines_txt.append("SurroundingNonTargetContext (narrator / stage cues / other lines, DO NOT output):")
+                lines_txt.extend(ctx_notes[:24])
+
+    return "\n".join(lines_txt)
+
+
 async def script_lines_with_llm(
     db: ProjectDB,
     client: LLMClient,
@@ -192,7 +283,8 @@ async def script_lines_with_llm(
     scene_filter: SceneFilter = "all",
     tier_filter: str | None = None,
     speaker_filter: str | None = None,
-    batch_size: int = 25,
+    batch_size: int = 40,
+    context_overlap: int = 5,
     limit: int | None = None,
     concurrency: int = 3,
     extra_clients: list[tuple[LLMClient, int]] | None = None,
@@ -203,12 +295,13 @@ async def script_lines_with_llm(
 ) -> dict[str, Any]:
     """Translate missing-JP lines or enrich style_caption/tags strictly for enabled speakers.
 
-    Supports:
-    - `scene_filter='r18'` (events showing ev_/cg_ pictures or heart cues)
-    - Multi-channel parallel worker pool (`extra_clients`) with cross-channel retry on tail timeout/429
-    - Primary->fallback failover (`fallback_client`) for GLM->DeepSeek routing
-    - Strict inline quality validation rejecting non-thinking hallucinations/truncations at write time
-    - Dialogue-free progress/error logging
+    Upgraded Scene-Aware Director pipeline (Part B):
+    - Orders strictly by `(source_file, event_id, page_index, cmd_index, line_id)` (no cross-page mix)
+    - Runs different scenes concurrently while executing chunks WITHIN the same scene sequentially
+      with rolling `scene_state` summary + `context_overlap` previously annotated lines
+    - Injects read-only narrator/stage-direction lines plus face/face_changed/pic/bgm/scene_cues metadata
+    - Supports `scene_filter='r18'`, multi-channel pool (`extra_clients`), GLM->DeepSeek fallback,
+      and strict inline quality validation
     """
     clauses = [
         "l.status != 'skipped'",
@@ -254,14 +347,18 @@ async def script_lines_with_llm(
     rows = db.conn.execute(
         f"""
         {cte_sql}
-        SELECT l.line_id, l.source_file, l.event_id, l.cmd_index, l.speaker_id, l.clean_text, l.jp_text,
+        SELECT l.line_id, l.source_file, l.event_id, l.page_index, l.cmd_index,
+               l.face_name, l.face_index, l.picture_name,
+               COALESCE(l.bgm_name, '') AS bgm_name,
+               COALESCE(l.scene_cues, '') AS scene_cues,
+               l.speaker_id, l.clean_text, l.jp_text,
                COALESCE(s.display_name, l.speaker_id, '') AS speaker_name,
                COALESCE(s.persona_summary, '') AS persona
         FROM lines l
         LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
         {join_sql}
         WHERE {' AND '.join(clauses)}
-        ORDER BY l.source_file ASC, l.event_id ASC, l.cmd_index ASC, l.line_id ASC
+        ORDER BY l.source_file ASC, l.event_id ASC, l.page_index ASC, l.cmd_index ASC, l.line_id ASC
         {lim_sql}
         """,
         params,
@@ -276,12 +373,44 @@ async def script_lines_with_llm(
             "rejected_quality": 0,
             "primary_batches": 0,
             "fallback_batches": 0,
+            "scenes_processed": 0,
             "cancelled": False,
             "errors": [],
         }
 
-    batches = _build_scene_batches(targets, max(1, batch_size))
+    scene_groups = _group_targets_by_scene(targets, max(1, batch_size))
+    total_batches = sum(len(chunks) for _, chunks in scene_groups)
     sys_prompt = _TRANSLATE_SYSTEM if mode == "translate_missing" else _ANNOTATE_SYSTEM
+
+    # Pre-fetch full ordered scene rows (including narrators & neighbor lines) for all target scenes
+    target_scene_keys = {sk for sk, _ in scene_groups}
+    target_files = sorted({sf for sf, _, _ in target_scene_keys})
+    scene_all_rows_map: dict[tuple[str, Any, int], list[dict[str, Any]]] = defaultdict(list)
+    for f_start in range(0, len(target_files), 400):
+        f_chunk = target_files[f_start : f_start + 400]
+        ph = ",".join("?" for _ in f_chunk)
+        ctx_rows = db.conn.execute(
+            f"""
+            SELECT l.line_id, l.source_file, l.event_id, l.page_index, l.cmd_index,
+                   l.face_name, l.face_index, l.picture_name,
+                   COALESCE(l.bgm_name, '') AS bgm_name,
+                   COALESCE(l.scene_cues, '') AS scene_cues,
+                   l.speaker_id, l.clean_text, l.jp_text, l.style_caption,
+                   COALESCE(s.display_name, l.speaker_id, 'Narrator') AS speaker_name
+            FROM lines l
+            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+            WHERE l.status != 'skipped' AND l.source_file IN ({ph})
+            ORDER BY l.source_file ASC, l.event_id ASC, l.page_index ASC, l.cmd_index ASC, l.line_id ASC
+            """,
+            f_chunk,
+        ).fetchall()
+        for cr in ctx_rows:
+            sk = (str(cr["source_file"]), cr["event_id"], int(cr["page_index"] or 0))
+            if sk in target_scene_keys:
+                scene_all_rows_map[sk].append(dict(cr))
+
+    # Optional cached Scene Beat Maps (Part C) enrich LLM scene context for free if present
+    scene_beats_map = db.get_all_scene_beats()
 
     # Pool mode: when extra_clients is provided (and no dedicated fallback_client), all channels share the queue
     pool_clients: list[tuple[str, LLMClient, int]] = [("ch1", client, max(1, concurrency))]
@@ -300,6 +429,7 @@ async def script_lines_with_llm(
     failed = 0
     rejected_quality = 0
     processed = 0
+    completed_batches = 0
     primary_batches = 0
     fallback_batches = 0
     by_channel: Counter[str] = Counter()
@@ -315,8 +445,15 @@ async def script_lines_with_llm(
     def _extract_valid_patches(
         res: Any,
         batch: list[dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]], int]:
-        items_out = res.get("items") if isinstance(res, dict) else res
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        scene_state = ""
+        if isinstance(res, dict):
+            scene_state = str(res.get("scene_state") or "").strip()
+            if len(scene_state) > 160:
+                scene_state = scene_state[:158] + "…"
+            items_out = res.get("items")
+        else:
+            items_out = res
         if not isinstance(items_out, list):
             raise ValueError("Missing items list")
         by_id = {int(it["line_id"]): it for it in batch}
@@ -364,9 +501,14 @@ async def script_lines_with_llm(
                 "style_caption": style,
                 "tts_text": tts,
             })
-        return valid_patches, bad_count
+        return valid_patches, bad_count, scene_state
 
-    async def _call_with_rl(cl_obj: LLMClient, user_prompt: str, batch: list[dict[str, Any]], max_rl: int = 5) -> tuple[list[dict[str, Any]], int]:
+    async def _call_with_rl(
+        cl_obj: LLMClient,
+        user_prompt: str,
+        batch: list[dict[str, Any]],
+        max_rl: int = 5,
+    ) -> tuple[list[dict[str, Any]], int, str]:
         last_exc: Exception | None = None
         for rl_try in range(max_rl):
             if cancel_event and cancel_event.is_set():
@@ -378,10 +520,10 @@ async def script_lines_with_llm(
                     user_prompt=user_prompt,
                     temperature=0.25,
                 )
-                patches, bad = _extract_valid_patches(res, batch)
+                patches, bad, state_str = _extract_valid_patches(res, batch)
                 if not patches:
                     raise ValueError("EmptyValidPatches")
-                return patches, bad
+                return patches, bad, state_str
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
                 if exc.response.status_code in (429, 502, 503, 529) and rl_try < max_rl - 1:
@@ -400,90 +542,176 @@ async def script_lines_with_llm(
                 raise
         raise last_exc or RuntimeError("Exhausted")
 
-    async def _run_batch(b_idx: int, batch: list[dict[str, Any]]) -> None:
-        nonlocal updated, failed, rejected_quality, processed, primary_batches, fallback_batches, cancelled
+    async def _run_single_batch(
+        scene_key: tuple[str, Any, int],
+        batch: list[dict[str, Any]],
+        *,
+        rolling_scene_state: str,
+        prev_annotated: list[dict[str, str]],
+        last_face_by_spk: dict[str, str],
+        beat_summary: str,
+    ) -> tuple[str, list[dict[str, str]]]:
+        nonlocal updated, failed, rejected_quality, processed, completed_batches
+        nonlocal primary_batches, fallback_batches, cancelled
         if cancel_event and cancel_event.is_set():
             cancelled = True
-            return
+            return rolling_scene_state, prev_annotated
 
-        payload_items = [
-            {
+        payload_items: list[dict[str, Any]] = []
+        last_pic = ""
+        last_bgm = ""
+        for it in batch:
+            sid = str(it.get("speaker_id") or "")
+            item_obj: dict[str, Any] = {
                 "line_id": it["line_id"],
                 "speaker": it["speaker_name"],
                 "persona": it["persona"],
                 "clean_text": it["clean_text"],
                 "jp_text": it["jp_text"] or "",
             }
-            for it in batch
-        ]
-        user_prompt = "Process these dialogue lines in order.\nLINES_JSON:\n" + json.dumps(
-            payload_items, ensure_ascii=False
+            fn = str(it.get("face_name") or "")
+            if fn:
+                fkey = f"{fn}:{int(it.get('face_index') or 0)}"
+                item_obj["face"] = fkey
+                prev_f = last_face_by_spk.get(sid)
+                if prev_f is not None and prev_f != fkey:
+                    item_obj["face_changed"] = True
+                last_face_by_spk[sid] = fkey
+            pic = str(it.get("picture_name") or "")
+            if pic and pic != last_pic:
+                item_obj["pic"] = pic
+                last_pic = pic
+            bgm = str(it.get("bgm_name") or "")
+            if bgm and bgm != last_bgm:
+                item_obj["bgm"] = bgm
+                last_bgm = bgm
+            cues = str(it.get("scene_cues") or "")
+            if cues:
+                item_obj["cues"] = cues
+            payload_items.append(item_obj)
+
+        ctx_block = _format_scene_context_block(
+            scene_key=scene_key,
+            scene_all_rows=scene_all_rows_map.get(scene_key, []),
+            batch=batch,
+            rolling_scene_state=rolling_scene_state,
+            prev_annotated=prev_annotated,
+            beat_summary=beat_summary,
         )
+        prompt_parts = ["Process these dialogue lines in order, preserving scene emotional continuity."]
+        if ctx_block:
+            prompt_parts.append("SCENE_CONTEXT:\n" + ctx_block)
+        prompt_parts.append("LINES_JSON:\n" + json.dumps(payload_items, ensure_ascii=False))
+        user_prompt = "\n\n".join(prompt_parts)
 
         ch_label, worker_client = await slot_queue.get()
         used_source = ch_label
         valid_patches: list[dict[str, Any]] = []
         bad_count = 0
+        next_state = rolling_scene_state
+        next_overlap = prev_annotated
 
         try:
             if cancel_event and cancel_event.is_set():
                 cancelled = True
-                return
+                return next_state, next_overlap
             primary_ok = False
-            primary_err: Exception | None = None
             try:
                 max_rl = 1 if fallback_client is not None else 4
-                valid_patches, bad_count = await _call_with_rl(worker_client, user_prompt, batch, max_rl=max_rl)
+                valid_patches, bad_count, new_state = await _call_with_rl(
+                    worker_client, user_prompt, batch, max_rl=max_rl
+                )
                 min_accept = max(1, int(len(batch) * 0.6))
                 if len(valid_patches) >= min_accept:
                     primary_ok = True
                     primary_batches += 1
                     by_channel[ch_label] += 1
-                else:
-                    primary_err = ValueError("PartialBatch")
-            except Exception as exc:
-                primary_err = exc
+                    if new_state:
+                        next_state = new_state
+            except Exception:
+                primary_ok = False
 
             if not primary_ok:
-                # 1. Dedicated fallback client (e.g. GLM -> DeepSeek)
                 if fallback_client is not None:
                     used_source = "fallback"
                     async with fallback_sem:
-                        valid_patches, bad_count = await _call_with_rl(fallback_client, user_prompt, batch, max_rl=5)
+                        valid_patches, bad_count, new_state = await _call_with_rl(
+                            fallback_client, user_prompt, batch, max_rl=5
+                        )
                     fallback_batches += 1
                     by_channel["fallback"] += 1
-                # 2. Cross-channel retry in multi-channel pool (e.g. ch1 timeout -> retry on ch2, or retry once)
+                    if new_state:
+                        next_state = new_state
                 else:
                     alt_pairs = [(lbl, cl_o) for lbl, cl_o, _ in pool_clients if cl_o is not worker_client]
                     retry_label, retry_cl = alt_pairs[0] if alt_pairs else (ch_label, worker_client)
                     used_source = f"{retry_label}_retry"
-                    valid_patches, bad_count = await _call_with_rl(retry_cl, user_prompt, batch, max_rl=4)
+                    valid_patches, bad_count, new_state = await _call_with_rl(
+                        retry_cl, user_prompt, batch, max_rl=4
+                    )
                     fallback_batches += 1
                     by_channel[retry_label] += 1
+                    if new_state:
+                        next_state = new_state
 
             if valid_patches:
                 patch_res = db.patch_lines(valid_patches)
                 updated += patch_res["updated"]
                 rejected_quality += bad_count
                 failed += patch_res["errors"] + bad_count
+
+                # Update sliding-window continuity anchor for the next chunk in this scene
+                if context_overlap > 0:
+                    by_lid_meta = {int(it["line_id"]): it for it in batch}
+                    tail = valid_patches[-context_overlap:]
+                    next_overlap = [
+                        {
+                            "line_id": str(p["line_id"]),
+                            "speaker": str(by_lid_meta.get(int(p["line_id"]), {}).get("speaker_name") or ""),
+                            "style": str(p.get("style_caption") or ""),
+                            "text": str(p.get("jp_text") or "").replace("\n", " ")[:64],
+                        }
+                        for p in tail
+                    ]
             else:
                 failed += len(batch)
         except asyncio.CancelledError:
             cancelled = True
         except Exception as exc:
             failed += len(batch)
-            errors.append(f"batch_{b_idx + 1}: {_safe_error_label(exc)}")
+            errors.append(f"scene_{scene_key[0]}_ev{scene_key[1]}_pg{scene_key[2]}: {_safe_error_label(exc)}")
         finally:
             slot_queue.put_nowait((ch_label, worker_client))
             processed += len(batch)
+            completed_batches += 1
             if on_progress:
                 on_progress(
                     min(processed, total),
                     total,
-                    f"batch {b_idx + 1}/{len(batches)} ({used_source}, ok={updated}, fail={failed})",
+                    f"batch {completed_batches}/{total_batches} ({used_source}, ok={updated}, fail={failed})",
                 )
+        return next_state, next_overlap
 
-    await asyncio.gather(*(_run_batch(i, b) for i, b in enumerate(batches)))
+    async def _run_scene(scene_key: tuple[str, Any, int], chunks: list[list[dict[str, Any]]]) -> None:
+        skey_str = db.make_scene_key(scene_key[0], scene_key[1], scene_key[2])
+        beat_rec = scene_beats_map.get(skey_str)
+        beat_summary = str(beat_rec.get("scene_mood") or "").strip() if beat_rec else ""
+        rolling_state = ""
+        prev_ann: list[dict[str, str]] = []
+        last_face_by_spk: dict[str, str] = {}
+        for chunk in chunks:
+            if cancel_event and cancel_event.is_set():
+                break
+            rolling_state, prev_ann = await _run_single_batch(
+                scene_key,
+                chunk,
+                rolling_scene_state=rolling_state,
+                prev_annotated=prev_ann,
+                last_face_by_spk=last_face_by_spk,
+                beat_summary=beat_summary,
+            )
+
+    await asyncio.gather(*(_run_scene(sk, chunks) for sk, chunks in scene_groups))
     return {
         "total": total,
         "updated": updated,
@@ -491,6 +719,7 @@ async def script_lines_with_llm(
         "rejected_quality": rejected_quality,
         "primary_batches": primary_batches,
         "fallback_batches": fallback_batches,
+        "scenes_processed": len(scene_groups),
         "by_channel": dict(by_channel),
         "cancelled": cancelled,
         "errors": errors[:20],

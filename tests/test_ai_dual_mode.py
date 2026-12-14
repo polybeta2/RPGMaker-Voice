@@ -221,3 +221,252 @@ def test_select_diverse_samples_excludes_r18_when_enough_sfw(tmp_path: Path):
         assert len(samples) == 12
         assert all(s["source_file"] == "Map001.json" for s in samples)
         assert all("♡" not in (s["jp_text"] or "") for s in samples)
+
+
+def test_scripter_scene_context_page_isolation_and_sliding_window(tmp_path: Path):
+    """Part B: verifies page_index isolation, narrator context injection, face_changed, and rolling scene_state."""
+    with ProjectDB(tmp_path / "project.db") as db:
+        db.init_schema()
+        db.upsert_speaker("alice", "Alice", enabled=True)
+        db.upsert_speaker("narrator", "Narrator", enabled=False)
+
+        rows = [
+            # Page 0: narrator + 4 Alice lines (with batch_size=2 -> 2 sequential chunks!)
+            {
+                "loc_key": "map:001:ev:1:pg:0:idx:0",
+                "source_file": "Map001.json",
+                "event_id": 1,
+                "page_index": 0,
+                "cmd_index": 0,
+                "speaker_id": "narrator",
+                "raw_text": "アリスは頬を赤らめて甘えている。",
+                "clean_text": "アリスは頬を赤らめて甘えている。",
+                "jp_text": "アリスは頬を赤らめて甘えている。",
+                "text_hash": "b_n0",
+                "status": "prepared",
+            },
+        ]
+        for idx in range(1, 5):
+            rows.append({
+                "loc_key": f"map:001:ev:1:pg:0:idx:{idx}",
+                "source_file": "Map001.json",
+                "event_id": 1,
+                "page_index": 0,
+                "cmd_index": idx,
+                "face_name": "alice_fc1",
+                "face_index": 3 if idx < 4 else 7,
+                "bgm_name": "sweet_daily",
+                "speaker_id": "alice",
+                "raw_text": f"台詞その{idx}なのじゃ！",
+                "clean_text": f"台詞その{idx}なのじゃ！",
+                "jp_text": f"台詞その{idx}なのじゃ！",
+                "text_hash": f"b_a{idx}",
+                "status": "prepared",
+            })
+        # Page 1 of the SAME event (must NOT mix with Page 0!)
+        rows.append({
+            "loc_key": "map:001:ev:1:pg:1:idx:0",
+            "source_file": "Map001.json",
+            "event_id": 1,
+            "page_index": 1,
+            "cmd_index": 0,
+            "face_name": "alice_fc1",
+            "face_index": 0,
+            "bgm_name": "boss_battle",
+            "speaker_id": "alice",
+            "raw_text": "別ページの戦闘台詞だ！",
+            "clean_text": "別ページの戦闘台詞だ！",
+            "jp_text": "別ページの戦闘台詞だ！",
+            "text_hash": "b_p1",
+            "status": "prepared",
+        })
+        db.insert_lines(rows)
+
+        captured_prompts: list[str] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            user_txt = str(body["messages"][-1]["content"])
+            captured_prompts.append(user_txt)
+            start = user_txt.find("LINES_JSON:") + len("LINES_JSON:")
+            items = json.loads(user_txt[start:].strip())
+            out = [
+                {
+                    "line_id": it["line_id"],
+                    "jp_text": it["jp_text"],
+                    "style_caption": "甘えるように柔らかく語る",
+                    "tts_text": it["jp_text"],
+                }
+                for it in items
+            ]
+            content = json.dumps(
+                {"scene_state": "アリスが甘えながら話している親密な空気", "items": out},
+                ensure_ascii=False,
+            )
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        cfg = LLMConfig(
+            provider="openai_compat",
+            base_url="http://mock.llm/v1",
+            api_key="sk-test",
+            model="gpt-mock",
+            vision=False,
+        )
+
+        async def _run():
+            async with LLMClient(cfg, transport=httpx.MockTransport(_handler)) as client:
+                return await script_lines_with_llm(
+                    db,
+                    client,
+                    mode="annotate_style",
+                    batch_size=2,
+                    context_overlap=2,
+                    concurrency=2,
+                )
+
+        res = asyncio.run(_run())
+        assert res["updated"] == 5
+        assert res["scenes_processed"] == 2  # page 0 and page 1 separated!
+
+        pg0_prompts = [p for p in captured_prompts if "page=0" in p]
+        assert len(pg0_prompts) == 2
+        # Chunk 1 of page 0 contains narrator stage direction
+        assert "アリスは頬を赤らめて甘えている。" in pg0_prompts[0]
+        # Chunk 2 of page 0 receives rolling scene_state AND previous annotated lines AND face_changed=true on line 4
+        assert "PreviousChunkState: アリスが甘えながら話している親密な空気" in pg0_prompts[1]
+        assert "RecentAnnotatedLines" in pg0_prompts[1]
+        assert '"face_changed": true' in pg0_prompts[1]
+
+
+def test_hybrid_scene_director_and_local_fusion(tmp_path: Path):
+    """Part C: end-to-end LLM Scene Director beat-map generation + local fusion."""
+    from rpgv.ai.scene_director import run_hybrid_scene_annotation
+
+    with ProjectDB(tmp_path / "project.db") as db:
+        db.init_schema()
+        db.upsert_speaker("alice", "Alice", enabled=True)
+        db.update_speaker_cast("alice", role_tier="main", persona_summary="威厳ある魔王")
+        db.upsert_speaker("narrator", "Narrator", enabled=False)
+
+        rows = [
+            {
+                "loc_key": "map:010:ev:5:pg:0:idx:0",
+                "source_file": "Map010.rvdata2",
+                "event_id": 5,
+                "page_index": 0,
+                "cmd_index": 0,
+                "speaker_id": "narrator",
+                "bgm_name": "sweet_inn",
+                "raw_text": "アリスは微笑みながら近づいた。",
+                "clean_text": "アリスは微笑みながら近づいた。",
+                "jp_text": "アリスは微笑みながら近づいた。",
+                "text_hash": "hyb_n0",
+                "status": "prepared",
+            },
+            {
+                "loc_key": "map:010:ev:5:pg:0:idx:1",
+                "source_file": "Map010.rvdata2",
+                "event_id": 5,
+                "page_index": 0,
+                "cmd_index": 1,
+                "face_name": "alice_fc1",
+                "face_index": 3,
+                "bgm_name": "sweet_inn",
+                "speaker_id": "alice",
+                "raw_text": "ふふ、今日はよく頑張ったのじゃ。",
+                "clean_text": "ふふ、今日はよく頑張ったのじゃ。",
+                "jp_text": "ふふ、今日はよく頑張ったのじゃ。",
+                "text_hash": "hyb_a1",
+                "status": "prepared",
+            },
+            {
+                "loc_key": "map:010:ev:5:pg:0:idx:2",
+                "source_file": "Map010.rvdata2",
+                "event_id": 5,
+                "page_index": 0,
+                "cmd_index": 2,
+                "face_name": "alice_fc1",
+                "face_index": 3,
+                "bgm_name": "sweet_inn",
+                "speaker_id": "alice",
+                "raw_text": "余の膝で少し休むが良い！",
+                "clean_text": "余の膝で少し休むが良い！",
+                "jp_text": "余の膝で少し休むが良い！",
+                "text_hash": "hyb_a2",
+                "status": "prepared",
+            },
+            {
+                "loc_key": "map:010:ev:5:pg:0:idx:3",
+                "source_file": "Map010.rvdata2",
+                "event_id": 5,
+                "page_index": 0,
+                "cmd_index": 3,
+                "face_name": "alice_fc1",
+                "face_index": 3,
+                "bgm_name": "sweet_inn",
+                "speaker_id": "alice",
+                "raw_text": "誰にも邪魔はさせんぞ。",
+                "clean_text": "誰にも邪魔はさせんぞ。",
+                "jp_text": "誰にも邪魔はさせんぞ。",
+                "text_hash": "hyb_a3",
+                "status": "prepared",
+            },
+        ]
+        db.insert_lines(rows)
+        lids = [
+            int(r["line_id"])
+            for r in db.conn.execute("SELECT line_id FROM lines ORDER BY cmd_index ASC").fetchall()
+        ]
+
+        seen_transcripts: list[str] = []
+
+        def _director_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            user_txt = str(body["messages"][-1]["content"])
+            seen_transcripts.append(user_txt)
+            payload = {
+                "scene_mood": "二人きりで甘え合う温かい空気",
+                "beats": [
+                    {
+                        "start_line_id": lids[0],
+                        "end_line_id": lids[-1],
+                        "mood_tag": "affectionate",
+                        "mood_ja": "甘え・労わり",
+                        "speaker_moods": {
+                            "alice": "甘えるように柔らかく、強がっても温かさを残す"
+                        },
+                    }
+                ],
+            }
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}]},
+            )
+
+        cfg = LLMConfig(
+            provider="openai_compat",
+            base_url="http://mock.llm/v1",
+            api_key="sk-test",
+            model="gpt-mock",
+            vision=False,
+        )
+
+        async def _run():
+            async with LLMClient(cfg, transport=httpx.MockTransport(_director_handler)) as client:
+                return await run_hybrid_scene_annotation(
+                    db,
+                    client,
+                    min_scene_lines=3,
+                )
+
+        res = asyncio.run(_run())
+        assert res["stage1_director"]["directed"] == 1
+        assert res["stage1_director"]["beats_created"] == 1
+        assert res["updated"] == 3
+        assert res["scene_beats_applied"] == 3
+        assert "アリスは微笑みながら近づいた。" in seen_transcripts[0]
+        assert "bgm=sweet_inn" in seen_transcripts[0]
+
+        a2 = db.conn.execute("SELECT style_caption, tts_text FROM lines WHERE line_id = ?", (lids[2],)).fetchone()
+        assert "甘えるように柔らかく" in a2["style_caption"]
+        assert "<forceful>" not in a2["tts_text"]

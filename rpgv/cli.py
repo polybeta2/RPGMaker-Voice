@@ -13,6 +13,7 @@ from rpgv.ai.analyzer import analyze_speakers_with_llm
 from rpgv.ai.dossier import export_character_dossier, pre_screen_minor_speakers
 from rpgv.ai.local_style import annotate_lines_locally, train_local_style_model
 from rpgv.ai.provider import LLMClient, load_extra_llm_configs, load_llm_config
+from rpgv.ai.scene_director import direct_scenes_with_llm, run_hybrid_scene_annotation
 from rpgv.ai.scripter import audit_annotated_lines, script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets
 from rpgv.cloud.colab_ctl import (
@@ -164,6 +165,8 @@ def cmd_extract(
                 "face_name": ln.face_name,
                 "face_index": ln.face_index,
                 "picture_name": ln.picture_name,
+                "bgm_name": ln.bgm_name,
+                "scene_cues": ln.scene_cues,
                 "raw_speaker": ln.raw_speaker,
                 "raw_text": ln.raw_text,
                 "clean_text": ln.clean_text,
@@ -281,7 +284,8 @@ def cmd_prepare_ready(slug: str, speaker: str) -> None:
 @click.option("--scene-filter", type=click.Choice(["all", "r18"]), default="r18", show_default=True, help="Filter lines by scene type ('r18' selects events with ev_/cg_ CGs or heart cues).")
 @click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True, help="Optional speaker role_tier filter.")
 @click.option("--speaker", default="", help="Optional speaker_id filter.")
-@click.option("--batch-size", default=30, show_default=True, type=int)
+@click.option("--batch-size", default=40, show_default=True, type=int)
+@click.option("--context-overlap", default=5, show_default=True, type=int, help="Previously annotated lines carried across chunks within the same scene.")
 @click.option("--concurrency", default=12, show_default=True, type=int, help="Primary endpoint max concurrency.")
 @click.option("--fallback-concurrency", default=6, show_default=True, type=int, help="Fallback endpoint max concurrency.")
 @click.option("--primary-timeout", default=75.0, show_default=True, type=float)
@@ -295,6 +299,7 @@ def cmd_prepare_annotate(
     tier: str,
     speaker: str,
     batch_size: int,
+    context_overlap: int,
     concurrency: int,
     fallback_concurrency: int,
     primary_timeout: float,
@@ -341,6 +346,7 @@ def cmd_prepare_annotate(
                         tier_filter=None if tier == "all" else tier,
                         speaker_filter=speaker or None,
                         batch_size=max(1, batch_size),
+                        context_overlap=max(0, context_overlap),
                         limit=limit if limit > 0 else None,
                         concurrency=max(1, concurrency),
                         extra_clients=extra_clients if extra_clients else None,
@@ -396,6 +402,8 @@ def cmd_prepare_train_style(slug: str, out_path: str, max_features: int) -> None
 @click.option("--model", "model_path", default="", help="Optional path to distilled .joblib model (auto-detects models/local_style_r18.joblib if present).")
 @click.option("--onnx-model", "onnx_model_dir", default="", help="Optional directory containing universal INT8 ONNX model (auto-detects models/universal_style_ja if present).")
 @click.option("--no-neural", is_flag=True, help="Disable universal ONNX neural model and use pure rules (+ optional .joblib) only.")
+@click.option("--scene-smoothing/--no-scene-smoothing", default=True, show_default=True, help="Enable scene-level temporal smoothing, narrator/BGM/cue priors, and expression anchoring.")
+@click.option("--use-scene-beats/--no-use-scene-beats", default=True, show_default=True, help="Automatically fuse cached LLM Scene Beat Maps (scene_beats) when available.")
 @click.option("--overwrite", is_flag=True, help="Overwrite existing style_caption (never touches already-synthesized status='done' lines).")
 @click.option("--limit", default=0, show_default=True, type=int)
 @click.option("--dry-run", is_flag=True, help="Compute stats without writing to project.db.")
@@ -407,11 +415,13 @@ def cmd_prepare_auto_style(
     model_path: str,
     onnx_model_dir: str,
     no_neural: bool,
+    scene_smoothing: bool,
+    use_scene_beats: bool,
     overwrite: bool,
     limit: int,
     dry_run: bool,
 ) -> None:
-    """Zero-API-cost local Python + universal CPU ONNX neural style_caption & Irodori-TTS v5 tag generator."""
+    """Zero-API-cost scene-aware local Python + universal CPU ONNX neural style_caption & Irodori-TTS v5 tag generator."""
     ws, _, db = _load_ws(slug)
     try:
         mpath = Path(model_path) if model_path else (ws.parent.parent / "models" / "local_style_r18.joblib")
@@ -430,11 +440,140 @@ def cmd_prepare_auto_style(
             skip_done=True,
             model_path=use_model,
             onnx_model_dir=use_onnx,
+            scene_smoothing=scene_smoothing,
+            use_scene_beats=use_scene_beats,
             limit=limit if limit > 0 else None,
             dry_run=dry_run,
             on_progress=lambda d, t: click.echo(f"  [{d}/{t}] annotated locally..."),
         )
         click.echo(f"[ok] Local auto-style complete: {json.dumps(res, ensure_ascii=False)}")
+    finally:
+        db.close()
+
+
+@grp_prepare.command("direct-scenes")
+@click.argument("slug")
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--min-lines", default=3, show_default=True, type=int, help="Minimum enabled lines in a scene to direct.")
+@click.option("--max-scene-lines", default=160, show_default=True, type=int, help="Window size for ultra-long scenes.")
+@click.option("--concurrency", default=8, show_default=True, type=int)
+@click.option("--timeout", default=75.0, show_default=True, type=float)
+@click.option("--pool/--no-pool", default=True, show_default=True)
+@click.option("--overwrite", is_flag=True, help="Re-direct scenes that already have cached scene_beats.")
+@click.option("--limit-scenes", default=0, show_default=True, type=int, help="Max scenes to direct (0 = unlimited).")
+def cmd_prepare_direct_scenes(
+    slug: str,
+    scene_filter: str,
+    tier: str,
+    min_lines: int,
+    max_scene_lines: int,
+    concurrency: int,
+    timeout: float,
+    pool: bool,
+    overwrite: bool,
+    limit_scenes: int,
+) -> None:
+    """Stage 1 of Hybrid Golden Mode: generate low-token LLM Scene Beat Maps for whole scenes."""
+    _, _, db = _load_ws(slug)
+    try:
+        base_cfg = load_llm_config()
+        extra_pairs = load_extra_llm_configs()
+        pool_extras = [(c, cap) for c, cap in extra_pairs if "glm" not in c.model.lower()] if pool else []
+
+        async def _go():
+            extra_clients = [(LLMClient(c, timeout=timeout), cap) for c, cap in pool_extras]
+            try:
+                async with LLMClient(base_cfg, timeout=timeout) as cl:
+                    return await direct_scenes_with_llm(
+                        db,
+                        cl,
+                        scene_filter=scene_filter,  # type: ignore[arg-type]
+                        tier_filter=None if tier == "all" else tier,
+                        min_scene_lines=max(1, min_lines),
+                        max_scene_lines=max(20, max_scene_lines),
+                        overwrite=overwrite,
+                        limit_scenes=limit_scenes if limit_scenes > 0 else None,
+                        concurrency=max(1, concurrency),
+                        extra_clients=extra_clients if extra_clients else None,
+                        on_progress=lambda d, t, msg: click.echo(f"  [{d}/{t}] {msg}"),
+                    )
+            finally:
+                for ex_cl, _ in extra_clients:
+                    await ex_cl.close()
+
+        res = asyncio.run(_go())
+        click.echo(f"[ok] Scene directing complete: {json.dumps(res, ensure_ascii=False)}")
+    finally:
+        db.close()
+
+
+@grp_prepare.command("hybrid-style")
+@click.argument("slug")
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--speaker", default="", help="Optional speaker_id filter for local fusion.")
+@click.option("--min-lines", default=3, show_default=True, type=int)
+@click.option("--concurrency", default=8, show_default=True, type=int)
+@click.option("--timeout", default=75.0, show_default=True, type=float)
+@click.option("--pool/--no-pool", default=True, show_default=True)
+@click.option("--overwrite-beats", is_flag=True, help="Re-direct scenes that already have cached scene_beats.")
+@click.option("--overwrite", is_flag=True, help="Overwrite existing style_caption (never touches status='done').")
+@click.option("--limit-scenes", default=0, show_default=True, type=int)
+@click.option("--limit-lines", default=0, show_default=True, type=int)
+def cmd_prepare_hybrid_style(
+    slug: str,
+    scene_filter: str,
+    tier: str,
+    speaker: str,
+    min_lines: int,
+    concurrency: int,
+    timeout: float,
+    pool: bool,
+    overwrite_beats: bool,
+    overwrite: bool,
+    limit_scenes: int,
+    limit_lines: int,
+) -> None:
+    """Hybrid Golden Mode: LLM Scene Beat Map Director (10-20x cheaper) + Local ONNX & prosody fusion."""
+    ws, _, db = _load_ws(slug)
+    try:
+        base_cfg = load_llm_config()
+        extra_pairs = load_extra_llm_configs()
+        pool_extras = [(c, cap) for c, cap in extra_pairs if "glm" not in c.model.lower()] if pool else []
+        mpath = ws.parent.parent / "models" / "local_style_r18.joblib"
+        opath = ws.parent.parent / "models" / "universal_style_ja"
+        use_model = mpath if mpath.exists() else None
+        use_onnx = opath if (opath / "model_int8.onnx").exists() else None
+
+        async def _go():
+            extra_clients = [(LLMClient(c, timeout=timeout), cap) for c, cap in pool_extras]
+            try:
+                async with LLMClient(base_cfg, timeout=timeout) as cl:
+                    return await run_hybrid_scene_annotation(
+                        db,
+                        cl,
+                        scene_filter=scene_filter,  # type: ignore[arg-type]
+                        tier_filter=None if tier == "all" else tier,
+                        speaker_filter=speaker or None,
+                        min_scene_lines=max(1, min_lines),
+                        overwrite_beats=overwrite_beats,
+                        overwrite_lines=overwrite,
+                        skip_done=True,
+                        model_path=use_model,
+                        onnx_model_dir=use_onnx,
+                        limit_scenes=limit_scenes if limit_scenes > 0 else None,
+                        limit_lines=limit_lines if limit_lines > 0 else None,
+                        concurrency=max(1, concurrency),
+                        extra_clients=extra_clients if extra_clients else None,
+                        on_progress=lambda d, t, msg: click.echo(f"  [{d}/{t}] {msg}"),
+                    )
+            finally:
+                for ex_cl, _ in extra_clients:
+                    await ex_cl.close()
+
+        res = asyncio.run(_go())
+        click.echo(f"[ok] Hybrid scene style complete: {json.dumps(res, ensure_ascii=False)}")
     finally:
         db.close()
 

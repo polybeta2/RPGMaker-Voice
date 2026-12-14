@@ -221,3 +221,153 @@ def test_real_universal_onnx_model_if_present():
     assert all(abs(sum(p.values()) - 1.0) < 0.02 for p in probs)
 
 
+def test_scene_smoothing_prevents_affectionate_to_authoritative_whiplash(tmp_path: Path):
+    """Part A: proud archaic character speaking affectionately with locked face must NOT snap to <forceful>."""
+    from rpgv.ai.local_style import smooth_scene_emotions
+
+    with ProjectDB(tmp_path / "project.db") as db:
+        db.init_schema()
+        db.upsert_speaker("alice", "Alice", enabled=True)
+        db.update_speaker_cast("alice", role_tier="main", persona_summary="威厳ある魔王の少女")
+        db.upsert_speaker("narrator", "Narrator", enabled=False)
+
+        # Same scene (Map001, ev=10, pg=0): affectionate scene with narrator cue & locked blushing face (alice_fc1:3)
+        rows = [
+            {
+                "loc_key": "map:001:ev:10:pg:0:idx:0",
+                "source_file": "Map001.rvdata2",
+                "event_id": 10,
+                "page_index": 0,
+                "cmd_index": 0,
+                "speaker_id": "narrator",
+                "bgm_name": "sweet_daily",
+                "raw_text": "アリスは頬を赤らめて甘えるようにすり寄ってきた。",
+                "clean_text": "アリスは頬を赤らめて甘えるようにすり寄ってきた。",
+                "jp_text": "アリスは頬を赤らめて甘えるようにすり寄ってきた。",
+                "text_hash": "sc_n0",
+                "status": "prepared",
+            },
+            {
+                "loc_key": "map:001:ev:10:pg:0:idx:1",
+                "source_file": "Map001.rvdata2",
+                "event_id": 10,
+                "page_index": 0,
+                "cmd_index": 1,
+                "face_name": "alice_fc1",
+                "face_index": 3,
+                "bgm_name": "sweet_daily",
+                "scene_cues": "balloon:heart",
+                "speaker_id": "alice",
+                "raw_text": "うふふ、ルカったら可愛いのじゃ♪",
+                "clean_text": "うふふ、ルカったら可愛いのじゃ♪",
+                "jp_text": "うふふ、ルカったら可愛いのじゃ♪",
+                "text_hash": "sc_a1",
+                "status": "prepared",
+            },
+            {
+                # Archaic pronoun + single exclamation + command-like wording, STILL same blushing face!
+                "loc_key": "map:001:ev:10:pg:0:idx:2",
+                "source_file": "Map001.rvdata2",
+                "event_id": 10,
+                "page_index": 0,
+                "cmd_index": 2,
+                "face_name": "alice_fc1",
+                "face_index": 3,
+                "bgm_name": "sweet_daily",
+                "speaker_id": "alice",
+                "raw_text": "ほら、余のそばから離れるでないぞ！",
+                "clean_text": "ほら、余のそばから離れるでないぞ！",
+                "jp_text": "ほら、余のそばから離れるでないぞ！",
+                "text_hash": "sc_a2",
+                "status": "prepared",
+            },
+            {
+                # Explicit turning point: face changes to angry expression + shake + anger balloon!
+                "loc_key": "map:001:ev:10:pg:0:idx:3",
+                "source_file": "Map001.rvdata2",
+                "event_id": 10,
+                "page_index": 0,
+                "cmd_index": 3,
+                "face_name": "alice_fc1",
+                "face_index": 7,
+                "bgm_name": "boss_battle",
+                "scene_cues": "shake,balloon:anger",
+                "speaker_id": "alice",
+                "raw_text": "貴様、余の大切な者を傷つけるとは許さん！！",
+                "clean_text": "貴様、余の大切な者を傷つけるとは許さん！！",
+                "jp_text": "貴様、余の大切な者を傷つけるとは許さん！！",
+                "text_hash": "sc_a3",
+                "status": "prepared",
+            },
+        ]
+        db.insert_lines(rows)
+
+        # Verify smoothing detects face lock on line 2 and explicit turning point on line 3
+        db_rows = [dict(r) for r in db.conn.execute("SELECT * FROM lines ORDER BY cmd_index ASC").fetchall()]
+        sm = smooth_scene_emotions(db_rows)
+        l2_id = db_rows[2]["line_id"]
+        l3_id = db_rows[3]["line_id"]
+        assert sm[l2_id]["face_locked"] is True
+        assert sm[l2_id]["scene_mood"] in ("affectionate", "playful")
+        assert sm[l3_id]["face_changed"] is True
+
+        res = annotate_lines_locally(db, scene_filter="non_r18", scene_smoothing=True)
+        assert res["scene_smoothing"] is True
+        l2 = db.conn.execute("SELECT style_caption, tts_text FROM lines WHERE line_id = ?", (l2_id,)).fetchone()
+        l3 = db.conn.execute("SELECT style_caption, tts_text FROM lines WHERE line_id = ?", (l3_id,)).fetchone()
+        # Line 2 MUST stay warm/playful-strict without harsh <forceful>
+        assert "<forceful>" not in l2["tts_text"]
+        assert "甘える" in l2["style_caption"] or "可愛" in l2["style_caption"]
+        assert validate_annotated_line(db_rows[2]["jp_text"], l2["style_caption"], l2["tts_text"]) == []
+        # Line 3 MUST switch to angry/forceful after face_changed + shake + balloon:anger
+        assert "<forceful>" in l3["tts_text"]
+        assert validate_annotated_line(db_rows[3]["jp_text"], l3["style_caption"], l3["tts_text"]) == []
+
+
+def test_local_style_fuses_persisted_scene_beat_maps(tmp_path: Path):
+    """Part C fusion: cached scene_beats guide local style_caption while keeping verbatim tts_text."""
+    with ProjectDB(tmp_path / "project.db") as db:
+        db.init_schema()
+        db.upsert_speaker("alice", "Alice", enabled=True)
+        db.update_speaker_cast("alice", role_tier="main", persona_summary="威厳ある魔王")
+        db.insert_lines([
+            {
+                "loc_key": "map:005:ev:2:pg:0:idx:0",
+                "source_file": "Map005.rvdata2",
+                "event_id": 2,
+                "page_index": 0,
+                "cmd_index": 0,
+                "speaker_id": "alice",
+                "raw_text": "余の隣に座るが良い！",
+                "clean_text": "余の隣に座るが良い！",
+                "jp_text": "余の隣に座るが良い！",
+                "text_hash": "beat_a1",
+                "status": "prepared",
+            }
+        ])
+        lid = int(db.conn.execute("SELECT line_id FROM lines").fetchone()["line_id"])
+        db.upsert_scene_beat(
+            source_file="Map005.rvdata2",
+            event_id=2,
+            page_index=0,
+            scene_mood="甘え合う二人きりの空気",
+            beats=[{
+                "start_line_id": lid,
+                "end_line_id": lid,
+                "mood_tag": "affectionate",
+                "mood_ja": "甘え・親密",
+                "speaker_moods": {"alice": "甘えるように柔らかく、強がっても可愛らしさを残す"},
+            }],
+            model_used="mock-director",
+        )
+        assert db.count_scene_beats() == 1
+
+        res = annotate_lines_locally(db, use_scene_beats=True, scene_smoothing=True)
+        assert res["scene_beats_applied"] == 1
+        row = db.conn.execute("SELECT style_caption, tts_text FROM lines WHERE line_id = ?", (lid,)).fetchone()
+        assert "甘えるように柔らかく" in row["style_caption"]
+        assert "<forceful>" not in row["tts_text"]
+        assert _RE_STRIP.sub("", row["tts_text"]) == "余の隣に座るが良い！"
+        assert validate_annotated_line("余の隣に座るが良い！", row["style_caption"], row["tts_text"]) == []
+
+

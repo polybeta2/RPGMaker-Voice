@@ -23,7 +23,10 @@ Game Dir (Read-Only until inject)
 - **Dual TTS Backends**:
   1. **Local NVIDIA GPU / Self-Hosted (`rpgv local ...` or `--tts-url`)**: Auto-detects VRAM via `nvidia-smi` (12GB–96GB profiles), clones & installs `Aratako/Irodori-TTS-Server` locally (`rpgv local install`), launches managed background server (`rpgv local start --mode cast|synth`), or attaches to any existing LAN/Docker/RunPod/Vast.ai server (`rpgv local connect --url ...`).
   2. **Google Colab Cloud GPU (`rpgv cloud ...` / `rpgv cloud snipe`)**: Supports single or multi-GPU reverse chunking (`asc` + `desc` with live SQLite deduplication), stateless HTTPS-REST chunk daemon, overlapped double-buffered pipelining, raw `/files/` binary streaming, 12-min Jupyter kernel keepalive, and adaptive time-window GPU sniping (`G4 -> A100-80GB -> A100-40GB`).
-- **Dual Emotion/Style Tagging (Stage 5A)**: Users can choose between the **0-Token built-in local small model** (`rpgv style local` / Web UI `annotate_local`, combining CPU `ModernBERT-30m` INT8 ONNX + structural Japanese prosody rules + optional distilled joblib model) OR **LLM API** (`annotate_style`) for context-aware tagging.
+- **Three-Tier Scene-Aware Emotion/Style Tagging (Stage 5A)**:
+  1. **Local Scene-Smoothed Model (`rpgv prepare auto-style` / Web UI `annotate_local`, 0 Token)**: Preserves full 10-class CPU `ModernBERT-30m` INT8 ONNX softmax distributions and runs `smooth_scene_emotions()` across `(source_file, event_id, page_index)` with `(face_name, face_index)` expression-lock inertia, narrator/BGM/Balloon/Shake/Flash priors, and archaic-register vs emotion decoupling (prevents warm/affectionate scenes from snapping into harsh commanding tones).
+  2. **Hybrid Scene Director (`rpgv prepare direct-scenes` + `rpgv prepare hybrid-style` / Web UI `annotate_hybrid`, Recommended)**: LLM reads each complete scene once (including narrators, face transitions, BGM, and cues) and persists compact `scene_beats` Beat Maps (~10–20× fewer output tokens than per-line JSON), which `annotate_lines_locally()` fuses into composite `style_caption` + verbatim `tts_text`.
+  3. **Full LLM Scene-Aware Director (`rpgv prepare annotate` / Web UI `annotate_style`)**: Runs scenes concurrently while executing chunks *within* a long scene sequentially with rolling `scene_state`, read-only narrator context, face-change flags, and `context_overlap` continuity anchors.
 - **Non-Destructive Injection & Protagonist Toggle**: VX Ace emits both `Data/voice_manifest.json` and C-native `Data/voice_manifest.rvdata2` (sub-second `Marshal.load` for 250k+ lines), automatically inserts `RPGVoicePlayer` before the first active `rgss_main` wrapper, and supports a dedicated protagonist mute toggle (`F5` hotkey + toast + persistent prefs + native `Window_SoundConfig` UI option).
 
 ---
@@ -33,7 +36,7 @@ Game Dir (Read-Only until inject)
 | Path | Responsibility | Key Interfaces |
 | --- | --- | --- |
 | `rpgv/config.py` | Pydantic models & path constants | `WorkspaceConfig`, `CloudState`, `CastEntry`, `workspace_dir()` |
-| `rpgv/db.py` | SQLite WAL state machine (`speakers`, `lines`, `runs`) | `ProjectDB` (`insert_lines`, `get_pending_synth_groups`, `mark_dedup_done`) |
+| `rpgv/db.py` | SQLite WAL state machine (`speakers`, `lines`, `scene_beats`, `runs`) | `ProjectDB` (`insert_lines`, `upsert_scene_beat`, `get_pending_synth_groups`, `mark_dedup_done`) |
 | `rpgv/detect.py` | Engine detection & external decrypter routing | `detect_game()`, `decrypt_if_needed()` (LynxShu MV/MZ, uuksu RGSS) |
 | `rpgv/extract/common.py` | Control-code stripping, `101+401` grouping, cross-lang hash | `ExtractedLine`, `fnv1a_djb2_hash()`, `clean_rpg_text()`, `extract_command_list()` |
 | `rpgv/extract/mv_mz.py` | MV / MZ JSON read-only extractor | `extract_mv_mz()` |
@@ -49,7 +52,7 @@ Game Dir (Read-Only until inject)
 | `rpgv/inject/vxace_inject.py` | VX Ace binary-safe Marshal `Scripts.rvdata2` patcher + rollback | `BinarySafeReader`, `BinarySafeWriter`, `inject_vxace()`, `uninstall_vxace()` |
 | `rpgv/pipeline.py` | Shared high-level pipeline ops (list/overview, ready-from-JP, candidate/custom WAV lock) | `list_workspaces()`, `get_workspace_overview()`, `prepare_ready_from_jp()`, `lock_speaker_candidate()` |
 | `rpgv/assets/portraits.py` | Read-only MV/MZ XOR image decoder, 4×2 face cropper, `231` portrait heuristic ranker | `decrypt_mv_mz_image_bytes()`, `crop_face_image()`, `extract_workspace_assets()` |
-| `rpgv/ai/` | Dual-mode VLM/LLM provider (`.env`), dossier, character analyzer, scoped line scripter | `LLMClient`, `export_character_dossier()`, `analyze_speakers_with_llm()`, `script_lines_with_llm()` |
+| `rpgv/ai/` | Dual-mode VLM/LLM provider, dossier, character analyzer, scene-aware local/hybrid/LLM scripters | `LLMClient`, `analyze_speakers_with_llm()`, `annotate_lines_locally()`, `direct_scenes_with_llm()`, `run_hybrid_scene_annotation()`, `script_lines_with_llm()` |
 | `rpgv/server/` | Local Starlette + Uvicorn REST/SSE studio backend & async `JobManager` (`127.0.0.1:8765`) | `create_app()`, `run_studio_server()`, `EventHub`, `JobManager` |
 | `rpgv/mcp_server.py` | Lightweight 11-tool `FastMCP` stdio server (`rpgv mcp`) synced live with Web Studio | `workspace_manage`, `speaker_inspect`, `speaker_update`, `lines_query/update`, `cloud_control`, `cast_manage`, `synth_run`, `game_inject` |
 | `web/` | Node.js React 19 + Vite 6 + TypeScript + Tailwind 4 visual 5-stage Web Studio (`web/dist/`) | Run `rpgv ui` (or `cd web && npm run dev`) |

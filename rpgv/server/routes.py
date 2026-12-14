@@ -23,6 +23,7 @@ from rpgv.ai.dossier import (
     select_diverse_samples,
 )
 from rpgv.ai.provider import LLMClient, LLMConfig, load_llm_config, masked_llm_config, save_llm_config
+from rpgv.ai.scene_director import run_hybrid_scene_annotation
 from rpgv.ai.scripter import script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets, recommend_merge_candidates
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
@@ -239,6 +240,8 @@ def _run_extract_pipeline_sync(
                 "face_name": ln.face_name,
                 "face_index": ln.face_index,
                 "picture_name": ln.picture_name,
+                "bgm_name": ln.bgm_name,
+                "scene_cues": ln.scene_cues,
                 "raw_speaker": ln.raw_speaker,
                 "raw_text": ln.raw_text,
                 "clean_text": ln.clean_text,
@@ -955,11 +958,14 @@ async def api_prepare_script(request: Request) -> JSONResponse:
     slug = request.path_params["slug"]
     body = await _json_body(request)
     mode = str(body.get("mode") or "translate_missing")
-    if mode not in ("translate_missing", "annotate_style", "annotate_local"):
-        return _err("mode must be translate_missing, annotate_style, or annotate_local.")
+    if mode not in ("translate_missing", "annotate_style", "annotate_local", "annotate_hybrid"):
+        return _err("mode must be translate_missing, annotate_style, annotate_local, or annotate_hybrid.")
     speaker = str(body.get("speaker_id") or "").strip() or None
     limit = int(body.get("limit") or 0) or None
     overwrite = bool(body.get("overwrite", False))
+    scene_smoothing = bool(body.get("scene_smoothing", True))
+    use_scene_beats = bool(body.get("use_scene_beats", True))
+    context_overlap = max(0, int(body.get("context_overlap", 5)))
 
     try:
         ws, _, db = open_workspace(slug, _ws_root(request))
@@ -976,7 +982,9 @@ async def api_prepare_script(request: Request) -> JSONResponse:
             use_model = mpath if mpath.exists() else None
             use_onnx = opath if (opath / "model_int8.onnx").exists() else None
             ctx.log(
-                f"Running 0-Token local style annotation (onnx={bool(use_onnx)}, joblib={bool(use_model)}, overwrite={overwrite})..."
+                f"Running 0-Token scene-aware local style annotation "
+                f"(onnx={bool(use_onnx)}, joblib={bool(use_model)}, smoothing={scene_smoothing}, "
+                f"beats={use_scene_beats}, overwrite={overwrite})..."
             )
 
             def _work() -> dict[str, Any]:
@@ -989,8 +997,10 @@ async def api_prepare_script(request: Request) -> JSONResponse:
                         skip_done=True,
                         model_path=use_model,
                         onnx_model_dir=use_onnx,
+                        scene_smoothing=scene_smoothing,
+                        use_scene_beats=use_scene_beats,
                         limit=limit,
-                        on_progress=lambda done, total: ctx.progress(done, total, f"本地小模型标注 {done}/{total}"),
+                        on_progress=lambda done, total: ctx.progress(done, total, f"本地场景平滑标注 {done}/{total}"),
                     )
                     return res
 
@@ -1006,8 +1016,41 @@ async def api_prepare_script(request: Request) -> JSONResponse:
     if not llm_cfg.api_key and "localhost" not in llm_cfg.base_url and "127.0.0.1" not in llm_cfg.base_url:
         return _err("未配置 LLM API Key，请先在设置中填写（或改用「本地内置小模型加语气」免 Key 免费标注）。", status=400)
 
+    if mode == "annotate_hybrid":
+        from rpgv.config import ROOT_DIR
+
+        async def _hybrid_runner(ctx: JobContext) -> dict[str, Any]:
+            mpath = ROOT_DIR / "models" / "local_style_r18.joblib"
+            opath = ROOT_DIR / "models" / "universal_style_ja"
+            use_model = mpath if mpath.exists() else None
+            use_onnx = opath if (opath / "model_int8.onnx").exists() else None
+            ctx.log(f"Running Hybrid Scene Director + Local Fusion ({llm_cfg.provider}/{llm_cfg.model})...")
+            with ProjectDB(ws / "project.db") as d:
+                d.init_schema()
+                async with LLMClient(llm_cfg) as client:
+                    res = await run_hybrid_scene_annotation(
+                        d,
+                        client,
+                        speaker_filter=speaker,
+                        overwrite_lines=overwrite,
+                        skip_done=True,
+                        model_path=use_model,
+                        onnx_model_dir=use_onnx,
+                        limit_lines=limit,
+                        cancel_event=ctx.cancel_event,
+                        on_progress=lambda done, total, lbl: (
+                            ctx.progress(done, total, lbl),
+                            ctx.log(f"[{done}/{total}] {lbl}"),
+                        ),
+                    )
+            _hub(request).publish("workspace_changed", {"slug": slug})
+            return res
+
+        job = _jobs(request).start(kind="script", slug=slug, runner=_hybrid_runner)
+        return JSONResponse({"job": job}, status_code=202)
+
     async def _runner(ctx: JobContext) -> dict[str, Any]:
-        ctx.log(f"Running AI line scripting ({mode}) for enabled speakers...")
+        ctx.log(f"Running AI scene-aware line scripting ({mode}, overlap={context_overlap}) for enabled speakers...")
         with ProjectDB(ws / "project.db") as d:
             d.init_schema()
             async with LLMClient(llm_cfg) as client:
@@ -1016,6 +1059,7 @@ async def api_prepare_script(request: Request) -> JSONResponse:
                     client,
                     mode=mode,  # type: ignore[arg-type]
                     speaker_filter=speaker,
+                    context_overlap=context_overlap,
                     limit=limit,
                     cancel_event=ctx.cancel_event,
                     on_progress=lambda done, total, lbl: (

@@ -136,3 +136,72 @@ def test_extract_rgss_custom_script_words(tmp_path: Path):
     lines_all, _ = extract_rgss(tmp_path, include_script_words=True)
     assert len(lines_all) == 3
     assert any(l.loc_key == "script:skillwords_actor:idx:0" for l in lines_all)
+
+
+def test_extract_native_director_signals_mv_and_rgss(tmp_path: Path):
+    """Part D: extract BGM (241/242), Balloon (213), Flash (224), Shake (225), and dramatic SE (250)."""
+    mv_dir = tmp_path / "mv"
+    mv_dir.mkdir()
+    (mv_dir / "Actors.json").write_text(json.dumps([None, {"id": 1, "name": "Luka"}]), encoding="utf-8")
+    map1 = {
+        "events": [
+            None,
+            {
+                "id": 1,
+                "pages": [
+                    {
+                        "list": [
+                            {"code": 241, "parameters": [{"name": "sweet_daily", "volume": 90}]},
+                            {"code": 213, "parameters": [-1, 4, False]},  # heart balloon
+                            {"code": 250, "parameters": [{"name": "Cursor1"}]},  # UI tick -> ignored
+                            {"code": 101, "parameters": ["alice_fc1", 3, 0, 2]},
+                            {"code": 401, "parameters": ["うふふ、こっちに来なさい♡"]},
+                            {"code": 241, "parameters": [{"name": "boss_battle", "volume": 90}]},
+                            {"code": 225, "parameters": [5, 5, 20, False]},  # shake
+                            {"code": 224, "parameters": [[255, 255, 255, 170], 20, False]},  # flash
+                            {"code": 250, "parameters": [{"name": "Thunder9"}]},  # dramatic SE -> captured
+                            {"code": 101, "parameters": ["alice_fc1", 5, 0, 2]},
+                            {"code": 401, "parameters": ["敵襲だ！"]},
+                            {"code": 242, "parameters": [2]},  # fadeout BGM
+                            {"code": 101, "parameters": ["alice_fc1", 0, 0, 2]},
+                            {"code": 401, "parameters": ["静かになったな。"]},
+                            {"code": 0, "parameters": []},
+                        ]
+                    }
+                ],
+            },
+        ]
+    }
+    (mv_dir / "Map001.json").write_text(json.dumps(map1), encoding="utf-8")
+    (mv_dir / "CommonEvents.json").write_text(json.dumps([None]), encoding="utf-8")
+
+    mv_lines, _ = extract_mv_mz(mv_dir)
+    assert len(mv_lines) == 3
+    assert mv_lines[0].bgm_name == "sweet_daily"
+    assert mv_lines[0].scene_cues == "balloon:heart"
+    assert mv_lines[1].bgm_name == "boss_battle"
+    assert "shake" in mv_lines[1].scene_cues
+    assert "flash" in mv_lines[1].scene_cues
+    assert "se:Thunder9" in mv_lines[1].scene_cues
+    assert mv_lines[2].bgm_name == ""
+
+    # RGSS RubyObject BGM & Balloon extraction
+    rgss_dir = tmp_path / "rgss"
+    rgss_dir.mkdir()
+    bgm_obj = RubyObject("RPG::BGM", {"@name": "boss_alice1", "@volume": 100})
+    cmds = [
+        RubyObject("RPG::EventCommand", {"@code": 241, "@indent": 0, "@parameters": [bgm_obj]}),
+        RubyObject("RPG::EventCommand", {"@code": 213, "@indent": 0, "@parameters": [0, 5]}),  # anger balloon
+        RubyObject("RPG::EventCommand", {"@code": 101, "@indent": 0, "@parameters": ["alice_fc1", 4, 0, 2]}),
+        RubyObject("RPG::EventCommand", {"@code": 401, "@indent": 0, "@parameters": ["許さんぞ！"]}),
+    ]
+    page = RubyObject("RPG::Event::Page", {"@list": cmds})
+    ev = RubyObject("RPG::Event", {"@id": 2, "@pages": [page]})
+    rmap = RubyObject("RPG::Map", {"@events": {2: ev}})
+    with (rgss_dir / "Map001.rvdata2").open("wb") as f:
+        marshal_write(f, rmap)
+
+    rgss_lines, _ = extract_rgss(rgss_dir)
+    assert len(rgss_lines) == 1
+    assert rgss_lines[0].bgm_name == "boss_alice1"
+    assert rgss_lines[0].scene_cues == "balloon:anger"
