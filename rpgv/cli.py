@@ -1084,6 +1084,7 @@ def cmd_cloud_run_tier(
 @click.option("--chunk-size", default=0, show_default=True, type=int, help="Lines per loopback chunk (0 = auto from GPU profile).")
 @click.option("--concurrency", default=0, show_default=True, type=int, help="Loopback concurrency on Colab VM (0 = auto from GPU profile).")
 @click.option("--ffmpeg-workers", default=0, show_default=True, type=int, help="Parallel ffmpeg workers on Colab CPU (0 = auto from GPU profile).")
+@click.option("--audio-quality", type=click.Choice(["balanced", "high"]), default="balanced", show_default=True, help="'balanced'=24kHz mono Vorbis q3 (~50% faster transfer & smaller pack); 'high'=44.1kHz q5.")
 @click.option("--require-locked-voice/--allow-unlocked", default=True, show_default=True)
 @click.option("--limit", default=0, show_default=True, type=int)
 def cmd_cloud_synth_remote(
@@ -1096,6 +1097,7 @@ def cmd_cloud_synth_remote(
     chunk_size: int,
     concurrency: int,
     ffmpeg_workers: int,
+    audio_quality: str,
     require_locked_voice: bool,
     limit: int,
 ) -> None:
@@ -1155,9 +1157,13 @@ def cmd_cloud_synth_remote(
         eff_chunk = chunk_size if chunk_size > 0 else int(prof["chunk_size"])
         eff_conc = concurrency if concurrency > 0 else int(prof["synth_concurrency"])
         eff_ff = ffmpeg_workers if ffmpeg_workers > 0 else int(prof["ffmpeg_workers"])
+        eff_dl = int(prof.get("dl_workers", 6))
+        eff_micro = int(prof.get("micro_part_lines", 120))
+        eff_ports = list(st.ports or [8088])
         click.echo(
             f"[ok] Remote loopback chunked synth ready on '{active_session}' ({active_gpu}) "
-            f"| tier={tier} scene={scene_filter} order={order} chunk={eff_chunk} conc={eff_conc} ffmpeg={eff_ff}"
+            f"| tier={tier} scene={scene_filter} order={order} chunk={eff_chunk} conc={eff_conc} "
+            f"ffmpeg={eff_ff} ports={eff_ports} dl={eff_dl} micro={eff_micro} audio={audio_quality}"
         )
 
         def _prog(done: int, total: int, msg: str) -> None:
@@ -1175,6 +1181,10 @@ def cmd_cloud_synth_remote(
             chunk_size=eff_chunk,
             concurrency=eff_conc,
             ffmpeg_workers=eff_ff,
+            tts_ports=eff_ports,
+            audio_quality=audio_quality,  # type: ignore[arg-type]
+            dl_workers=eff_dl,
+            micro_part_lines=eff_micro,
             model_label=model_label,
             gpu_label=active_gpu,
             order=order,  # type: ignore[arg-type]
@@ -1209,6 +1219,7 @@ def cmd_cloud_synth_remote(
 @click.option("--chunk-size", default=0, show_default=True, type=int, help="Override chunk size (0 = auto per GPU profile).")
 @click.option("--concurrency", default=0, show_default=True, type=int, help="Override loopback concurrency (0 = auto per GPU profile).")
 @click.option("--ffmpeg-workers", default=0, show_default=True, type=int, help="Override Colab ffmpeg workers (0 = auto per GPU profile).")
+@click.option("--audio-quality", type=click.Choice(["balanced", "high"]), default="balanced", show_default=True, help="'balanced'=24kHz mono Vorbis q3 (~50% faster transfer & smaller pack); 'high'=44.1kHz q5.")
 @click.option("--max-cycles", default=0, show_default=True, type=int, help="Max snipe cycles (0 = unlimited until done).")
 @click.option("--require-locked-voice/--allow-unlocked", default=True, show_default=True)
 def cmd_cloud_snipe(
@@ -1229,6 +1240,7 @@ def cmd_cloud_snipe(
     chunk_size: int,
     concurrency: int,
     ffmpeg_workers: int,
+    audio_quality: str,
     max_cycles: int,
     require_locked_voice: bool,
 ) -> None:
@@ -1255,6 +1267,7 @@ def cmd_cloud_snipe(
             chunk_size_override=chunk_size,
             concurrency_override=concurrency,
             ffmpeg_workers_override=ffmpeg_workers,
+            audio_quality=audio_quality,  # type: ignore[arg-type]
             max_cycles=max_cycles,
         )
         click.echo(f"[ok] GPU sniper exited cleanly: {json.dumps(res, ensure_ascii=False)}")

@@ -34,6 +34,8 @@ def test_gpu_profiles_and_normalization():
     assert p80["colab_gpu"] == "A100"
     assert p80["high_mem"] is True
     assert p80["max_batch"] == 40
+    assert p80["server_instances"] == 2
+    assert p80["dl_workers"] == 8
     assert p80["synth_concurrency"] == 80
     assert p80["chunk_size"] == 1000
 
@@ -41,11 +43,14 @@ def test_gpu_profiles_and_normalization():
     assert p40["colab_gpu"] == "A100"
     assert p40["high_mem"] is False
     assert p40["max_batch"] == 28
+    assert p40["server_instances"] == 2
 
     pg4 = get_gpu_profile("G4")
     assert pg4["colab_gpu"] == "G4"
     assert pg4["high_mem"] is False
     assert pg4["max_batch"] == 36
+    assert pg4["server_instances"] == 3
+    assert pg4["dl_workers"] == 8
 
     assert parse_gpu_chain("G4, a100 80gb, a100-40gb") == ["G4", "A100-80GB", "A100-40GB"]
 
@@ -373,3 +378,181 @@ def test_remote_synth_chunk_main_end_to_end(tmp_path: Path, capsys):
     assert summary["ok"] == 2
     assert summary["fail"] == 0
     assert mod.CHUNK_OUT_TAR.exists()
+
+
+def test_in_memory_pcm16_trim_normalize_and_multiport_micro_streaming(tmp_path: Path):
+    import importlib.util
+    import io
+    import math
+    import struct
+    import wave
+
+    script_path = Path(__file__).resolve().parents[1] / "colab" / "remote_synth_chunk.py"
+    spec = importlib.util.spec_from_file_location("remote_synth_chunk_v2", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Build a real 16-bit mono WAV: 0.5s silence + 0.6s quiet 440Hz tone + 0.5s silence
+    sr = 24000
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        silence = [0] * int(sr * 0.5)
+        tone = [int(2500 * math.sin(2.0 * math.pi * 440.0 * i / sr)) for i in range(int(sr * 0.6))]
+        samples = silence + tone + silence
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    wav_bytes = buf.getvalue()
+
+    parsed = mod._trim_and_normalize_pcm16(wav_bytes)
+    assert parsed is not None
+    pcm_out, out_sr, dur_ms, max_db = parsed
+    assert out_sr == sr
+    assert len(pcm_out) > 0
+    # Silence (1.0s total) trimmed cleanly -> ~670ms (600ms tone + 70ms safety pads)
+    assert 610 <= dur_ms <= 760
+    # Quiet tone boosted towards target loudness while respecting -1.5 dBFS ceiling
+    assert -16.0 <= max_db <= -1.4
+
+    # 2. Multi-port load balancing + streaming micro-parts in daemon mode
+    work = tmp_path / "tts_work"
+    work.mkdir()
+    mod.WORK_DIR = work
+    mod.CHUNK_IN = work / "chunk_in.json"
+    mod.WORKER_PROGRESS = work / "worker_progress.json"
+    mod.SERVER_PORTS_JSON = work / "server_ports.json"
+    mod.CHUNK_OUT_TAR = work / "chunk_out.tar"
+    mod.VOICES_TAR = work / "voices_delta.tar"
+    mod.VOICES_STAGING = work / "voices_staging"
+    mod.REGISTERED_JSON = work / ".registered_voices.json"
+    mod.OUT_OGG_DIR = work / "chunk_ogg"
+
+    mod.CHUNK_IN.write_text(
+        json.dumps(
+            {
+                "api_key": "k",
+                "concurrency": 4,
+                "ffmpeg_workers": 2,
+                "max_retries": 0,
+                "tts_ports": [8088, 8089],
+                "audio_quality": "balanced",
+                "micro_part_lines": 2,
+                "items": [
+                    {"dedup_key": f"dk{i}", "speaker_id": "s1", "tts_text": f"こんにちは{i}", "voice": "none"}
+                    for i in range(5)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    hit_urls: list[str] = []
+
+    class FakeResp:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return b"RIFF" + b"\x00" * 512
+
+    def fake_urlopen(req, timeout=90):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        hit_urls.append(url)
+        return FakeResp()
+
+    def fake_wav_to_ogg(_in_wav: Path, out_ogg: Path, **_kw):
+        out_ogg.parent.mkdir(parents=True, exist_ok=True)
+        out_ogg.write_bytes(b"OggS-micro")
+        return 1100, -15.0
+
+    with (
+        patch.object(mod.urllib.request, "urlopen", side_effect=fake_urlopen),
+        patch.object(mod, "_wav_to_ogg", side_effect=fake_wav_to_ogg),
+    ):
+        summary = mod._run_one_chunk(job_id="c1_aabb")
+
+    assert summary["ok"] == 5
+    assert summary["fail"] == 0
+    assert summary["streaming"] is True
+    assert summary["ports"] == [8088, 8089]
+    assert len(summary["stream_parts"]) == 3  # 2 + 2 + 1 lines
+    speech_urls = [u for u in hit_urls if "/v1/audio/speech" in u]
+    assert any(":8088/" in u for u in speech_urls)
+    assert any(":8089/" in u for u in speech_urls)
+    # Every emitted micro-tar exists and contains results.json
+    total_res = 0
+    for mp in summary["stream_parts"]:
+        mp_path = work / mp
+        assert mp_path.exists()
+        with tarfile.open(mp_path, "r") as tf:
+            res_f = tf.extractfile("results.json")
+            assert res_f is not None
+            total_res += len(json.loads(res_f.read().decode("utf-8")))
+    assert total_res == 5
+
+
+def test_remote_batch_live_micro_part_streaming_download(tmp_path: Path):
+    db = _make_db_with_lines(tmp_path, count=4)
+    seen_cin_payloads: list[dict] = []
+    downloaded_micros: list[str] = []
+
+    def fake_xfer(args: list[str], **_kwargs):
+        if args[0] == "upload" and args[4] == "/tmp/tts_work/chunk_in.json":
+            seen_cin_payloads.append(json.loads(Path(args[3]).read_text(encoding="utf-8")))
+
+    def fake_dl_part(_session: str, remote_name: str, dst: Path, **_kwargs) -> Path:
+        downloaded_micros.append(remote_name)
+        batch_keys = ["dk_1", "dk_2"] if remote_name.endswith("m000.tar") else ["dk_3", "dk_4"]
+        res_list = [
+            {"dedup_key": dk, "ok": True, "relpath": f"spk_a/{dk}.ogg", "duration_ms": 950, "error": ""}
+            for dk in batch_keys
+        ]
+        with tarfile.open(dst, "w") as tf:
+            rj = tmp_path / f"res_{remote_name}.json"
+            rj.write_text(json.dumps(res_list), encoding="utf-8")
+            tf.add(rj, arcname="results.json")
+            for dk in batch_keys:
+                f = tmp_path / f"{dk}.ogg"
+                f.write_bytes(b"OggS-streamed")
+                tf.add(f, arcname=f"spk_a/{dk}.ogg")
+        return dst
+
+    def fake_wait_done(_sess, job_id, _td, *, on_micro_part_ready=None, **_kwargs):
+        m0 = f"stream_{job_id}_m000.tar"
+        m1 = f"stream_{job_id}_m001.tar"
+        # Simulate micro-part 0 arriving mid-chunk while GPU is still computing micro-part 1!
+        if on_micro_part_ready:
+            on_micro_part_ready(m0)
+        return {"rate": 11.4, "tar_kb": 88, "streaming": True, "stream_parts": [m0, m1]}
+
+    with (
+        patch("rpgv.cloud.remote_batch._ensure_remote_chunk_daemon", return_value=None),
+        patch("rpgv.cloud.remote_batch._colab_xfer_retry", side_effect=fake_xfer),
+        patch("rpgv.cloud.remote_batch._wait_remote_chunk_done", side_effect=fake_wait_done),
+        patch("rpgv.cloud.remote_batch._download_part_direct_or_cli", side_effect=fake_dl_part),
+    ):
+        res = run_remote_chunked_synthesis(
+            db,
+            tmp_path,
+            session="rpgvoice-snipe-g4",
+            api_key="tok",
+            chunk_size=4,
+            tts_ports=[8088, 8089, 8090],
+            audio_quality="balanced",
+            dl_workers=8,
+            micro_part_lines=2,
+            gpu_label="G4",
+        )
+
+    assert res["succeeded"] == 4
+    assert res["failed"] == 0
+    assert len(downloaded_micros) == 2
+    assert seen_cin_payloads[0]["tts_ports"] == [8088, 8089, 8090]
+    assert seen_cin_payloads[0]["audio_quality"] == "balanced"
+    assert seen_cin_payloads[0]["micro_part_lines"] == 2
+    assert (tmp_path / "audio" / "spk_a" / "dk_4.ogg").exists()
+    db.close()

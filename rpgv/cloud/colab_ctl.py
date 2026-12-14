@@ -19,16 +19,23 @@ import httpx
 from rpgv.config import COLAB_DIR, DEFAULT_CLOUD_STATE_PATH, ROOT_DIR, CloudState
 
 # Tuned per-accelerator profiles for Irodori-TTS v5-Small (cast) & v5-Small-MF (synth)
+# Multi-instance loopback (`server_instances`) eliminates Python/DACVAE CPU bubbles on 40GB-96GB GPUs.
 GPU_PROFILES: dict[str, dict[str, Any]] = {
     # NVIDIA RTX PRO 6000 Blackwell Server Edition (96GB GDDR7, cu128 native) — Colab's strongest eligible GPU
     "G4": {
         "colab_gpu": "G4",
         "high_mem": False,
         "max_batch": 36,
-        "synth_concurrency": 72,
+        "server_instances": 3,
+        "instance_batch": 28,
+        "batch_wait_ms": 30,
+        "empty_cache_interval": 300,
+        "synth_concurrency": 96,
         "cast_concurrency": 12,
-        "chunk_size": 1000,
+        "chunk_size": 1200,
         "ffmpeg_workers": 12,
+        "dl_workers": 8,
+        "micro_part_lines": 120,
         "new_timeout": 180,
     },
     # NVIDIA A100 80GB SXM4 (80GB HBM2e, Colab `--gpu A100 --high-mem`)
@@ -36,10 +43,16 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "colab_gpu": "A100",
         "high_mem": True,
         "max_batch": 40,
+        "server_instances": 2,
+        "instance_batch": 28,
+        "batch_wait_ms": 35,
+        "empty_cache_interval": 300,
         "synth_concurrency": 80,
         "cast_concurrency": 12,
         "chunk_size": 1000,
         "ffmpeg_workers": 12,
+        "dl_workers": 8,
+        "micro_part_lines": 120,
         "new_timeout": 300,
     },
     # NVIDIA A100 40GB SXM4 (40GB HBM2e, Colab `--gpu A100` Standard)
@@ -47,10 +60,16 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "colab_gpu": "A100",
         "high_mem": False,
         "max_batch": 28,
-        "synth_concurrency": 56,
+        "server_instances": 2,
+        "instance_batch": 20,
+        "batch_wait_ms": 40,
+        "empty_cache_interval": 200,
+        "synth_concurrency": 64,
         "cast_concurrency": 8,
         "chunk_size": 800,
         "ffmpeg_workers": 10,
+        "dl_workers": 6,
+        "micro_part_lines": 100,
         "new_timeout": 300,
     },
     # Backwards-compatible alias for A100 40GB Standard
@@ -58,10 +77,16 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "colab_gpu": "A100",
         "high_mem": False,
         "max_batch": 28,
-        "synth_concurrency": 56,
+        "server_instances": 2,
+        "instance_batch": 20,
+        "batch_wait_ms": 40,
+        "empty_cache_interval": 200,
+        "synth_concurrency": 64,
         "cast_concurrency": 8,
         "chunk_size": 800,
         "ffmpeg_workers": 10,
+        "dl_workers": 6,
+        "micro_part_lines": 100,
         "new_timeout": 300,
     },
     # NVIDIA L4 (24GB GDDR6) — reliable & CU-efficient baseline
@@ -69,10 +94,16 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "colab_gpu": "L4",
         "high_mem": False,
         "max_batch": 12,
+        "server_instances": 1,
+        "instance_batch": 12,
+        "batch_wait_ms": 60,
+        "empty_cache_interval": 150,
         "synth_concurrency": 24,
         "cast_concurrency": 8,
         "chunk_size": 500,
         "ffmpeg_workers": 8,
+        "dl_workers": 6,
+        "micro_part_lines": 100,
         "new_timeout": 240,
     },
     # NVIDIA T4 (16GB)
@@ -80,10 +111,16 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "colab_gpu": "T4",
         "high_mem": False,
         "max_batch": 6,
+        "server_instances": 1,
+        "instance_batch": 6,
+        "batch_wait_ms": 80,
+        "empty_cache_interval": 100,
         "synth_concurrency": 12,
         "cast_concurrency": 4,
         "chunk_size": 250,
         "ffmpeg_workers": 4,
+        "dl_workers": 4,
+        "micro_part_lines": 80,
         "new_timeout": 180,
     },
 }
@@ -618,9 +655,18 @@ def start_gpu_server(
 
     def _launch_remote(*, skip_tunnel: bool) -> dict[str, Any]:
         import tempfile
+        eff_instances = int(prof.get("server_instances", 1)) if (use_loopback and mode == "synth") else 1
+        eff_inst_batch = (
+            int(prof.get("instance_batch", eff_batch))
+            if (eff_instances > 1 and max_batch_size is None)
+            else (int(prof.get("instance_batch", eff_batch)) if eff_instances > 1 else eff_batch)
+        )
         cfg_payload = json.dumps({
             "mode": mode,
-            "max_batch_size": eff_batch,
+            "max_batch_size": eff_inst_batch,
+            "num_instances": eff_instances,
+            "batch_wait_ms": int(prof.get("batch_wait_ms", 60)),
+            "empty_cache_interval": int(prof.get("empty_cache_interval", 200)),
             "skip_tunnel": skip_tunnel,
             "hf_token": _load_hf_token(),
         })
@@ -635,12 +681,16 @@ def start_gpu_server(
             tmp_launcher = Path(tf.name)
 
         if use_loopback:
-            label = "Colab 127.0.0.1 loopback (zero tunnel)"
+            label = f"Colab 127.0.0.1 loopback ({eff_instances}x instances, zero tunnel)"
         elif skip_tunnel:
             label = "direct Colab SSH tunnel"
         else:
             label = "Cloudflare HTTP/2 tunnel"
-        print(f"=== [4/4] Starting Irodori-TTS-Server (mode={mode}, batch={eff_batch}) + {label} ===", flush=True)
+        print(
+            f"=== [4/4] Starting Irodori-TTS-Server (mode={mode}, instances={eff_instances}, "
+            f"batch/inst={eff_inst_batch}) + {label} ===",
+            flush=True,
+        )
         try:
             res = _exec_with_retry(
                 session,
@@ -678,6 +728,7 @@ def start_gpu_server(
         url=info["url"],
         api_key=info["api_key"],
         checkpoint=info.get("checkpoint", ""),
+        ports=[int(p) for p in (info.get("ports") or [8088])],
     )
     save_cloud_state(state, state_path)
     return state

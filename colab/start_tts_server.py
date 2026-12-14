@@ -80,6 +80,9 @@ def main() -> None:
     mode = cfg.get("mode", "synth")
     max_batch = int(cfg.get("max_batch_size", 12))
     skip_tunnel = bool(cfg.get("skip_tunnel", False))
+    num_instances = max(1, min(4, int(cfg.get("num_instances", 1)))) if (mode == "synth" and skip_tunnel) else 1
+    batch_wait_ms = max(10, min(200, int(cfg.get("batch_wait_ms", 50))))
+    empty_cache_interval = max(50, int(cfg.get("empty_cache_interval", 200)))
     hf_token = str(cfg.get("hf_token") or os.environ.get("HF_TOKEN") or "").strip()
     folder_name, hf_checkpoint = MODE_MAP.get(mode, MODE_MAP["synth"])
     api_key = secrets.token_hex(24)
@@ -122,10 +125,14 @@ def main() -> None:
     env["IRODORI_VOICES_DIR"] = str(VOICES_DIR)
     env["IRODORI_ALLOW_NO_REF_VOICE"] = "true"
     env["IRODORI_MAX_BATCH_SIZE"] = str(max_batch if mode == "synth" else min(max_batch, 4))
-    env["IRODORI_BATCH_WAIT_MS"] = "100"
-    env["IRODORI_EMPTY_CACHE_INTERVAL"] = "50"
+    env["IRODORI_BATCH_WAIT_MS"] = str(batch_wait_ms)
+    env["IRODORI_EMPTY_CACHE_INTERVAL"] = str(empty_cache_interval)
     env["IRODORI_MAX_CONCURRENT_SYNTHESIS"] = "1"
     env["IRODORI_DEFAULT_RESPONSE_FORMAT"] = "flac"
+    # Unlock TensorCore TF32 on Ampere/Hopper/Blackwell (A100/G4) & avoid multi-instance VRAM fragmentation
+    env["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "1"
+    env["NVIDIA_TF32_OVERRIDE"] = "1"
+    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     env.pop("IRODORI_DEFAULT_NUM_STEPS", None)  # Use model default (RF: 40, MF: 4)
 
     uv_bin = shutil.which("uv") or "uv"
@@ -143,60 +150,102 @@ def main() -> None:
         pass
 
     ckpt_desc = env.get("IRODORI_CHECKPOINT") or env.get("IRODORI_HF_CHECKPOINT")
-    print(f"[1/2] Starting Irodori-TTS-Server (mode={mode}, ckpt={ckpt_desc}, batch={env['IRODORI_MAX_BATCH_SIZE']})...", flush=True)
-    log_f = SERVER_LOG.open("wb")
-    proc = subprocess.Popen(
-        [
-            uv_bin,
-            "run",
-            "--no-sync",
-            "python",
-            "-m",
-            "irodori_openai_tts",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(PORT),
-        ],
-        cwd=str(SERVER_DIR),
-        env=env,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
+    ports = [PORT + i for i in range(num_instances)]
+
+    def _spawn_instance(port: int, idx: int) -> tuple[subprocess.Popen, Path]:
+        inst_env = env.copy()
+        inst_env["IRODORI_PORT"] = str(port)
+        # Share the primary log path for port 8088 (warm-adopt checks server.log), suffix extra instances
+        log_path = SERVER_LOG if idx == 0 else (WORK_DIR / f"server_{port}.log")
+        log_f = log_path.open("wb")
+        proc = subprocess.Popen(
+            [
+                uv_bin,
+                "run",
+                "--no-sync",
+                "python",
+                "-m",
+                "irodori_openai_tts",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ],
+            cwd=str(SERVER_DIR),
+            env=inst_env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        return proc, log_path
+
+    def _wait_ports_ready(proc_map: dict[int, tuple[subprocess.Popen, Path]], timeout_sec: float = 240.0) -> list[int]:
+        deadline = time.time() + timeout_sec
+        ready_set: set[int] = set()
+        failed_set: set[int] = set()
+        while time.time() < deadline and len(ready_set) + len(failed_set) < len(proc_map):
+            for p_num, (pr, lpath) in proc_map.items():
+                if p_num in ready_set or p_num in failed_set:
+                    continue
+                if pr.poll() is not None:
+                    print(f"[ERROR] Irodori-TTS-Server on port {p_num} exited early (code={pr.returncode}).", file=sys.stderr)
+                    if lpath.exists():
+                        print(lpath.read_text(encoding="utf-8", errors="ignore")[-2000:], file=sys.stderr)
+                    failed_set.add(p_num)
+                    continue
+                if port_open(p_num):
+                    res = subprocess.run(
+                        ["curl", "-sS", "-m", "5", f"http://127.0.0.1:{p_num}/health"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res.returncode == 0 and res.stdout.strip().startswith("{"):
+                        print(f"[ok] Server ready on 127.0.0.1:{p_num}: {res.stdout.strip()[:160]}", flush=True)
+                        ready_set.add(p_num)
+            if len(ready_set) + len(failed_set) < len(proc_map):
+                time.sleep(2)
+        return sorted(ready_set)
+
+    print(
+        f"[1/2] Starting {num_instances}x Irodori-TTS-Server instance(s) "
+        f"(mode={mode}, ckpt={ckpt_desc}, batch/inst={env['IRODORI_MAX_BATCH_SIZE']}, "
+        f"wait={batch_wait_ms}ms, ports={ports})...",
+        flush=True,
     )
 
-    # Wait up to 240s, but fail immediately if server process exits!
-    deadline = time.time() + 240
-    ready = False
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            print(f"[ERROR] Irodori-TTS-Server exited early with code {proc.returncode}. Log:", file=sys.stderr)
-            if SERVER_LOG.exists():
-                print(SERVER_LOG.read_text(encoding="utf-8", errors="ignore")[-3000:], file=sys.stderr)
-            sys.exit(1)
-        if port_open(PORT):
-            res = subprocess.run(
-                ["curl", "-sS", "-m", "5", f"http://127.0.0.1:{PORT}/health"],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0 and res.stdout.strip().startswith("{"):
-                print(f"[ok] Server ready on 127.0.0.1:{PORT}: {res.stdout.strip()[:200]}", flush=True)
-                ready = True
-                break
-        time.sleep(2)
-
-    if not ready:
-        print("[ERROR] Irodori-TTS-Server failed to become ready within 240s. Tail log:", file=sys.stderr)
-        if SERVER_LOG.exists():
-            print(SERVER_LOG.read_text(encoding="utf-8", errors="ignore")[-3000:], file=sys.stderr)
+    # Start primary instance 0 first so Hugging Face weights download cleanly to NVMe without race conditions
+    proc0, log0 = _spawn_instance(ports[0], 0)
+    ready_ports = _wait_ports_ready({ports[0]: (proc0, log0)}, timeout_sec=240.0)
+    if ports[0] not in ready_ports:
+        print("[ERROR] Primary Irodori-TTS-Server (port 8088) failed to start.", file=sys.stderr)
+        if log0.exists():
+            print(log0.read_text(encoding="utf-8", errors="ignore")[-3000:], file=sys.stderr)
         sys.exit(1)
 
+    # Spawn additional parallel instances (1..N-1) from warm local NVMe cache to saturate A100 80GB / G4 96GB!
+    if len(ports) > 1:
+        extra_procs: dict[int, tuple[subprocess.Popen, Path]] = {}
+        for idx in range(1, len(ports)):
+            extra_procs[ports[idx]] = _spawn_instance(ports[idx], idx)
+        extra_ready = _wait_ports_ready(extra_procs, timeout_sec=120.0)
+        ready_ports = sorted(set(ready_ports) | set(extra_ready))
+        if len(ready_ports) < len(ports):
+            print(
+                f"[warn] Started {len(ready_ports)}/{len(ports)} TTS instances (active ports={ready_ports}); continuing cleanly.",
+                flush=True,
+            )
+
+    (WORK_DIR / "server_ports.json").write_text(json.dumps({"ports": ready_ports}), encoding="utf-8")
+
     if skip_tunnel:
-        print(f"[2/2] Skipping Cloudflare Quick Tunnel (using direct Colab SSH local port forward -> 127.0.0.1:{PORT})", flush=True)
+        print(
+            f"[2/2] Skipping Cloudflare Quick Tunnel (loopback ports={ready_ports})",
+            flush=True,
+        )
         banner = json.dumps(
             {
-                "url": f"http://127.0.0.1:{PORT}",
+                "url": f"http://127.0.0.1:{ready_ports[0]}",
+                "ports": ready_ports,
                 "api_key": api_key,
                 "mode": mode,
                 "checkpoint": hf_checkpoint,

@@ -246,6 +246,7 @@ def run_gpu_sniper(
     chunk_size_override: int = 0,
     concurrency_override: int = 0,
     ffmpeg_workers_override: int = 0,
+    audio_quality: Literal["balanced", "high"] = "balanced",
     max_cycles: int = 0,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -467,10 +468,14 @@ def run_gpu_sniper(
             eff_chunk = chunk_size_override if chunk_size_override > 0 else int(prof["chunk_size"])
             eff_conc = concurrency_override if concurrency_override > 0 else int(prof["synth_concurrency"])
             eff_ff = ffmpeg_workers_override if ffmpeg_workers_override > 0 else int(prof["ffmpeg_workers"])
+            eff_dl = int(prof.get("dl_workers", 6))
+            eff_micro = int(prof.get("micro_part_lines", 120))
+            eff_ports = list(grabbed_state.ports or [8088])
 
             _log(
                 f"=== Launching loopback synthesis on '{grabbed_session}' ({grabbed_gpu}) | "
-                f"mode={mode} order={order} chunk={eff_chunk} conc={eff_conc} ffmpeg={eff_ff} ===",
+                f"mode={mode} order={order} chunk={eff_chunk} conc={eff_conc} ffmpeg={eff_ff} "
+                f"ports={eff_ports} dl={eff_dl} micro={eff_micro} audio={audio_quality} ===",
                 log_fn,
             )
 
@@ -516,6 +521,10 @@ def run_gpu_sniper(
                     chunk_size=eff_chunk,
                     concurrency=eff_conc,
                     ffmpeg_workers=eff_ff,
+                    tts_ports=eff_ports,
+                    audio_quality=audio_quality,
+                    dl_workers=eff_dl,
+                    micro_part_lines=eff_micro,
                     model_label=grabbed_state.checkpoint or "v5-Small-MF",
                     gpu_label=grabbed_gpu,
                     order=order,

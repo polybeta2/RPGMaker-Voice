@@ -57,6 +57,7 @@ class CloudState(BaseModel):
     api_key: str
     checkpoint: str = ""
     backend: Literal["colab", "local", "external"] = "colab"
+    ports: list[int] = Field(default_factory=lambda: [8088])
     pid: int = 0
     started_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 

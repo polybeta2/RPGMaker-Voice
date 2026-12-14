@@ -131,13 +131,20 @@ def _wait_remote_chunk_done(
     td: Path,
     *,
     timeout_sec: int = 900,
-    poll_sec: float = 10.0,
+    poll_sec: float = 3.5,
     progress_label: str = "",
     on_live_progress: Callable[[str], None] | None = None,
+    on_micro_part_ready: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Poll /tmp/tts_work via stateless HTTPS REST until chunk_done_<job_id>.json appears, printing live 20s progress."""
+    """Poll /tmp/tts_work via stateless HTTPS REST until chunk_done_<job_id>.json appears.
+
+    Dispatches any newly completed `stream_<job_id>_m*.tar` micro-parts to `on_micro_part_ready`
+    immediately while Colab GPU is still synthesizing, eliminating post-chunk download stalls.
+    """
     done_name = f"chunk_done_{job_id}.json"
     err_name = f"chunk_err_{job_id}.json"
+    micro_prefix = f"stream_{job_id}_m"
+    dispatched_micros: set[str] = set()
     deadline = time.monotonic() + max(120, int(timeout_sec))
     consecutive_ls_err = 0
     last_prog_fetch = 0.0
@@ -153,6 +160,16 @@ def _wait_remote_chunk_done(
                 raise RuntimeError(f"Colab REST ls failed 5 consecutive times on '{session}': {exc}") from exc
             time.sleep(poll_sec)
             continue
+
+        # Immediately stream-download any completed micro-part tars while GPU keeps working!
+        if on_micro_part_ready is not None:
+            new_micros = sorted(
+                name for name in entries
+                if name.startswith(micro_prefix) and name.endswith(".tar") and name not in dispatched_micros
+            )
+            for mname in new_micros:
+                dispatched_micros.add(mname)
+                on_micro_part_ready(mname)
 
         if done_name in entries:
             local_done = td / done_name
@@ -170,9 +187,9 @@ def _wait_remote_chunk_done(
             local_err.unlink(missing_ok=True)
             raise RuntimeError(f"Remote chunk daemon error on '{session}': {err_data.get('error', err_data)}")
 
-        # Pull tiny ~100B worker_progress.json every ~20s so local log always shows live synthesis progress!
+        # Pull tiny ~150B worker_progress.json every ~15s so local log always shows live synthesis progress!
         now_m = time.monotonic()
-        if "worker_progress.json" in entries and (now_m - last_prog_fetch) >= 18.0:
+        if "worker_progress.json" in entries and (now_m - last_prog_fetch) >= 15.0:
             last_prog_fetch = now_m
             prog_local = td / "worker_progress.json"
             try:
@@ -190,10 +207,11 @@ def _wait_remote_chunk_done(
                     key = (done_n, int(p.get("elapsed_s") or 0))
                     if key != last_prog_key:
                         last_prog_key = key
+                        micros_tag = f" streamed={len(dispatched_micros)}" if dispatched_micros else ""
                         msg = (
                             f"    [live {progress_label}] {done_n}/{tot_n} ({done_n * 100.0 / tot_n:.1f}%) "
                             f"ok={p.get('ok', 0)} fail={p.get('fail', 0)} "
-                            f"rate={p.get('rate', 0)}/s elapsed={p.get('elapsed_s', 0)}s"
+                            f"rate={p.get('rate', 0)}/s{micros_tag} elapsed={p.get('elapsed_s', 0)}s"
                         )
                         if on_live_progress:
                             on_live_progress(msg)
@@ -225,21 +243,42 @@ def _load_colab_session_endpoint(session: str) -> tuple[str, str] | None:
     return None
 
 
-def _download_part_direct_or_cli(session: str, remote_name: str, dst: Path) -> Path:
-    """Stream a binary part directly from Jupyter `/files/` (zero Base64 +33% bloat, zero subprocess startup),
-    falling back to `colab download` if the direct endpoint is unavailable."""
+def _make_persistent_dl_client(max_workers: int = 8) -> httpx.Client:
+    """Create a persistent TLS-reusing httpx.Client pool shared across all part downloads."""
+    return httpx.Client(
+        limits=httpx.Limits(
+            max_connections=max(16, max_workers * 2),
+            max_keepalive_connections=max(12, max_workers),
+            keepalive_expiry=120.0,
+        ),
+        timeout=httpx.Timeout(connect=15.0, read=45.0, write=15.0, pool=25.0),
+        follow_redirects=True,
+    )
+
+
+def _download_part_direct_or_cli(
+    session: str,
+    remote_name: str,
+    dst: Path,
+    *,
+    http_client: httpx.Client | None = None,
+) -> Path:
+    """Stream a binary part directly from Jupyter `/files/` using a persistent TLS connection pool
+    (zero Base64 +33% bloat, zero per-part TLS handshake), falling back to `colab download` if unavailable."""
     remote_rel = f"tmp/tts_work/{remote_name}"
     refreshed_once = False
+    owned_client = http_client is None
+    cli = http_client or _make_persistent_dl_client(4)
 
-    for att in range(1, 5):
-        ep = _load_colab_session_endpoint(session)
-        if ep is None:
-            break
-        base_url, token = ep
-        url = f"{base_url}/files/{remote_rel}"
-        tmp_dst = dst.with_suffix(dst.suffix + ".dl")
-        try:
-            with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=45.0, write=15.0, pool=15.0), follow_redirects=True) as cli:
+    try:
+        for att in range(1, 5):
+            ep = _load_colab_session_endpoint(session)
+            if ep is None:
+                break
+            base_url, token = ep
+            url = f"{base_url}/files/{remote_rel}"
+            tmp_dst = dst.with_suffix(dst.suffix + ".dl")
+            try:
                 with cli.stream("GET", url, params={"authuser": "0", "colab-runtime-proxy-token": token}) as resp:
                     if resp.status_code in (401, 403) and not refreshed_once:
                         refreshed_once = True
@@ -249,17 +288,20 @@ def _download_part_direct_or_cli(session: str, remote_name: str, dst: Path) -> P
                     if resp.status_code != 200:
                         raise RuntimeError(f"HTTP {resp.status_code}")
                     with tmp_dst.open("wb") as out_f:
-                        for chunk in resp.iter_bytes(chunk_size=65536):
+                        for chunk in resp.iter_bytes(chunk_size=131072):
                             if chunk:
                                 out_f.write(chunk)
-            if tmp_dst.exists() and tmp_dst.stat().st_size > 0:
-                tmp_dst.replace(dst)
-                return dst
-            raise RuntimeError("empty body")
-        except Exception:
-            tmp_dst.unlink(missing_ok=True)
-            if att < 4:
-                time.sleep(min(8.0, 1.5 * att))
+                if tmp_dst.exists() and tmp_dst.stat().st_size > 0:
+                    tmp_dst.replace(dst)
+                    return dst
+                raise RuntimeError("empty body")
+            except Exception:
+                tmp_dst.unlink(missing_ok=True)
+                if att < 4:
+                    time.sleep(min(8.0, 1.5 * att))
+    finally:
+        if owned_client:
+            cli.close()
 
     # Fallback to standard colab CLI download
     if dst.exists():
@@ -272,13 +314,57 @@ def _download_part_direct_or_cli(session: str, remote_name: str, dst: Path) -> P
     return dst
 
 
+def _extract_tar_to_audio_root(local_tar: Path, audio_root: Path, session: str) -> list[dict[str, Any]]:
+    chunk_results: list[dict[str, Any]] = []
+    with tarfile.open(local_tar, "r") as tf:
+        res_member = tf.extractfile("results.json")
+        if res_member is not None:
+            chunk_results = json.loads(res_member.read().decode("utf-8"))
+        for m in tf.getmembers():
+            if m.name == "results.json" or not m.isfile():
+                continue
+            rel = Path(m.name)
+            if rel.is_absolute() or ".." in rel.parts:
+                continue
+            dst = audio_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src_f = tf.extractfile(m)
+            if src_f is not None:
+                tmp_dst = dst.with_name(f"{dst.stem}.{session}.ogg.tmp")
+                tmp_dst.write_bytes(src_f.read())
+                tmp_dst.replace(dst)
+    return chunk_results
+
+
+def _download_and_extract_micro_tar(
+    session: str,
+    remote_name: str,
+    td: Path,
+    audio_root: Path,
+    http_client: httpx.Client | None = None,
+) -> tuple[list[dict[str, Any]], float, int]:
+    """Download and atomically extract a single streaming micro-part tar (`stream_<job>_mNNN.tar`)."""
+    t0 = time.monotonic()
+    local_tar = td / remote_name
+    if local_tar.exists():
+        local_tar.unlink(missing_ok=True)
+    _download_part_direct_or_cli(session, remote_name, local_tar, http_client=http_client)
+    sz_bytes = local_tar.stat().st_size if local_tar.exists() else 0
+    res_list = _extract_tar_to_audio_root(local_tar, audio_root, session)
+    local_tar.unlink(missing_ok=True)
+    return res_list, max(0.05, time.monotonic() - t0), sz_bytes
+
+
 def _download_chunk_tar(
     session: str,
     summary: dict[str, Any],
     td: Path,
     local_tar: Path,
+    *,
+    dl_workers: int = 8,
+    http_client: httpx.Client | None = None,
 ) -> float:
-    """Download chunk_out.tar via 3 MB parallel raw binary `/files/` parts and return download elapsed seconds."""
+    """Download chunk_out.tar via parallel raw binary `/files/` parts using persistent TLS pool."""
     if local_tar.exists():
         local_tar.unlink(missing_ok=True)
     t_dl = time.monotonic()
@@ -291,9 +377,9 @@ def _download_chunk_tar(
         dst = td / pname
         if dst.exists():
             dst.unlink(missing_ok=True)
-        return _download_part_direct_or_cli(session, pname, dst)
+        return _download_part_direct_or_cli(session, pname, dst, http_client=http_client)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(parts))) as ex:
+    with ThreadPoolExecutor(max_workers=max(1, min(dl_workers, len(parts)))) as ex:
         part_files = list(ex.map(_dl_part, parts))
 
     with local_tar.open("wb") as out_f:
@@ -313,29 +399,14 @@ def _download_and_extract_chunk(
     td: Path,
     audio_root: Path,
     job_id: str,
+    *,
+    dl_workers: int = 8,
+    http_client: httpx.Client | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
-    """Download & atomically extract a completed chunk's Oggs (safe to run in background thread while GPU runs next chunk)."""
+    """Download & atomically extract a completed non-streaming chunk's Oggs."""
     local_tar = td / f"chunk_out_{job_id}.tar"
-    dl_s = _download_chunk_tar(session, summary, td, local_tar)
-
-    chunk_results: list[dict[str, Any]] = []
-    with tarfile.open(local_tar, "r") as tf:
-        res_member = tf.extractfile("results.json")
-        if res_member is not None:
-            chunk_results = json.loads(res_member.read().decode("utf-8"))
-        for m in tf.getmembers():
-            if m.name == "results.json" or not m.isfile():
-                continue
-            rel = Path(m.name)
-            if rel.is_absolute() or ".." in rel.parts:
-                continue
-            dst = audio_root / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            src_f = tf.extractfile(m)
-            if src_f is not None:
-                tmp_dst = dst.with_name(f"{dst.stem}.{session}.ogg.tmp")
-                tmp_dst.write_bytes(src_f.read())
-                tmp_dst.replace(dst)
+    dl_s = _download_chunk_tar(session, summary, td, local_tar, dl_workers=dl_workers, http_client=http_client)
+    chunk_results = _extract_tar_to_audio_root(local_tar, audio_root, session)
     local_tar.unlink(missing_ok=True)
     return chunk_results, dl_s
 
@@ -374,6 +445,10 @@ def run_remote_chunked_synthesis(
     chunk_size: int = 500,
     concurrency: int = 24,
     ffmpeg_workers: int = 8,
+    tts_ports: list[int] | None = None,
+    audio_quality: Literal["balanced", "high"] = "balanced",
+    dl_workers: int = 6,
+    micro_part_lines: int = 120,
     model_label: str = "v5-Small-MF",
     gpu_label: str = "L4",
     order: Literal["asc", "desc"] = "asc",
@@ -433,10 +508,13 @@ def run_remote_chunked_synthesis(
         # 0. Start stateless chunk worker daemon ONCE on the Colab VM (eliminates all per-chunk `colab exec` WebSockets!)
         _ensure_remote_chunk_daemon(session, td)
 
-        # Double-buffered pipelining: download & extract chunk N in a background thread
-        # while Colab GPU immediately synthesizes chunk N+1 (eliminates GPU idle gap!).
-        bg_dl_pool = ThreadPoolExecutor(max_workers=1)
-        pending_dl: tuple[Future[tuple[list[dict[str, Any]], float]], dict[str, Any]] | None = None
+        # Shared persistent TLS connection pool + concurrent streaming micro-part download pool.
+        # Downloads micro-parts WHILE the GPU is still computing, AND allows up to 2 chunks in-flight.
+        eff_dl_workers = max(2, int(dl_workers))
+        dl_http_client = _make_persistent_dl_client(eff_dl_workers)
+        micro_dl_pool = ThreadPoolExecutor(max_workers=eff_dl_workers)
+        bg_dl_pool = ThreadPoolExecutor(max_workers=2)
+        pending_dls: list[tuple[Future[tuple[list[dict[str, Any]], float]], dict[str, Any]]] = []
         last_keepalive = time.monotonic()
 
         def _commit_completed_dl(
@@ -538,10 +616,10 @@ def run_remote_chunked_synthesis(
                     cancelled = True
                     break
 
-                # If previous background download already finished, commit it right away so DB stays fresh
-                if pending_dl is not None and pending_dl[0].done():
-                    _commit_completed_dl(pending_dl[0], pending_dl[1])
-                    pending_dl = None
+                # Commit any already-finished background downloads right away so SQLite stays fresh
+                while pending_dls and pending_dls[0][0].done():
+                    fut_done, meta_done = pending_dls.pop(0)
+                    _commit_completed_dl(fut_done, meta_done)
 
                 # Fill up to `eff_chunk_size` live pending items (skipping anything another GPU already completed)
                 chunk: list[dict[str, Any]] = []
@@ -602,19 +680,18 @@ def run_remote_chunked_synthesis(
                         }
                     )
                 cin = td / "chunk_in.json"
-                cin.write_text(
-                    json.dumps(
-                        {
-                            "api_key": api_key,
-                            "concurrency": concurrency,
-                            "ffmpeg_workers": ffmpeg_workers,
-                            "max_retries": 2,
-                            "items": items_payload,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
+                cin_payload: dict[str, Any] = {
+                    "api_key": api_key,
+                    "concurrency": concurrency,
+                    "ffmpeg_workers": ffmpeg_workers,
+                    "max_retries": 2,
+                    "audio_quality": audio_quality,
+                    "micro_part_lines": max(0, int(micro_part_lines)),
+                    "items": items_payload,
+                }
+                if tts_ports:
+                    cin_payload["tts_ports"] = [int(p) for p in tts_ports if int(p) > 0]
+                cin.write_text(json.dumps(cin_payload, ensure_ascii=False), encoding="utf-8")
                 _colab_xfer_retry(["upload", "-s", session, str(cin), "/tmp/tts_work/chunk_in.json"], timeout=120)
 
                 # 3. Trigger stateless background daemon via chunk_go.json (GPU starts immediately!)
@@ -627,42 +704,106 @@ def run_remote_chunked_synthesis(
                 cgo.write_text(json.dumps({"job_id": job_id}), encoding="utf-8")
                 _colab_xfer_retry(["upload", "-s", session, str(cgo), "/tmp/tts_work/chunk_go.json"], timeout=60)
 
-                # 4. While GPU synthesizes THIS chunk on Colab, finish & commit PREVIOUS chunk's background download!
-                if pending_dl is not None:
-                    _commit_completed_dl(pending_dl[0], pending_dl[1])
-                    pending_dl = None
+                # 4. While GPU synthesizes THIS chunk on Colab, drain oldest in-flight download if queue >= 2
+                #    (Colab daemon retains 4 recent jobs, so 2 in-flight chunks safely absorb network jitter!)
+                while len(pending_dls) >= 2:
+                    fut_old, meta_old = pending_dls.pop(0)
+                    _commit_completed_dl(fut_old, meta_old)
 
-                # 5. Wait for THIS chunk to finish on Colab (polling lightweight REST + 20s live progress)
+                # 5. Wait for THIS chunk to finish on Colab while streaming completed micro-parts live!
+                micro_futs: dict[str, Future[tuple[list[dict[str, Any]], float, int]]] = {}
+                t_stream_start = time.monotonic()
+
+                def _on_micro_ready(mname: str) -> None:
+                    if mname not in micro_futs:
+                        micro_futs[mname] = micro_dl_pool.submit(
+                            _download_and_extract_micro_tar,
+                            session,
+                            mname,
+                            td,
+                            audio_root,
+                            dl_http_client,
+                        )
+
                 summary = _wait_remote_chunk_done(
                     session,
                     job_id,
                     td,
                     timeout_sec=chunk_wait_timeout,
-                    poll_sec=10.0,
+                    poll_sec=3.5,
                     progress_label=f"{gpu_label}/{order} chunk {chunk_idx}/{total_chunks_est}",
+                    on_micro_part_ready=_on_micro_ready,
                 )
                 gpu_wall = max(0.1, time.monotonic() - t_ch)
 
-                # 6. Queue THIS chunk's download+extract in background thread so next loop iteration feeds GPU immediately!
-                dl_fut = bg_dl_pool.submit(_download_and_extract_chunk, session, summary, td, audio_root, job_id)
-                pending_dl = (
-                    dl_fut,
-                    {
-                        "chunk_idx": chunk_idx,
-                        "summary": summary,
-                        "voices_sent": len(wavs_to_send),
-                        "gpu_wall": gpu_wall,
-                    },
+                # 6. Collect streaming micro-parts (or fall back to legacy tar download) in background thread
+                stream_parts = [str(p) for p in (summary.get("stream_parts") or []) if str(p)]
+                if stream_parts:
+                    for mp in stream_parts:
+                        _on_micro_ready(mp)
+
+                    def _collect_streamed_chunk(
+                        ordered_names: list[str],
+                        fmap: dict[str, Future[tuple[list[dict[str, Any]], float, int]]],
+                        t_tail_start: float,
+                        t_s_start: float,
+                    ) -> tuple[list[dict[str, Any]], float]:
+                        merged: list[dict[str, Any]] = []
+                        tot_bytes = 0
+                        for name in ordered_names:
+                            res_part, _part_s, sz_b = fmap[name].result()
+                            merged.extend(res_part)
+                            tot_bytes += sz_b
+                        tail_s = max(0.05, time.monotonic() - t_tail_start)
+                        kb = tot_bytes // 1024
+                        print(
+                            f"    [stream] {len(ordered_names)} micro-parts ({kb} KB) drained "
+                            f"(tail_wait={tail_s:.1f}s, total_pipe={time.monotonic() - t_s_start:.1f}s)",
+                            flush=True,
+                        )
+                        return merged, tail_s
+
+                    dl_fut = bg_dl_pool.submit(
+                        _collect_streamed_chunk,
+                        stream_parts,
+                        dict(micro_futs),
+                        time.monotonic(),
+                        t_stream_start,
+                    )
+                else:
+                    dl_fut = bg_dl_pool.submit(
+                        _download_and_extract_chunk,
+                        session,
+                        summary,
+                        td,
+                        audio_root,
+                        job_id,
+                        dl_workers=eff_dl_workers,
+                        http_client=dl_http_client,
+                    )
+
+                pending_dls.append(
+                    (
+                        dl_fut,
+                        {
+                            "chunk_idx": chunk_idx,
+                            "summary": summary,
+                            "voices_sent": len(wavs_to_send),
+                            "gpu_wall": gpu_wall,
+                        },
+                    )
                 )
         finally:
-            # Always drain & commit the final in-flight background download before returning
-            if pending_dl is not None:
+            # Always drain & commit all remaining in-flight downloads before returning
+            while pending_dls:
+                fut_rem, meta_rem = pending_dls.pop(0)
                 try:
-                    _commit_completed_dl(pending_dl[0], pending_dl[1])
+                    _commit_completed_dl(fut_rem, meta_rem)
                 except Exception:
                     pass
-                pending_dl = None
             bg_dl_pool.shutdown(wait=True)
+            micro_dl_pool.shutdown(wait=True)
+            dl_http_client.close()
 
     db.finish_run(
         run_id,
