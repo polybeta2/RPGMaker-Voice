@@ -230,6 +230,27 @@ class LLMClient:
             else:
                 client_kwargs["trust_env"] = False
         self._client = httpx.AsyncClient(**client_kwargs)
+        self.usage_stats: dict[str, int] = {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "total_tokens": 0,
+        }
+
+    def get_usage_stats(self) -> dict[str, int]:
+        return dict(self.usage_stats)
+
+    def reset_usage_stats(self) -> None:
+        for k in self.usage_stats:
+            self.usage_stats[k] = 0
+
+    def _record_usage(self, prompt_t: int, completion_t: int, total_t: int, cached_t: int = 0) -> None:
+        self.usage_stats["calls"] += 1
+        self.usage_stats["prompt_tokens"] += max(0, int(prompt_t))
+        self.usage_stats["completion_tokens"] += max(0, int(completion_t))
+        self.usage_stats["cached_tokens"] += max(0, int(cached_t))
+        self.usage_stats["total_tokens"] += max(0, int(total_t or (prompt_t + completion_t)))
 
     async def __aenter__(self) -> "LLMClient":
         return self
@@ -306,6 +327,18 @@ class LLMClient:
         resp = await self._client.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         data = resp.json()
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            pt = int(usage.get("prompt_tokens") or 0)
+            ct = int(usage.get("completion_tokens") or 0)
+            tt = int(usage.get("total_tokens") or (pt + ct))
+            pdet = usage.get("prompt_tokens_details") or {}
+            cached = int(
+                (pdet.get("cached_tokens") if isinstance(pdet, dict) else 0)
+                or usage.get("prompt_cache_hit_tokens")
+                or 0
+            )
+            self._record_usage(pt, ct, tt, cached)
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"LLM returned no choices: {data}")
@@ -345,6 +378,13 @@ class LLMClient:
         resp = await self._client.post(url, params=params, json=payload)
         resp.raise_for_status()
         data = resp.json()
+        umeta = data.get("usageMetadata")
+        if isinstance(umeta, dict):
+            pt = int(umeta.get("promptTokenCount") or 0)
+            ct = int(umeta.get("candidatesTokenCount") or 0)
+            tt = int(umeta.get("totalTokenCount") or (pt + ct))
+            cached = int(umeta.get("cachedContentTokenCount") or 0)
+            self._record_usage(pt, ct, tt, cached)
         cands = data.get("candidates") or []
         if not cands:
             raise RuntimeError(f"Gemini returned no candidates: {data}")

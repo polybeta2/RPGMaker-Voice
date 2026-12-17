@@ -65,6 +65,12 @@ _RE_BGM_SAD = re.compile(r"sad|sorrow|requiem|elegy|cry|tear|melancholy|memory|t
 _RE_BGM_WARM = re.compile(r"sweet|love|romance|gentle|warm|inn|town|village|daily|peace|comedy|fun|happy|heal|home|mura", re.IGNORECASE)
 _RE_BGM_INTIMATE = re.compile(r"ero|ecchi|night|seduce|lust|tempt|h_scene|scene_h|pink|bedroom", re.IGNORECASE)
 _RE_BGM_TENSE = re.compile(r"horror|dark|creepy|dungeon|ominous|mystery|castle|demon|maou|cave|danger", re.IGNORECASE)
+_RE_BEAT_WARM = re.compile(
+    r"可愛|照れ|ツンデレ|食い気|飄々|微笑|優し|お茶目|甘え|軽口|ウキウキ|リラックス|ほのぼの|"
+    r"弾む|楽し|嬉し|強がり|親しみ|温か|柔らか|和やか|冗談|ツッコ|上機嫌|無邪気|はしゃ|"
+    r"偉ぶり|偉そう|浮かれ|食いしん坊"
+)
+_RE_BEAT_CALM = re.compile(r"冷静|淡々|分析|理知的|機械的|落ち着|穏やか|静か|丁寧|平坦")
 
 EMOTION_CLASSES: tuple[str, ...] = (
     "Angry",
@@ -460,39 +466,64 @@ def _fuse_beat_style_caption(
     if len(beat) > 48:
         beat = beat[:46].rstrip("。、, ")
 
-    if arch in ("sfw_neutral", "sfw_polite", "sfw_dignified", "sfw_serious", "sfw_gentle", "sfw_affectionate"):
+    # When the LLM already wrote a tailored per-speaker beat mood, keep it verbatim for
+    # baseline/ambient archetypes instead of tacking on redundant suffixes.
+    if arch in (
+        "sfw_neutral",
+        "sfw_polite",
+        "sfw_dignified",
+        "sfw_serious",
+        "sfw_gentle",
+        "sfw_affectionate",
+        "sfw_playful",
+    ):
         return beat
 
-    nuance_map: dict[str, str] = {
-        "sfw_playful_strict": "少し強がりながら",
-        "sfw_tease_proud": "得意げにからかいながら",
-        "sfw_gentle_firm": "芯を込めて",
-        "sfw_surprised": "驚いて声を上げながら",
-        "sfw_urgent": "焦って急かすように",
-        "sfw_angry": "怒りを滲ませて",
-        "sfw_command": "力強く言い切るように",
-        "sfw_crying": "涙ぐみながら",
-        "sfw_sad": "切なく声を落として",
-        "sfw_whisper": "声を潜めて囁くように",
-        "sfw_sigh": "小さく息をつきながら",
-        "sfw_hesitant": "少し戸惑いながら",
-        "sfw_embarrassed": "照れくさそうに",
-        "sfw_fearful": "怯えて震える声で",
-        "sfw_cheerful": "明るく弾む声で",
-        "sfw_playful": "お茶目に笑いながら",
-        "sfw_teasing": "からかうように",
-        "r18_pant_sweet": "息を乱しながら甘く喘ぐ",
-        "r18_tease_seductive": "妖艶にからかいながら",
-        "r18_shy_tremble": "恥ずかしそうに震えながら",
-        "r18_desperate_plead": "切羽詰まって訴えながら",
-        "r18_pain_gasp": "苦しげに息を詰まらせて",
-        "r18_scream_panic": "慌てて甲高く動揺しながら",
-        "r18_weak_sigh": "弱々しく吐息を漏らしながら",
-        "r18_flustered": "息を乱して戸惑いながら",
-        "r18_tremble_breath": "息を乱して震えながら",
+    # Protect deadpan / robotic / stoic delivery directions from playful/cheerful/hesitant suffixes
+    is_deadpan = any(k in beat for k in ("機械的", "淡々", "無表情", "平坦", "抑揚を抑え"))
+    if is_deadpan and arch in (
+        "sfw_cheerful",
+        "sfw_playful_strict",
+        "sfw_tease_proud",
+        "sfw_teasing",
+        "sfw_hesitant",
+        "sfw_embarrassed",
+    ):
+        return beat
+
+    # (nuance_suffix, dedup_stems): skip suffix if any stem already appears in `beat`
+    nuance_map: dict[str, tuple[str, tuple[str, ...]]] = {
+        "sfw_playful_strict": ("少し強がりながら", ("強が", "偉そう", "誇り", "尊大", "威厳")),
+        "sfw_tease_proud": ("得意げにからかいながら", ("得意", "からか", "誇", "余裕", "茶化")),
+        "sfw_gentle_firm": ("芯を込めて", ("芯", "決意", "力強")),
+        "sfw_surprised": ("驚いて声を上げながら", ("驚", "動揺", "慌て", "悲鳴")),
+        "sfw_urgent": ("焦って急かすように", ("焦", "急", "必死", "切迫")),
+        "sfw_angry": ("怒りを滲ませて", ("怒", "憤", "激", "睨", "凄み", "殺意")),
+        "sfw_command": ("力強く言い切るように", ("力強", "言い切", "命じ", "宣言", "断固")),
+        "sfw_crying": ("涙ぐみながら", ("涙", "泣")),
+        "sfw_sad": ("切なく声を落として", ("切な", "悲し", "寂し", "沈", "落と", "失意", "翳り")),
+        "sfw_whisper": ("声を潜めて囁くように", ("囁", "潜め", "小声", "呟")),
+        "sfw_sigh": ("小さく息をつきながら", ("息", "ため息", "呆れ")),
+        "sfw_hesitant": ("少し戸惑いながら", ("戸惑", "迷い", "気弱", "控えめ", "遠慮")),
+        "sfw_embarrassed": ("照れくさそうに", ("照れ", "恥ずかし")),
+        "sfw_fearful": ("怯えて震える声で", ("怯え", "震え", "怖")),
+        "sfw_cheerful": ("明るく弾む声で", ("明る", "弾む", "はしゃ", "陽気", "無邪気", "上機嫌", "ウキウキ")),
+        "sfw_teasing": ("からかうように", ("からか", "茶化", "含み笑", "妖艶")),
+        "r18_pant_sweet": ("息を乱しながら甘く喘ぐ", ("喘", "息を乱")),
+        "r18_tease_seductive": ("妖艶にからかいながら", ("妖艶", "からか")),
+        "r18_shy_tremble": ("恥ずかしそうに震えながら", ("恥ずかし", "震え")),
+        "r18_desperate_plead": ("切羽詰まって訴えながら", ("切羽", "必死", "訴え")),
+        "r18_pain_gasp": ("苦しげに息を詰まらせて", ("苦し", "痛")),
+        "r18_scream_panic": ("慌てて甲高く動揺しながら", ("慌て", "動揺", "悲鳴")),
+        "r18_weak_sigh": ("弱々しく吐息を漏らしながら", ("弱々", "吐息")),
+        "r18_flustered": ("息を乱して戸惑いながら", ("戸惑", "乱し")),
+        "r18_tremble_breath": ("息を乱して震えながら", ("震え", "乱し")),
     }
-    nuance = nuance_map.get(arch, "")
-    if not nuance or nuance[:4] in beat:
+    entry = nuance_map.get(arch)
+    if not entry:
+        return beat
+    nuance, stems = entry
+    if nuance[:4] in beat or any(st in beat for st in stems):
         return beat
     combined = f"{beat}、{nuance}"
     if len(combined) <= 64:
@@ -887,12 +918,20 @@ def generate_line_style(
 
     prof = persona or PersonaProfile()
     norm_scene_mood = (scene_mood or "").strip().lower()
-    is_warm_scene = norm_scene_mood in _WARM_SCENE_MOODS or ("balloon:heart" in (scene_cues or "").lower())
+    beat_txt = (speaker_beat_mood or "").strip()
+    beat_is_warm = bool(_RE_BEAT_WARM.search(beat_txt))
+    beat_is_calm = bool(_RE_BEAT_CALM.search(beat_txt))
+    is_warm_scene = (
+        norm_scene_mood in _WARM_SCENE_MOODS
+        or ("balloon:heart" in (scene_cues or "").lower())
+        or beat_is_warm
+    )
     has_anger_cue = "balloon:anger" in (scene_cues or "").lower()
+    n_excl_pre = raw.count("！") + raw.count("!")
     is_genuinely_hostile = bool(
         has_anger_cue
-        or (_RE_SCOLD.search(raw) and (raw.count("！") + raw.count("!")) >= 2)
-        or (neural_emotion == "Angry" and neural_confidence >= 0.78)
+        or (_RE_SCOLD.search(raw) and n_excl_pre >= 2)
+        or (neural_emotion == "Angry" and neural_confidence >= 0.86 and n_excl_pre >= 1)
     )
     n = len(raw)
     n_excl = raw.count("！") + raw.count("!")
@@ -960,7 +999,11 @@ def generate_line_style(
                 arch = "sfw_proud"
                 scoped_tag = "forceful"
                 scoped_mode = "last_line" if has_newline else "full"
-            elif prof.cheerful:
+            elif (
+                prof.cheerful
+                or raw.endswith(("よ！", "ね！", "わ！", "だよ！", "ぜ！", "ますよ！", "ください！", "下さい！"))
+                or any(k in raw for k in ("お見事", "よぉし", "よーし", "よし！", "やった", "わーい", "おめでとう", "ありがとう"))
+            ):
                 arch = "sfw_cheerful"
             else:
                 arch = "sfw_command"
@@ -1097,9 +1140,23 @@ def generate_line_style(
                         arch = "sfw_playful_strict"
                         if scoped_tag == "forceful":
                             scoped_tag = None
+                    elif (
+                        n_excl == 0
+                        and not _RE_SCOLD.search(raw)
+                        and not has_anger_cue
+                        and (
+                            beat_is_calm
+                            or n_q >= 1
+                            or (bool(beat_txt) and norm_scene_mood not in ("angry", "tense"))
+                        )
+                    ):
+                        # Guard: calm/interrogative/archaic lines without '!' shouldn't flip to stern commanding
+                        arch = "sfw_dignified" if prof.dignified else "sfw_serious"
+                        if scoped_tag == "forceful":
+                            scoped_tag = None
                     else:
                         arch = "sfw_command" if (prof.dignified or _RE_COMMAND.search(raw)) else "sfw_angry"
-                        if n_excl >= 1 or neural_confidence >= 0.65:
+                        if n_excl >= 1 or neural_confidence >= 0.70:
                             scoped_tag = "forceful"
                             scoped_mode = "last_line" if has_newline else "full"
                 elif neural_emotion == "Disgusted":

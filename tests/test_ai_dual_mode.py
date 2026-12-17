@@ -470,3 +470,120 @@ def test_hybrid_scene_director_and_local_fusion(tmp_path: Path):
         a2 = db.conn.execute("SELECT style_caption, tts_text FROM lines WHERE line_id = ?", (lids[2],)).fetchone()
         assert "甘えるように柔らかく" in a2["style_caption"]
         assert "<forceful>" not in a2["tts_text"]
+
+
+def test_scene_director_compact_alias_and_cross_page_fingerprint_reuse(tmp_path: Path):
+    """V3 optimizations: compact S1/S2 alias mapping + 0-token cross-page >=80% fingerprint reuse."""
+    from rpgv.ai.scene_director import run_hybrid_scene_annotation
+
+    with ProjectDB(tmp_path / "project.db") as db:
+        db.init_schema()
+        db.upsert_speaker("spk_alice_small", "爱丽丝（小）", enabled=True)
+        db.upsert_speaker("spk_alice_adult", "爱丽丝（大）", enabled=True)
+        db.upsert_speaker("spk_maid", "女仆", enabled=True)
+
+        # Page 0 (6 lines): intro conflict (2 lines) + battle/aftermath (4 lines)
+        shared_lines = [
+            ("spk_maid", "くっ……不覚を取るとは……"),
+            ("spk_alice_small", "大人しくここを通すがいい。"),
+            ("spk_maid", "主人がお会いになられます。"),
+            ("spk_alice_small", "気は抜くなよ。"),
+        ]
+        rows = [
+            {
+                "loc_key": "m23:69:0:0", "source_file": "Map023.rvdata2", "event_id": 69, "page_index": 0, "cmd_index": 0,
+                "speaker_id": "spk_maid", "raw_text": "お帰り下さい。", "clean_text": "お帰り下さい。", "jp_text": "お帰り下さい。",
+                "text_hash": "p0_0", "status": "prepared",
+            },
+            {
+                "loc_key": "m23:69:0:1", "source_file": "Map023.rvdata2", "event_id": 69, "page_index": 0, "cmd_index": 1,
+                "speaker_id": "spk_maid", "raw_text": "餌となってもらいましょう！", "clean_text": "餌となってもらいましょう！", "jp_text": "餌となってもらいましょう！",
+                "text_hash": "p0_1", "status": "prepared",
+            },
+        ]
+        for idx, (sid, txt) in enumerate(shared_lines, start=2):
+            rows.append({
+                "loc_key": f"m23:69:0:{idx}", "source_file": "Map023.rvdata2", "event_id": 69, "page_index": 0, "cmd_index": idx,
+                "speaker_id": sid, "raw_text": txt, "clean_text": txt, "jp_text": txt,
+                "text_hash": f"p0_{idx}", "status": "prepared",
+            })
+        # Page 1 (5 lines): 1 different rematch intro + 4 identical shared lines (80% overlap, different Alice form!)
+        rows.append({
+            "loc_key": "m23:69:1:0", "source_file": "Map023.rvdata2", "event_id": 69, "page_index": 1, "cmd_index": 0,
+            "speaker_id": "spk_maid", "raw_text": "何度来ても無駄です！", "clean_text": "何度来ても無駄です！", "jp_text": "何度来ても無駄です！",
+            "text_hash": "p1_0", "status": "prepared",
+        })
+        for idx, (sid, txt) in enumerate(shared_lines, start=1):
+            p1_sid = "spk_alice_adult" if sid == "spk_alice_small" else sid
+            rows.append({
+                "loc_key": f"m23:69:1:{idx}", "source_file": "Map023.rvdata2", "event_id": 69, "page_index": 1, "cmd_index": idx,
+                "speaker_id": p1_sid, "raw_text": txt, "clean_text": txt, "jp_text": txt,
+                "text_hash": f"p1_{idx}", "status": "prepared",
+            })
+        db.insert_lines(rows)
+        p0_lids = [int(r["line_id"]) for r in db.conn.execute("SELECT line_id FROM lines WHERE page_index=0 ORDER BY cmd_index")]
+
+        api_calls = 0
+        seen_prompts: list[str] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal api_calls
+            api_calls += 1
+            body = json.loads(request.content.decode("utf-8"))
+            user_txt = str(body["messages"][-1]["content"])
+            seen_prompts.append(user_txt)
+            # LLM replies using compact aliases S1 (spk_maid) & S2 (spk_alice_small)!
+            payload = {
+                "scene_mood": "門前での対峙から招き入れへの緊迫",
+                "beats": [
+                    {
+                        "start_line_id": p0_lids[0],
+                        "end_line_id": p0_lids[1],
+                        "why": "門番が敵意を露わにする",
+                        "mood_tag": "tense",
+                        "mood_ja": "敵意ある門番",
+                        "speaker_moods": {"S1": "冷たく威圧的に脅す声"},
+                    },
+                    {
+                        "start_line_id": p0_lids[2],
+                        "end_line_id": p0_lids[-1],
+                        "why": "敗北後に中へ招く",
+                        "mood_tag": "serious",
+                        "mood_ja": "敗北と警戒",
+                        "speaker_moods": {
+                            "S1": "悔しさを噛み締め恭しく語る",
+                            "S2": "警戒を滲ませ低く忠告する",
+                        },
+                    },
+                ],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 60, "total_tokens": 180},
+                },
+            )
+
+        cfg = LLMConfig(provider="openai_compat", base_url="http://mock.llm/v1", api_key="k", model="mock-flash", vision=False)
+
+        async def _run():
+            async with LLMClient(cfg, transport=httpx.MockTransport(_handler)) as cli:
+                return await run_hybrid_scene_annotation(db, cli, min_scene_lines=3)
+
+        res = asyncio.run(_run())
+        d1 = res["stage1_director"]
+        assert api_calls == 1  # Page 1 reused Page 0 at 0 LLM cost!
+        assert d1["directed"] == 2
+        assert d1["reused_scenes"] == 1
+        assert d1["token_usage"]["total_tokens"] == 180
+        # Compact alias used in prompt (no verbose spk_alice_small hash repeated per line)
+        assert "S1=" in seen_prompts[0] and "spk_alice_small" not in seen_prompts[0]
+
+        # Verify Page 1 beats: leading rematch line inherits preceding tense beat, AND spk_alice_small remaps to spk_alice_adult!
+        b_p1 = db.get_scene_beat("Map023.rvdata2", 69, 1)
+        assert b_p1 is not None and b_p1["model_used"].endswith(":reused")
+        assert b_p1["beats"][0]["mood_tag"] == "tense"
+        assert "spk_maid" in b_p1["beats"][0]["speaker_moods"]
+        assert "spk_alice_adult" in b_p1["beats"][1]["speaker_moods"]
+

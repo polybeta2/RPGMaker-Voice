@@ -146,24 +146,28 @@ def _make_db_with_lines(tmp_path: Path, count: int = 4) -> ProjectDB:
 def test_remote_batch_desc_order_and_live_refresh_skips_done(tmp_path: Path):
     db = _make_db_with_lines(tmp_path, count=4)
     seen_chunks: list[list[str]] = []
+    keys_by_job: dict[str, list[str]] = {}
     first_chunk_calls: list[dict] = []
 
     def fake_xfer(args: list[str], **_kwargs):
         if args[0] == "upload" and args[4] == "/tmp/tts_work/chunk_in.json":
             payload = json.loads(Path(args[3]).read_text(encoding="utf-8"))
-            seen_chunks.append([it["dedup_key"] for it in payload["items"]])
+            keys = [it["dedup_key"] for it in payload["items"]]
+            seen_chunks.append(keys)
+            keys_by_job[str(payload.get("job_id") or "")] = keys
         elif args[0] == "download":
+            remote_path = str(args[3])
             out_tar = Path(args[4])
-            last_keys = seen_chunks[-1]
+            matched_keys = next((v for jid, v in keys_by_job.items() if jid and jid in remote_path), seen_chunks[-1])
             res_list = [
                 {"dedup_key": dk, "ok": True, "relpath": f"spk_a/{dk}.ogg", "duration_ms": 1200, "error": ""}
-                for dk in last_keys
+                for dk in matched_keys
             ]
             with tarfile.open(out_tar, "w") as tf:
-                rj = tmp_path / "results.json"
+                rj = tmp_path / f"results_{out_tar.stem}.json"
                 rj.write_text(json.dumps(res_list), encoding="utf-8")
                 tf.add(rj, arcname="results.json")
-                for dk in last_keys:
+                for dk in matched_keys:
                     f = tmp_path / f"{dk}.ogg"
                     f.write_bytes(b"OggS-fake")
                     tf.add(f, arcname=f"spk_a/{dk}.ogg")

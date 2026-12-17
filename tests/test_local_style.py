@@ -371,3 +371,32 @@ def test_local_style_fuses_persisted_scene_beat_maps(tmp_path: Path):
         assert validate_annotated_line("余の隣に座るが良い！", row["style_caption"], row["tts_text"]) == []
 
 
+def test_beat_fusion_dedup_deadpan_and_cheerful_double_excl():
+    """Live-audit regression: no duplicate 強がり suffix, no forced laugh on robotic speakers, cheerful !! rule."""
+    # 1. Shopkeeper / Sonia cheerful double exclamation should NOT be stern/commanding
+    st_shop, tts_shop = generate_line_style("お見事！　はい、賞品だよ！")
+    assert "明るく" in st_shop and "[cheerful, animated]" in tts_shop
+    assert "<forceful>" not in tts_shop
+
+    st_sonia, tts_sonia = generate_line_style("よぉし！　私の腕前を見せてあげるわ！")
+    assert "明るく" in st_sonia and "<forceful>" not in tts_sonia
+
+    # 2. Duplicate stem suppression: speaker_beat_mood already mentions 強がり
+    st_dup, _ = generate_line_style(
+        "余は子供ではない！",
+        persona=infer_persona_profile("威厳ある魔王"),
+        scene_mood="playful",
+        speaker_beat_mood="はしゃぎを隠さず、強がりも可愛く",
+    )
+    assert st_dup == "はしゃぎを隠さず、強がりも可愛く"
+
+    # 3. Deadpan/robotic speaker keeps verbatim mood without forced playful laugh suffix
+    st_bot, _ = generate_line_style(
+        "メイドVSメカめいド……",
+        scene_mood="playful",
+        speaker_beat_mood="機械的に淡々と実況する",
+    )
+    assert st_bot == "機械的に淡々と実況する"
+
+
+

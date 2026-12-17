@@ -58,15 +58,17 @@ _RE_HAS_JP = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
 _RE_BAD_CHARS = re.compile(r"[{}`\\\[\]]")
 
 _SCENE_DIRECTOR_SYSTEM = """You are a senior Japanese voice acting director planning emotional arcs for an RPG scene.
-You will read an ENTIRE scene transcript in chronological order (including narrator stage directions, face expression IDs, BGM, pictures, and balloon/shake cues).
-Do NOT rewrite dialogue lines. Instead, segment the scene into 1-8 coherent emotional beats (`beats`) covering every line_id from first to last.
+You read an ENTIRE scene transcript in chronological order (including narrator stage directions, compact face IDs `f0`/`f1*`, BGM, pictures, and balloon/shake cues).
+Do NOT rewrite dialogue lines. Segment the scene into 1-8 coherent emotional beats (`beats`) covering every line_id from first to last.
 
 RULES:
-1. Choose `mood_tag` strictly from: affectionate, playful, gentle, comedic, intimate, sad, tense, angry, serious, neutral.
-2. Recognize emotional continuity: if a proud/archaic character (using 余/貴様/のじゃ) is acting affectionate or playful, DO NOT misclassify them as angry/authoritative — write a composite Japanese delivery direction in `speaker_moods` such as "甘えるように柔らかく、強がっても可愛らしさを残す".
-3. Split into a new beat ONLY when the scene's atmosphere genuinely shifts (e.g., BGM change, dramatic event, face expression shift, sudden attack, emotional confession).
-4. In `speaker_moods`, map each active speaker's exact `speaker_id` (from `[spk=<id>|...]`) to a concise natural Japanese vocal delivery instruction (8-42 chars).
-5. Keep `scene_mood` and `mood_ja` concise natural Japanese (<=36 chars).
+1. Before choosing `mood_tag`, write a tiny `why` (<=22 Japanese chars) identifying what is happening AND each speaker's actual awareness/perspective.
+2. PER-SPEAKER PERSPECTIVE: Different speakers in the SAME beat can hold different emotions! E.g. if S2 notices a strange time-loop or danger while S1 is completely unaware and cheerfully wanting pizza/snacks, keep S1 playful/lighthearted — NEVER project S2's tension onto unaware S1!
+3. Choose `mood_tag` strictly from: affectionate, playful, gentle, comedic, intimate, sad, tense, angry, serious, neutral.
+4. ARCHAIC / PROUD CHARACTERS IN DAILY/COMEDIC SCENES: Characters using 余/貴様/のじゃ/ぞ who are eating, joking, visiting a festival, or being tsundere are NOT genuinely stern or angry! Use `playful`/`comedic`/`affectionate`/`gentle`, and write softened composite Japanese moods like "偉そうにしつつ食い気と可愛さが滲む" or "甘えるように柔らかく、強がっても可愛らしさを残す" — NEVER cold/harsh "威厳ある口調で" unless the scene is truly hostile/solemn.
+5. Split into a new beat ONLY when atmosphere or a speaker's emotional state genuinely shifts (e.g. face change `f*`, BGM change, shock, confession, sudden conflict).
+6. In `speaker_moods`, use ONLY the exact short speaker aliases (`S1`, `S2`, ...) shown in `SPEAKERS:` (NEVER invent suffixed keys like `S1_2`; split into two beats instead). Each value must be natural Japanese vocal delivery guidance (8-40 chars).
+7. Keep ALL Japanese fields (`scene_mood`, `why`, `mood_ja`, `speaker_moods`) in idiomatic Japanese ONLY (<=36 chars for `scene_mood`/`mood_ja`; NEVER use Chinese words like 女僕/魯卡 — use メイド/ルカ).
 
 Return STRICT JSON ONLY:
 {
@@ -75,10 +77,12 @@ Return STRICT JSON ONLY:
     {
       "start_line_id": 1001,
       "end_line_id": 1018,
-      "mood_tag": "affectionate",
-      "mood_ja": "甘え・親密",
+      "why": "ピザを巡る軽口・S1は異変を知らず上機嫌",
+      "mood_tag": "playful",
+      "mood_ja": "照れ隠しの欲張り",
       "speaker_moods": {
-        "alice": "甘えるように柔らかく、強がっても可愛らしさを残す"
+        "S1": "偉そうにしつつ食い気と可愛さが滲む強がり口調",
+        "S2": "戸惑いながらも優しくツッコむ柔らかな声"
       }
     }
   ]
@@ -105,49 +109,58 @@ def _format_scene_transcript(
     rows: list[dict[str, Any]],
     *,
     prev_beat_summary: str = "",
-) -> str:
-    """Format a scene (or window of a very long scene) into a compact director script."""
-    src, ev_id, pg = scene_key
-    header = [f"SCENE: {src} (event={ev_id}, page={pg}, lines={len(rows)})"]
-    if prev_beat_summary:
-        header.append(f"PREVIOUS_WINDOW_MOOD: {prev_beat_summary}")
+) -> tuple[str, dict[str, str]]:
+    """Format a scene (or window of a very long scene) into a compact alias-compressed director script.
 
-    # List active speakers & personas briefly at top so LLM knows character archetypes
-    seen_spks: dict[str, str] = {}
+    Compresses verbose 12-char `speaker_id` hashes and repetitive `face_name:idx` strings into
+    compact local aliases (`S1`, `S2`, ... and `f0`, `f1*`), saving ~25-35% prompt & output tokens
+    and eliminating hallucinated speaker_id typos. Returns `(prompt_text, alias_to_speaker_id)`.
+    """
+    src, ev_id, pg = scene_key
+    header = [f"SCENE: {src} (ev={ev_id}, pg={pg}, n={len(rows)})"]
+    if prev_beat_summary:
+        header.append(f"PREV_MOOD: {prev_beat_summary}")
+
+    spk_to_alias: dict[str, str] = {}
+    alias_to_spk: dict[str, str] = {}
+    spk_legend: list[str] = []
     for r in rows:
         sid = str(r.get("speaker_id") or "narrator")
-        if sid == "narrator" or sid in seen_spks:
+        if sid == "narrator" or sid in spk_to_alias:
             continue
+        alias = f"S{len(spk_to_alias) + 1}"
+        spk_to_alias[sid] = alias
+        alias_to_spk[alias] = sid
         name = str(r.get("display_name") or sid)
-        persona = str(r.get("persona_summary") or "").replace("\n", " ").strip()[:50]
-        seen_spks[sid] = f"{sid} ({name}): {persona}" if persona else f"{sid} ({name})"
-    if seen_spks:
-        header.append("SPEAKERS: " + " | ".join(list(seen_spks.values())[:16]))
+        persona = str(r.get("persona_summary") or "").replace("\n", " ").strip()[:36]
+        spk_legend.append(f"{alias}={name}({persona})" if persona else f"{alias}={name}")
+    if spk_legend:
+        header.append("SPEAKERS: " + " | ".join(spk_legend[:20]))
 
     lines_out: list[str] = []
     last_bgm = ""
     last_pic = ""
+    face_ids_by_spk: dict[str, dict[str, str]] = {}
     last_face: dict[str, str] = {}
     for r in rows:
         lid = int(r["line_id"])
         sid = str(r.get("speaker_id") or "narrator")
-        name = str(r.get("display_name") or sid)
         txt = str(r.get("jp_text") or r.get("clean_text") or "").replace("\n", " / ").strip()
         if not txt:
             continue
-        if len(txt) > 100:
-            txt = txt[:98] + "…"
+        if len(txt) > 96:
+            txt = txt[:94] + "…"
 
-        tags: list[str] = [f"spk={sid}" if sid != "narrator" else "Narrator"]
-        if sid != "narrator" and name and name != sid:
-            tags.append(name)
+        tags: list[str] = [spk_to_alias[sid] if sid in spk_to_alias else "N"]
         fn = str(r.get("face_name") or "")
-        if fn:
+        if fn and sid != "narrator":
             fk = f"{fn}:{int(r.get('face_index') or 0)}"
+            fmap = face_ids_by_spk.setdefault(sid, {})
+            fid = fmap.setdefault(fk, f"f{len(fmap)}")
             prev_f = last_face.get(sid)
-            if prev_f != fk:
-                tags.append(f"face={fk}" + ("*" if prev_f is not None else ""))
-                last_face[sid] = fk
+            if prev_f != fid:
+                tags.append(f"{fid}*" if prev_f is not None else fid)
+                last_face[sid] = fid
         pic = str(r.get("picture_name") or "")
         if pic and pic != last_pic:
             tags.append(f"pic={pic}")
@@ -162,20 +175,40 @@ def _format_scene_transcript(
 
         lines_out.append(f"L{lid} [{'|'.join(tags)}] {txt}")
 
-    return "\n".join(header) + "\nTRANSCRIPT:\n" + "\n".join(lines_out)
+    return "\n".join(header) + "\nTRANSCRIPT:\n" + "\n".join(lines_out), alias_to_spk
 
 
 def _sanitize_beat_response(
     res: Any,
     window_rows: list[dict[str, Any]],
+    *,
+    alias_to_spk: dict[str, str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Validate and normalize LLM Beat Map output into clean, bounded records."""
+    """Validate, remap short aliases back to real `speaker_id`s, and normalize LLM Beat Map output."""
     if not isinstance(res, dict):
         raise ValueError("Beat map response must be a JSON object")
 
     lids = [int(r["line_id"]) for r in window_rows]
     min_lid, max_lid = min(lids), max(lids)
     scene_mood = _clean_jp_phrase(res.get("scene_mood"), max_len=40)
+
+    # Build lookup supporting compact alias ("S1"), exact speaker_id, and display_name fallback
+    key_lookup: dict[str, str] = {}
+    if alias_to_spk:
+        for al, sid in alias_to_spk.items():
+            key_lookup[al] = sid
+            key_lookup[al.lower()] = sid
+            key_lookup[sid] = sid
+            key_lookup[sid.lower()] = sid
+    for r in window_rows:
+        sid = str(r.get("speaker_id") or "")
+        dn = str(r.get("display_name") or "")
+        if sid and sid != "narrator":
+            key_lookup.setdefault(sid, sid)
+            key_lookup.setdefault(sid.lower(), sid)
+            if dn:
+                key_lookup.setdefault(dn, sid)
+                key_lookup.setdefault(dn.lower(), sid)
 
     raw_beats = res.get("beats")
     clean_beats: list[dict[str, Any]] = []
@@ -202,10 +235,17 @@ def _sanitize_beat_response(
             raw_sm = b.get("speaker_moods")
             if isinstance(raw_sm, dict):
                 for k, v in raw_sm.items():
-                    key = str(k or "").strip()
+                    raw_key = str(k or "").strip()
                     val = _clean_jp_phrase(v, max_len=46)
-                    if key and val:
-                        spk_moods_clean[key] = val
+                    if not raw_key or not val:
+                        continue
+                    mapped_key = key_lookup.get(raw_key) or key_lookup.get(raw_key.lower()) or raw_key
+                    # Strip accidental suffix like "S1_2" if base alias exists
+                    if mapped_key == raw_key and "_" in raw_key:
+                        prefix = raw_key.split("_", 1)[0]
+                        if prefix in key_lookup:
+                            mapped_key = key_lookup[prefix]
+                    spk_moods_clean[mapped_key] = val
 
             if not mood_ja and not spk_moods_clean:
                 continue
@@ -233,6 +273,126 @@ def _sanitize_beat_response(
 
     clean_beats.sort(key=lambda x: (int(x["start_line_id"]), int(x["end_line_id"])))
     return scene_mood, clean_beats
+
+
+def _norm_line_sig(row: dict[str, Any]) -> str:
+    txt = str(row.get("jp_text") or row.get("clean_text") or "").strip()
+    return re.sub(r"\s+", " ", txt)
+
+
+def _match_subsequence_rows(
+    src_rows: list[dict[str, Any]],
+    tgt_rows: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Greedy order-preserving match of dialogue lines from `tgt_rows` inside `src_rows`.
+
+    Matches voiced Japanese lines by normalized text so multi-page events (e.g. pg=1 rematch
+    sharing 16/17 lines with pg=0) or multi-form branches (e.g. small/adult Alice) reuse
+    exact beats at 0 LLM token cost while remapping speaker_ids cleanly.
+    """
+    src_voiced = [r for r in src_rows if str(r.get("jp_text") or "").strip()]
+    tgt_voiced = [r for r in tgt_rows if str(r.get("jp_text") or "").strip()]
+    if not src_voiced or not tgt_voiced:
+        return []
+
+    src_index: dict[str, list[int]] = defaultdict(list)
+    for idx, r in enumerate(src_voiced):
+        sig = _norm_line_sig(r)
+        if sig:
+            src_index[sig].append(idx)
+
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    cursor = -1
+    for tr in tgt_voiced:
+        sig = _norm_line_sig(tr)
+        cand_pos = src_index.get(sig)
+        if not cand_pos:
+            continue
+        # Pick earliest occurrence after cursor; if none, allow exact fallback for repeated loops
+        chosen = next((p for p in cand_pos if p > cursor), None)
+        if chosen is not None:
+            pairs.append((src_voiced[chosen], tr))
+            cursor = chosen
+    return pairs
+
+
+def _project_beats_to_target_scene(
+    src_scene_mood: str,
+    src_beats: list[dict[str, Any]],
+    matched_pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    tgt_rows: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Project `src_beats` onto `tgt_rows` using matched (src_row, tgt_row) pairs."""
+    if not src_beats or not matched_pairs or not tgt_rows:
+        return src_scene_mood, []
+
+    # Map source speaker_id -> target speaker_id via majority vote across matched lines
+    spk_votes: dict[str, Counter[str]] = defaultdict(Counter)
+    for sr, tr in matched_pairs:
+        s_sid = str(sr.get("speaker_id") or "")
+        t_sid = str(tr.get("speaker_id") or "")
+        if s_sid and t_sid:
+            spk_votes[s_sid][t_sid] += 1
+    spk_remap: dict[str, str] = {s: cnt.most_common(1)[0][0] for s, cnt in spk_votes.items()}
+
+    # Map each target line_id to the index of its covering source beat
+    beat_lids: dict[int, list[int]] = defaultdict(list)
+    for sr, tr in matched_pairs:
+        s_lid = int(sr["line_id"])
+        t_lid = int(tr["line_id"])
+        best_bi = -1
+        for bi, b in enumerate(src_beats):
+            if int(b["start_line_id"]) <= s_lid <= int(b["end_line_id"]):
+                best_bi = bi
+                break
+        if best_bi < 0:
+            best_bi = min(
+                range(len(src_beats)),
+                key=lambda bi: min(
+                    abs(s_lid - int(src_beats[bi]["start_line_id"])),
+                    abs(s_lid - int(src_beats[bi]["end_line_id"])),
+                ),
+            )
+        beat_lids[best_bi].append(t_lid)
+
+    tgt_all_lids = [int(r["line_id"]) for r in tgt_rows]
+    min_t, max_t = min(tgt_all_lids), max(tgt_all_lids)
+
+    projected: list[dict[str, Any]] = []
+    for bi in sorted(beat_lids.keys()):
+        b = src_beats[bi]
+        tlids = beat_lids[bi]
+        remapped_sm: dict[str, str] = {}
+        for k, v in (b.get("speaker_moods") or {}).items():
+            remapped_sm[spk_remap.get(k, k)] = v
+        projected.append({
+            "start_line_id": min(tlids),
+            "end_line_id": max(tlids),
+            "mood_tag": b.get("mood_tag", "neutral"),
+            "mood_ja": b.get("mood_ja", src_scene_mood),
+            "speaker_moods": remapped_sm,
+        })
+
+    if projected:
+        projected.sort(key=lambda x: (int(x["start_line_id"]), int(x["end_line_id"])))
+        first_bi = min(beat_lids.keys())
+        first_matched_tid = int(projected[0]["start_line_id"])
+        # If target has leading unmatched lines (e.g. rematch intro before shared lines) and
+        # the source had an immediately preceding beat, carry that preceding beat cleanly!
+        if min_t < first_matched_tid and first_bi > 0:
+            prev_b = src_beats[first_bi - 1]
+            remapped_prev = {spk_remap.get(k, k): v for k, v in (prev_b.get("speaker_moods") or {}).items()}
+            projected.insert(0, {
+                "start_line_id": min_t,
+                "end_line_id": first_matched_tid - 1,
+                "mood_tag": prev_b.get("mood_tag", "neutral"),
+                "mood_ja": prev_b.get("mood_ja", src_scene_mood),
+                "speaker_moods": remapped_prev,
+            })
+        else:
+            projected[0]["start_line_id"] = min(min_t, first_matched_tid)
+        projected[-1]["end_line_id"] = max(max_t, int(projected[-1]["end_line_id"]))
+    return src_scene_mood, projected
 
 
 async def direct_scenes_with_llm(
@@ -357,7 +517,71 @@ async def direct_scenes_with_llm(
             if sk in target_scene_set:
                 scene_rows_map[sk].append(dict(r))
 
-    # 3. Worker pool across scenes
+    # 2.5 Plan cross-scene / cross-page transcript fingerprint reuse (0-token beat projection!)
+    # Sort longest-first so shorter/subset pages (e.g. rematch pg=1 or alternate hero form pg=1/2)
+    # inherit beats from their canonical superset scene without extra LLM calls.
+    ordered_by_len = sorted(
+        target_scenes,
+        key=lambda sk: (-sum(1 for r in scene_rows_map.get(sk, []) if str(r.get("jp_text") or "").strip()), sk),
+    )
+    canonical_scenes: list[tuple[str, Any, int]] = []
+    reuse_dependents: dict[
+        tuple[str, Any, int],
+        list[tuple[tuple[str, Any, int], list[tuple[dict[str, Any], dict[str, Any]]]]],
+    ] = defaultdict(list)
+    sig_to_canonicals: dict[str, list[tuple[str, Any, int]]] = defaultdict(list)
+
+    for sk in ordered_by_len:
+        s_rows = scene_rows_map.get(sk) or []
+        voiced_sigs = [_norm_line_sig(r) for r in s_rows if str(r.get("jp_text") or "").strip()]
+        n_voiced = len(voiced_sigs)
+        matched_parent: tuple[str, Any, int] | None = None
+        matched_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+        if n_voiced >= 3:
+            # Fast inverted-index prefilter: only inspect canonicals sharing >= 60% unique lines
+            cand_hits: Counter[tuple[str, Any, int]] = Counter()
+            uniq_sigs = set(voiced_sigs)
+            for sig in uniq_sigs:
+                for c_sk in sig_to_canonicals.get(sig, ()):
+                    cand_hits[c_sk] += 1
+            min_hits = max(2, int(len(uniq_sigs) * 0.60))
+            for c_sk, hcnt in cand_hits.most_common(6):
+                if hcnt < min_hits:
+                    break
+                pairs = _match_subsequence_rows(scene_rows_map[c_sk], s_rows)
+                if len(pairs) / float(n_voiced) >= 0.80:
+                    matched_parent = c_sk
+                    matched_pairs = pairs
+                    break
+
+        if matched_parent is not None:
+            reuse_dependents[matched_parent].append((sk, matched_pairs))
+        else:
+            canonical_scenes.append(sk)
+            for sig in set(voiced_sigs):
+                sig_to_canonicals[sig].append(sk)
+
+    # Snapshot initial token counters across all clients for exact delta reporting
+    all_clients_tracked: list[LLMClient] = [client] + [c for c, _ in (extra_clients or [])]
+    if fallback_client is not None:
+        all_clients_tracked.append(fallback_client)
+
+    def _sum_usage() -> dict[str, int]:
+        out = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0}
+        seen_ids: set[int] = set()
+        for cl_o in all_clients_tracked:
+            if id(cl_o) in seen_ids or not hasattr(cl_o, "get_usage_stats"):
+                continue
+            seen_ids.add(id(cl_o))
+            st = cl_o.get_usage_stats()
+            for k in out:
+                out[k] += int(st.get(k, 0))
+        return out
+
+    usage_before = _sum_usage()
+
+    # 3. Worker pool across canonical scenes
     pool_clients: list[tuple[str, LLMClient, int]] = [("ch1", client, max(1, concurrency))]
     for idx_ex, (ex_cl, ex_c) in enumerate(extra_clients or [], start=2):
         pool_clients.append((f"ch{idx_ex}", ex_cl, max(1, ex_c)))
@@ -371,6 +595,7 @@ async def direct_scenes_with_llm(
     rl_until: dict[int, float] = {}
 
     directed = 0
+    reused_scenes = 0
     failed = 0
     beats_created = 0
     processed_scenes = 0
@@ -388,6 +613,7 @@ async def direct_scenes_with_llm(
         cl_obj: LLMClient,
         user_prompt: str,
         win_rows: list[dict[str, Any]],
+        alias_to_spk: dict[str, str],
         max_rl: int = 4,
     ) -> tuple[str, list[dict[str, Any]]]:
         last_exc: Exception | None = None
@@ -401,7 +627,7 @@ async def direct_scenes_with_llm(
                     user_prompt=user_prompt,
                     temperature=0.2,
                 )
-                return _sanitize_beat_response(res, win_rows)
+                return _sanitize_beat_response(res, win_rows, alias_to_spk=alias_to_spk)
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
                 if exc.response.status_code in (429, 502, 503, 529) and rl_try < max_rl - 1:
@@ -416,7 +642,7 @@ async def direct_scenes_with_llm(
         raise last_exc or RuntimeError("Exhausted")
 
     async def _direct_one_scene(sk: tuple[str, Any, int]) -> None:
-        nonlocal directed, failed, beats_created, processed_scenes, cancelled
+        nonlocal directed, reused_scenes, failed, beats_created, processed_scenes, cancelled
         if cancel_event and cancel_event.is_set():
             cancelled = True
             return
@@ -441,13 +667,15 @@ async def direct_scenes_with_llm(
                 if cancel_event and cancel_event.is_set():
                     cancelled = True
                     return
-                user_prompt = _format_scene_transcript(sk, win_rows, prev_beat_summary=rolling_mood)
+                user_prompt, alias_to_spk = _format_scene_transcript(sk, win_rows, prev_beat_summary=rolling_mood)
                 ok = False
                 s_mood = ""
                 w_beats: list[dict[str, Any]] = []
                 try:
                     max_rl = 1 if fallback_client is not None else 4
-                    s_mood, w_beats = await _call_window(worker_client, user_prompt, win_rows, max_rl=max_rl)
+                    s_mood, w_beats = await _call_window(
+                        worker_client, user_prompt, win_rows, alias_to_spk, max_rl=max_rl
+                    )
                     ok = True
                     by_channel[ch_label] += 1
                 except Exception:
@@ -458,13 +686,17 @@ async def direct_scenes_with_llm(
                         used_source = "fallback"
                         model_label = getattr(getattr(fallback_client, "cfg", None), "model", model_label)
                         async with fallback_sem:
-                            s_mood, w_beats = await _call_window(fallback_client, user_prompt, win_rows, max_rl=4)
+                            s_mood, w_beats = await _call_window(
+                                fallback_client, user_prompt, win_rows, alias_to_spk, max_rl=4
+                            )
                         by_channel["fallback"] += 1
                     else:
                         alt_pairs = [(lbl, cl_o) for lbl, cl_o, _ in pool_clients if cl_o is not worker_client]
                         retry_label, retry_cl = alt_pairs[0] if alt_pairs else (ch_label, worker_client)
                         used_source = f"{retry_label}_retry"
-                        s_mood, w_beats = await _call_window(retry_cl, user_prompt, win_rows, max_rl=3)
+                        s_mood, w_beats = await _call_window(
+                            retry_cl, user_prompt, win_rows, alias_to_spk, max_rl=3
+                        )
                         by_channel[retry_label] += 1
 
                 if not first_scene_mood and s_mood:
@@ -474,22 +706,46 @@ async def direct_scenes_with_llm(
                 all_beats.extend(w_beats)
 
             if all_beats:
+                final_mood = first_scene_mood or all_beats[0].get("mood_ja", "")
                 db.upsert_scene_beat(
                     source_file=sk[0],
                     event_id=sk[1],
                     page_index=sk[2],
-                    scene_mood=first_scene_mood or all_beats[0].get("mood_ja", ""),
+                    scene_mood=final_mood,
                     beats=all_beats,
                     model_used=model_label,
                 )
                 directed += 1
                 beats_created += len(all_beats)
+
+                # Project beats onto all dependent duplicate/subset scenes at 0 LLM cost!
+                for dep_sk, dep_pairs in reuse_dependents.get(sk, ()):
+                    dep_rows = scene_rows_map.get(dep_sk) or []
+                    dep_mood, dep_beats = _project_beats_to_target_scene(final_mood, all_beats, dep_pairs, dep_rows)
+                    if dep_beats:
+                        db.upsert_scene_beat(
+                            source_file=dep_sk[0],
+                            event_id=dep_sk[1],
+                            page_index=dep_sk[2],
+                            scene_mood=dep_mood,
+                            beats=dep_beats,
+                            model_used=f"{model_label}:reused",
+                        )
+                        directed += 1
+                        reused_scenes += 1
+                        beats_created += len(dep_beats)
+                    else:
+                        failed += 1
+                    processed_scenes += 1
             else:
-                failed += 1
+                failed += 1 + len(reuse_dependents.get(sk, ()))
+                processed_scenes += len(reuse_dependents.get(sk, ()))
         except asyncio.CancelledError:
             cancelled = True
         except Exception as exc:
-            failed += 1
+            dep_cnt = len(reuse_dependents.get(sk, ()))
+            failed += 1 + dep_cnt
+            processed_scenes += dep_cnt
             errors.append(f"{sk[0]}:ev{sk[1]}:pg{sk[2]}: {_safe_error_label(exc)}")
         finally:
             slot_queue.put_nowait((ch_label, worker_client))
@@ -498,17 +754,21 @@ async def direct_scenes_with_llm(
                 on_progress(
                     processed_scenes,
                     total_scenes,
-                    f"scene {processed_scenes}/{total_scenes} ({used_source}, directed={directed}, beats={beats_created})",
+                    f"scene {processed_scenes}/{total_scenes} ({used_source}, directed={directed}, reused={reused_scenes}, beats={beats_created})",
                 )
 
-    await asyncio.gather(*(_direct_one_scene(sk) for sk in target_scenes))
+    await asyncio.gather(*(_direct_one_scene(sk) for sk in canonical_scenes))
+    usage_after = _sum_usage()
+    usage_delta = {k: max(0, usage_after[k] - usage_before[k]) for k in usage_after}
     return {
         "total_scenes": total_scenes,
         "directed": directed,
+        "reused_scenes": reused_scenes,
         "skipped_cached": skipped_cached,
         "failed": failed,
         "beats_created": beats_created,
         "by_channel": dict(by_channel),
+        "token_usage": usage_delta,
         "elapsed_sec": round(time.monotonic() - t0, 2),
         "cancelled": cancelled,
         "errors": errors[:20],
