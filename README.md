@@ -1,9 +1,9 @@
 # 🎙️ RPGMaker-Voice
 
 **面向 RPG Maker（XP / VX / VX Ace / MV / MZ）的全流程 AI 配音工作台、CLI 与 MCP 服务。**  
-基于 [Aratako/Irodori-TTS v5](https://github.com/Aratako/Irodori-TTS-Server)（`v5-Small` 选角锁声 + `v5-Small-MF` 4 步高速全量合成），**同时支持本地 NVIDIA 显卡直跑与 Google Colab 云端 GPU 加速**，提供可视化 Web Studio、0 Token 本地情感语气小模型、非破坏性游戏注入与 Galgame 风格主角独立静音开关。
+基于 [Aratako/Irodori-TTS v5](https://github.com/Aratako/Irodori-TTS-Server)（`v5-Small` 选角锁声 + `v5-Small-MF` 4 步高速全量合成），**同时支持本地 NVIDIA 显卡直跑、免费 Kaggle 双卡 T4×2（每周 30h 免费）与 Google Colab 云端 GPU（L4 / A100 / G4）多节点并行加速**，提供可视化 Web Studio、场景防跳戏情感语气标注（0 Token 本地小模型 / 导演混合模式 / LLM API）、非破坏性游戏注入与 Galgame 风格主角独立静音开关。
 
-> **End-to-end AI voice-acting studio & CLI for RPG Maker games.** Supports **both local NVIDIA GPUs (12GB+ VRAM / LAN / Docker)** and **Google Colab GPUs (L4 / A100 / G4)**, dual-mode emotion tagging (0-cost local ONNX small model or LLM API), non-destructive MV/MZ/VX Ace injection, and an in-game protagonist voice mute toggle (`F5` + Sound Config UI).
+> **End-to-end AI voice-acting studio & CLI for RPG Maker games.** Supports **Local NVIDIA GPUs (12GB+ VRAM / LAN / Docker)**, **Free Kaggle Dual-T4 (`T4×2`, 30h/week)**, and **Google Colab GPUs (L4 / A100 / G4)** running in parallel with zero duplicate synthesis via SQLite shard leasing, scene-aware emotion tagging (0-cost local ONNX small model, Hybrid Scene Director, or LLM API), non-destructive MV/MZ/VX Ace injection, and an in-game protagonist voice mute toggle (`F5` + Sound Config UI).
 
 ---
 
@@ -14,9 +14,11 @@
   - 兼容原版日文、双目录日汉对齐、以及 **MTool 汉化映射反查**（通过事件坐标 `loc_key` + 中日双语哈希 `by_hash` 双重匹配）。
   - 注入绝不修改原始地图/事件文件，首次注入自动备份 `.rpgv.bak`，随时支持字节级一键无损还原（`rpgv uninstall`）。
   - **VX Ace 超大型游戏优化**：同时生成 C 原生秒载索引 `Data/voice_manifest.rvdata2`（25 万句加载 < 0.5s，彻底避免 RGSS3 解析大 JSON 卡死），自动识别自定义 `rgss_main` 启动入口（兼容 WF-RGSS Exit-EX 等魔改 `×Main` 框架）。
-- **🖥️ 双算力后端：本地显卡直跑 & Google Colab 云端加速**
-  - **本地 GPU（无需 Colab）**：内置 `rpgv local` 管理器，自动检测本机 NVIDIA 显卡与显存并匹配最优 `max_batch` / 并发数（支持 RTX 3060 12GB / 3090 / 4080 / 4090 / 5090 / A6000 等），支持一键安装/启停本地 `Irodori-TTS-Server`，也支持 `--tts-url` 或 `rpgv local connect` 直连局域网 / Docker / RunPod / Vast.ai 服务。
-  - **Google Colab 云端 GPU**：面向无高端显卡用户，支持无状态 HTTPS-REST 分块守护进程、双缓冲流水线重叠下载、`/files/` 原始二进制分片直传、12 分钟防回收保活、以及 `G4 → A100-80GB → A100-40GB` 自动抢卡与双卡首尾相向零重复并行合成。
+- **🖥️ 三算力后端 + 多节点无重复并行（本地显卡 / 免费 Kaggle T4×2 / Google Colab）**
+  - **本地 GPU（无需云端）**：内置 `rpgv local` 管理器，自动检测本机 NVIDIA 显卡与显存并匹配最优 `max_batch` / 并发数（支持 RTX 20/30/40/50 系列等），默认启用 `fast_runtime_patch` 零损加速（Turing 显卡自动启用原生 `FP16/FP16` Tensor Core），并支持 `--tts-url` / `rpgv local connect` 直连局域网 / Docker / RunPod / Vast.ai 服务。
+  - **Kaggle 免费双卡 T4×2（推荐免费主力，每周 30h 免费）**：通过官方 `Kaggle CLI` 推送私密 Dataset + 私密 `--accelerator NvidiaTeslaT4` Kernel，自动在双卡 T4 上启用 `4×12` 原生 **`FP16` DiT + `FP16` DACVAE**（实测 **`5.88 句/秒` / `34.1× RTF`**，单周 30h 免费额度即可合成约 **60 万句**！离线/合盖也不中断，11h 自动安全存盘）。
+  - **Google Colab 云端 GPU（L4 / A100 / G4）**：L4 经 11 轮实测调优至 **`6.58 句/秒` / `38.0× RTF`**（`3×12` 多实例 + `fast_runtime_patch` 批量时长预测 + `128`-frame `ref_latent` 分桶消抖 + `60 dB SNR` `fp16` DACVAE，较上游基线提速 **2.79×**），并支持无状态 HTTPS-REST 流式微分片并发下载与 `G4 → A100-80GB → A100-40GB` 自动抢卡。
+  - **多节点协同零重复（SQLite `synth_leases` 分片租约）**：可同时开启 **Colab 1–2 实例 + Kaggle T4×2 + 本地 GPU** 并行合成同一游戏，SQLite 租约自动隔离各节点分片，零重复浪费、异常中断自动回滚释放。
 - **🎭 两阶段音色锁定 + 语气情感标注双方案**
   - **两阶段一致性**：先用 `v5-Small` 生成多候选试听并锁定角色参考 WAV，再用 `v5-Small-MF`（4-step MeanFlow）全量克隆合成，确保数万句长篇 RPG 音色不漂移。
   - **台词加语气双模式可选**：
@@ -60,7 +62,8 @@ pip install -e .
 # （推荐）安装本地 0-Token 语气小模型运行时依赖
 pip install -e ".[local-style]"
 
-# （可选）如需使用 Google Colab 云端算力
+# （可选）如需使用免费 Kaggle 双卡 T4×2 或 Google Colab 云端算力
+pip install -e ".[kaggle]"
 pip install -e ".[colab]"
 
 # 构建 Web Studio 前端
@@ -81,9 +84,16 @@ python -m rpgv ui
 
 ---
 
-## ⚡ 算力方案选择：本地 GPU vs Google Colab
+## ⚡ 算力方案选择：本地 GPU vs 免费 Kaggle T4×2 vs Google Colab
 
-### 方案 A：本地 NVIDIA 显卡直跑（推荐有 12GB+ 显存用户，完全免费无需 Colab）
+| 算力方案 | 费用 | 实测吞吐（759 句基准） | 加速引擎与精度 | 特点 |
+| :--- | :--- | :---: | :--- | :--- |
+| **本地 NVIDIA 显卡** | 免费 | 随显卡而定 | `fast_runtime_patch` + `fp16` DACVAE（Turing 自动 `fp16/fp16`） | 零网络传输、支持局域网/Docker |
+| **Kaggle 双卡 T4×2** | **每周 30h 免费** | **`5.88 句/秒`（34.1× RTF）** | `4×12` 双卡 `fp16` DiT + `fp16` DACVAE | 电脑合盖也能后台跑、100% 官方 API 零封号风险 |
+| **Colab L4 (24GB)** | ~1.7 CU/hr | **`6.58 句/秒`（38.0× RTF）** | `3×12` + `bf16` DiT + `fp16` DACVAE（较基线 **2.79×**） | 实时流式微分片下载、适合交互选角 + 批量合成 |
+| **Colab + Kaggle 并行** | 混合最省 | **`12–25+ 句/秒`** | SQLite `synth_leases` 自动分片隔离 | 可同时跑 Colab 1–2 卡 + Kaggle T4×2，零重复合龙 |
+
+### 方案 A：本地 NVIDIA 显卡直跑（推荐有 12GB+ 显存用户，完全免费）
 
 | 显存档位 | 代表显卡 | 自动推荐 `max_batch` | 推荐并发 `concurrency` |
 | :--- | :--- | :---: | :---: |
@@ -121,7 +131,27 @@ rpgv local stop
 > rpgv synth my_game --tts-url http://127.0.0.1:8088 --concurrency 24
 > ```
 
-### 方案 B：Google Colab 云端 GPU（适合轻薄本 / 无独显用户）
+### 方案 B：Kaggle 免费双卡 T4×2（强烈推荐 · 每周 30 小时免费 · 可与 Colab 并行）
+
+1. 安装并登录 Kaggle CLI（`pip install kaggle` 或 `uv tool install kaggle`，确保 `kaggle config view` 显示已认证用户名）。
+2. 在 Web Studio（第 5 步「Kaggle 免费双卡 T4×2 算力节点」）或命令行一键提交分片：
+
+```bash
+# 查看 Kaggle CLI 认证、远端任务状态与当前 SQLite 分片租约
+rpgv kaggle status my_game
+
+# 方式 1：全自动闭环（租约分片 → 上传私密数据集 → 推 T4×2 Kernel → 轮询 → 自动下载导入）
+rpgv kaggle synth my_game --shard-size 4000 --loop-all --cleanup
+
+# 方式 2：异步提交分片（适合与 1–2 个 Colab 实例同时并跑！零重复）
+rpgv kaggle submit my_game --shard-size 10000 --order desc
+# 此时可立刻在同一工作区启动 Colab（自动跳过 Kaggle 已租约的 10,000 句！）
+rpgv cloud synth-remote my_game --gpu-chain L4 --order asc
+# Kaggle 跑完后一键拉取 Ogg 并写入数据库（可选 --cleanup 清理远端临时私密资源）
+rpgv kaggle pull my_game --cleanup
+```
+
+### 方案 C：Google Colab 云端 GPU（L4 / A100 / G4，支持自动抢卡）
 
 1. 安装并登录 `google-colab-cli`（`colab auth login`）。
 2. 在 `.env` 中填入只读权限的 `HF_TOKEN`（免 Google Drive OAuth 弹窗，直接高速拉取模型至 Colab NVMe）。

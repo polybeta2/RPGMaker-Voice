@@ -560,3 +560,51 @@ def test_remote_batch_live_micro_part_streaming_download(tmp_path: Path):
     assert seen_cin_payloads[0]["micro_part_lines"] == 2
     assert (tmp_path / "audio" / "spk_a" / "dk_4.ogg").exists()
     db.close()
+
+
+def test_l4_pareto_profile_and_chunk_scheduling():
+    import importlib.util
+
+    pl4 = get_gpu_profile("L4")
+    assert pl4["server_instances"] == 3
+    assert pl4["instance_batch"] == 12
+    assert pl4["batch_wait_ms"] == 25
+    assert pl4["empty_cache_interval"] == 400
+    assert pl4["synth_concurrency"] == 64
+    assert pl4["chunk_size"] == 800
+    assert pl4["codec_precision"] == "fp16"
+    assert pl4["fast_runtime"] is True
+    assert pl4["ref_pad_bucket"] == 128
+
+    chunk_path = Path(__file__).resolve().parents[1] / "colab" / "remote_synth_chunk.py"
+    spec = importlib.util.spec_from_file_location("remote_synth_chunk_testmod", chunk_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # H1: length-bucketed LPT (longest first) with tag stripping and speaker clustering inside buckets
+    items = [
+        {"dedup_key": "short1", "speaker_id": "spk_b", "tts_text": "[cheerful, animated]はい！"},
+        {"dedup_key": "long_b", "speaker_id": "spk_b", "tts_text": "これは非常に長いセリフのテストケースなのですよ、みんな聞いて！"},
+        {"dedup_key": "long_a", "speaker_id": "spk_a", "tts_text": "<forceful>これは非常に長いセリフのテストケースなのですよ、みんな聞いて！</forceful>"},
+        {"dedup_key": "mid1", "speaker_id": "spk_a", "tts_text": "こんにちは、元気ですか？"},
+    ]
+    ordered = mod._sort_items_for_batching(items, bucket_chars=6)
+    keys = [it["dedup_key"] for it in ordered]
+    assert keys[:2] == ["long_a", "long_b"]  # longest bucket first, sorted by speaker_id inside bucket
+    assert keys[2] == "mid1"
+    assert keys[3] == "short1"
+
+    # H4: dynamic max_seconds stays generous (6s..28s) and ignores inline tags
+    assert mod._compute_max_seconds("[soft]うん") == 6.0
+    assert 10.0 <= mod._compute_max_seconds("これは二十文字くらいの普通のセリフです。") <= 16.0
+    assert mod._compute_max_seconds("あ" * 100) == 28.0
+
+    # fast_runtime_patch helper module imports cleanly without GPU
+    patch_path = Path(__file__).resolve().parents[1] / "colab" / "fast_runtime_patch.py"
+    pspec = importlib.util.spec_from_file_location("fast_runtime_patch_testmod", patch_path)
+    assert pspec and pspec.loader
+    pmod = importlib.util.module_from_spec(pspec)
+    pspec.loader.exec_module(pmod)
+    assert pmod._env_flag("NONEXISTENT_RPGV_FLAG", True) is True
+    assert pmod._env_flag("NONEXISTENT_RPGV_FLAG", False) is False

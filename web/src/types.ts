@@ -164,6 +164,49 @@ export interface CloudStatus {
   state: CloudState | null;
 }
 
+export interface KaggleCliInfo {
+  available: boolean;
+  ready: boolean;
+  username: string;
+  auth_method: string;
+  version: string;
+  kaggle_bin: string;
+  error: string;
+}
+
+export interface KaggleLeaseSummary {
+  worker_id: string;
+  leased_count: number;
+  claimed_at: string;
+  expires_at: string;
+}
+
+export interface KaggleStatusResponse {
+  cli: KaggleCliInfo;
+  job: {
+    active: boolean;
+    remote_status: string;
+    raw_status: string;
+    kernel_ref?: string;
+    state: {
+      shard_id?: string;
+      worker_id?: string;
+      kernel_ref?: string;
+      dataset_ref?: string;
+      shard_size?: number;
+      submitted_at?: string;
+      remote_status?: string;
+      pulled?: boolean;
+      last_summary?: {
+        succeeded?: number;
+        failed?: number;
+        extracted_files?: number;
+      } | null;
+    } | null;
+    active_leases: KaggleLeaseSummary[];
+  } | null;
+}
+
 export interface LLMSettings {
   provider: "openai_compat" | "gemini";
   base_url: string;

@@ -3,6 +3,7 @@ import type {
   DialogueLine,
   DirEntry,
   JobRecord,
+  KaggleStatusResponse,
   LLMSettings,
   LocalGpuHardware,
   MergeCandidate,
@@ -122,6 +123,41 @@ export const api = {
   connectLocalTts: (payload: { url: string; api_key?: string; mode?: "cast" | "synth" | "full"; gpu_label?: string }) =>
     req<CloudStatus>("/api/tts/local/connect", { method: "POST", body: JSON.stringify(payload) }),
   stopLocalTts: () => req<Record<string, unknown>>("/api/tts/local/stop", { method: "POST", body: JSON.stringify({}) }),
+
+  getKaggleStatus: (slug?: string) =>
+    req<KaggleStatusResponse>(slug ? `/api/kaggle/status?slug=${encodeURIComponent(slug)}` : "/api/kaggle/status"),
+  submitKaggleShard: (
+    slug: string,
+    payload: { shard_size?: number; order?: "asc" | "desc"; audio_quality?: "balanced" | "high" }
+  ) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/submit`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  runKaggleSynth: (
+    slug: string,
+    payload: {
+      shard_size?: number;
+      loop_all?: boolean;
+      order?: "asc" | "desc";
+      audio_quality?: "balanced" | "high";
+      cleanup_remote?: boolean;
+    }
+  ) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/synth`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  pullKaggleResults: (slug: string, cleanup_remote = false) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/pull`, {
+      method: "POST",
+      body: JSON.stringify({ cleanup_remote }),
+    }),
+  cleanupKaggle: (slug: string, delete_remote = false) =>
+    req<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/cleanup`, {
+      method: "POST",
+      body: JSON.stringify({ delete_remote }),
+    }),
 
   castGenerate: (slug: string, payload: { candidates?: number; speaker_id?: string; force?: boolean; auto_lock?: boolean; seed?: number }) =>
     req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/cast/generate`, {

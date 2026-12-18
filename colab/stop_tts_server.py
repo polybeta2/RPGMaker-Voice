@@ -10,6 +10,7 @@ LAUNCH_CFG = Path("/tmp/rpgv_launch.json")
 
 def main() -> None:
     subprocess.run(["pkill", "-f", "remote_synth_chunk.py"], check=False)
+    subprocess.run(["pkill", "-f", "fast_runtime_patch.py"], check=False)
     subprocess.run(["pkill", "-f", "irodori_openai_tts"], check=False)
     subprocess.run(["pkill", "-f", "cloudflared tunnel"], check=False)
     if WORK_DIR.exists():

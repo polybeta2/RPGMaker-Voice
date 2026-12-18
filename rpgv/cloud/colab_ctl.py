@@ -36,6 +36,9 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "ffmpeg_workers": 12,
         "dl_workers": 8,
         "micro_part_lines": 120,
+        "codec_precision": "fp16",
+        "fast_runtime": True,
+        "ref_pad_bucket": 128,
         "new_timeout": 180,
     },
     # NVIDIA A100 80GB SXM4 (80GB HBM2e, Colab `--gpu A100 --high-mem`)
@@ -53,6 +56,9 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "ffmpeg_workers": 12,
         "dl_workers": 8,
         "micro_part_lines": 120,
+        "codec_precision": "fp16",
+        "fast_runtime": True,
+        "ref_pad_bucket": 128,
         "new_timeout": 300,
     },
     # NVIDIA A100 40GB SXM4 (40GB HBM2e, Colab `--gpu A100` Standard)
@@ -70,6 +76,9 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "ffmpeg_workers": 10,
         "dl_workers": 6,
         "micro_part_lines": 100,
+        "codec_precision": "fp16",
+        "fast_runtime": True,
+        "ref_pad_bucket": 128,
         "new_timeout": 300,
     },
     # Backwards-compatible alias for A100 40GB Standard
@@ -87,40 +96,50 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "ffmpeg_workers": 10,
         "dl_workers": 6,
         "micro_part_lines": 100,
+        "codec_precision": "fp16",
+        "fast_runtime": True,
+        "ref_pad_bucket": 128,
         "new_timeout": 300,
     },
-    # NVIDIA L4 (24GB GDDR6) — reliable & CU-efficient baseline
+    # NVIDIA L4 (24GB GDDR6) — empirically tuned Pareto-optimal profile (6.58 lines/s GPU, 38x RTF, 13.3GB VRAM, 60dB fp16 DACVAE)
     "L4": {
         "colab_gpu": "L4",
         "high_mem": False,
         "max_batch": 12,
-        "server_instances": 1,
+        "server_instances": 3,
         "instance_batch": 12,
-        "batch_wait_ms": 60,
-        "empty_cache_interval": 150,
-        "synth_concurrency": 24,
+        "batch_wait_ms": 25,
+        "empty_cache_interval": 400,
+        "synth_concurrency": 64,
         "cast_concurrency": 8,
-        "chunk_size": 500,
-        "ffmpeg_workers": 8,
+        "chunk_size": 800,
+        "ffmpeg_workers": 10,
         "dl_workers": 6,
         "micro_part_lines": 100,
+        "codec_precision": "fp16",
+        "fast_runtime": True,
+        "ref_pad_bucket": 128,
         "new_timeout": 240,
     },
-    # NVIDIA T4 (16GB)
+    # NVIDIA T4 (16GB, Turing sm_75 — no native bf16 Tensor Cores; fp16 DiT + fp16 DACVAE unlocks 65 TFLOPS)
     "T4": {
         "colab_gpu": "T4",
         "high_mem": False,
-        "max_batch": 6,
-        "server_instances": 1,
-        "instance_batch": 6,
-        "batch_wait_ms": 80,
-        "empty_cache_interval": 100,
-        "synth_concurrency": 12,
+        "max_batch": 12,
+        "server_instances": 2,
+        "instance_batch": 12,
+        "batch_wait_ms": 25,
+        "empty_cache_interval": 400,
+        "synth_concurrency": 32,
         "cast_concurrency": 4,
-        "chunk_size": 250,
+        "chunk_size": 500,
         "ffmpeg_workers": 4,
         "dl_workers": 4,
-        "micro_part_lines": 80,
+        "micro_part_lines": 100,
+        "model_fp16": True,
+        "codec_precision": "fp16",
+        "fast_runtime": True,
+        "ref_pad_bucket": 128,
         "new_timeout": 180,
     },
 }
@@ -661,12 +680,32 @@ def start_gpu_server(
             if (eff_instances > 1 and max_batch_size is None)
             else (int(prof.get("instance_batch", eff_batch)) if eff_instances > 1 else eff_batch)
         )
+        use_fast_rt = bool(prof.get("fast_runtime", True))
+        # Use fp16 DACVAE (60dB SNR vs fp32, ~1.8x faster) for batch synth, archival fp32 for cast/full
+        eff_codec_prec = str(prof.get("codec_precision", "fp16")) if mode == "synth" else "fp32"
+        patch_local = COLAB_DIR / "fast_runtime_patch.py"
+        if use_fast_rt and patch_local.exists():
+            try:
+                _run_colab(
+                    ["upload", "-s", session, str(patch_local), "/tmp/tts_work/fast_runtime_patch.py"],
+                    check=True,
+                    timeout=60,
+                )
+            except Exception as exc:
+                print(f"[warn] Could not upload fast_runtime_patch.py ({exc}); falling back to stock server.", flush=True)
+                use_fast_rt = False
+                eff_codec_prec = "fp32"
         cfg_payload = json.dumps({
             "mode": mode,
             "max_batch_size": eff_inst_batch,
             "num_instances": eff_instances,
-            "batch_wait_ms": int(prof.get("batch_wait_ms", 60)),
-            "empty_cache_interval": int(prof.get("empty_cache_interval", 200)),
+            "batch_wait_ms": int(prof.get("batch_wait_ms", 25)),
+            "empty_cache_interval": int(prof.get("empty_cache_interval", 400)),
+            "codec_precision": eff_codec_prec,
+            "model_fp16": bool(prof.get("model_fp16", False)) if mode == "synth" else False,
+            "fast_runtime": use_fast_rt,
+            "fast_batch_decode": False,
+            "ref_pad_bucket": int(prof.get("ref_pad_bucket", 128)),
             "skip_tunnel": skip_tunnel,
             "hf_token": _load_hf_token(),
         })

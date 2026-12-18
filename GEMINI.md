@@ -1,6 +1,6 @@
 # GEMINI.md — RPGMaker-Voice
 
-Project-level engineering guide for AI agents maintaining, extending, or operating **RPGMaker-Voice** — a reusable 5-stage AI voice-acting studio, CLI, and MCP server for RPG Maker games (XP / VX / VX Ace / MV / MZ) powered by **Aratako/Irodori-TTS v5-Small + v5-Small-MF**, supporting **BOTH Local NVIDIA GPUs (12GB+ VRAM / self-hosted LAN/Docker)** and **Google Colab GPUs (L4 / A100-40GB / A100-80GB / G4)**.
+Project-level engineering guide for AI agents maintaining, extending, or operating **RPGMaker-Voice** — a reusable 5-stage AI voice-acting studio, CLI, and MCP server for RPG Maker games (XP / VX / VX Ace / MV / MZ) powered by **Aratako/Irodori-TTS v5-Small + v5-Small-MF**, supporting **Local NVIDIA GPUs (12GB+ VRAM / self-hosted LAN/Docker)**, **Free Kaggle Dual-T4 (`T4x2`, 30h/week)**, and **Google Colab GPUs (L4 / A100-40GB / A100-80GB / G4)** running concurrently with zero duplicate synthesis via SQLite shard leasing (`synth_leases`).
 
 > **Full Design & Plan:** See `docs/superpowers/specs/2026-12-12-rpgmaker-voice-design.md` and `docs/superpowers/plans/2026-12-12-studio-pipeline-mcp-plan.md`.
 
@@ -15,14 +15,15 @@ Game Dir (Read-Only until inject)
   ├─[2. extract] extract/        -> Read-only JSON or Ruby Marshal 4.8 -> SQLite `project.db`
   ├─[3. prepare] script/         -> Speaker clustering + Native/Mirror/MTool JP resolve + AI JSONL chunks
   ├─[4. cast]    cloud/ + colab/ -> Colab L4 `v5-Small` (40-step) voice_caption -> lock `cast/<spk>.wav`
-  ├─[5. synth]   cloud/ + colab/ -> Colab L4 `v5-Small-MF` (4-step, max_batch=12, flac wire, length-bucketed) -> local ffmpeg `-16 LUFS` `.ogg`
+  ├─[5. synth]   cloud/ + colab/ -> Colab L4 `v5-Small-MF` (4-step, 3x12 loopback + `fast_runtime_patch` + `fp16` DACVAE = **6.58 lines/s / 38x RTF**) -> in-memory PCM16 + stdin-pipe `.ogg`
   └─[6. inject]  inject/         -> Non-destructive plugin (`RPGVoicePlayer.js`/`.rb`) + `voice_manifest.json` + `.rpgv.bak`
 ```
 
 - **Local PC** owns all state (`workspaces/<slug>/project.db`), cast WAVs, scripts, local ONNX emotion tagging, ffmpeg post-processing, and audio files.
-- **Dual TTS Backends**:
-  1. **Local NVIDIA GPU / Self-Hosted (`rpgv local ...` or `--tts-url`)**: Auto-detects VRAM via `nvidia-smi` (12GB–96GB profiles), clones & installs `Aratako/Irodori-TTS-Server` locally (`rpgv local install`), launches managed background server (`rpgv local start --mode cast|synth`), or attaches to any existing LAN/Docker/RunPod/Vast.ai server (`rpgv local connect --url ...`).
-  2. **Google Colab Cloud GPU (`rpgv cloud ...` / `rpgv cloud snipe`)**: Supports single or multi-GPU reverse chunking (`asc` + `desc` with live SQLite deduplication), multi-instance loopback servers (`2x` on A100-40GB/80GB, `3x` on G4 96GB with TF32 + HTTP/1.1 Keep-Alive), decoupled Producer-Consumer GPU/CPU queues with in-memory PCM16 trim/normalize/QC + single-pass stdin-pipe FFmpeg (`balanced` 24kHz q3 default / `high` 44.1kHz q5), live Streaming Micro-Parts (`stream_<job>_m*.tar`) downloaded concurrently over a persistent TLS `httpx.Client` pool, 12-min Jupyter kernel keepalive, and adaptive time-window GPU sniping (`G4 -> A100-80GB -> A100-40GB`).
+- **Three TTS Backends + N-Worker Concurrent Shard Leasing**:
+  1. **Local NVIDIA GPU / Self-Hosted (`rpgv local ...` or `--tts-url`)**: Auto-detects VRAM via `nvidia-smi` (12GB–96GB profiles), clones & installs `Aratako/Irodori-TTS-Server` locally (`rpgv local install`), launches managed background server (`rpgv local start --mode cast|synth`) with `colab/fast_runtime_patch.py` (`fp16` DACVAE + `ref_pad_bucket=128` + automatic Turing `sm_75` `fp16` DiT), or attaches to any existing LAN/Docker/RunPod/Vast.ai server (`rpgv local connect --url ...`).
+  2. **Free Kaggle Dual-T4 (`T4x2`, 30h/week, `rpgv kaggle ...`)**: Uses 100% official `kaggle` CLI (`datasets create/version` -> private `kernels push --accelerator NvidiaTeslaT4` -> `kernels output`). Runs `colab/kaggle_synth_worker.py` across BOTH T4 GPUs (`4x12` = 2 instances/GPU, `model_fp16 + codec_fp16` unlocking Turing 65 TFLOPS native FP16 Tensor Cores), empirically achieving **5.88 lines/s / 34.07x RTF** (`759/759 OK, 0 fail, 8.5 GB VRAM/GPU`, ~600k lines/week free). Uses SQLite `synth_leases` (`db.claim_synth_leases`) so 1–2 Colab GPUs + Kaggle T4x2 + Local GPU synthesize non-overlapping lines concurrently with zero duplication.
+  3. **Google Colab Cloud GPU (`rpgv cloud ...` / `rpgv cloud snipe`)**: Supports single or multi-GPU reverse chunking (`asc` + `desc` with live SQLite deduplication & lease awareness), multi-instance loopback servers (`3x12` on L4 24GB achieving **6.58 lines/s / 38.0x RTF / 13.3 GB VRAM**, `2x` on A100-40GB/80GB, `3x` on G4 96GB with TF32 + HTTP/1.1 Keep-Alive), opt-in zero-loss runtime accelerator (`colab/fast_runtime_patch.py`), length-bucketed LPT scheduling + dynamic `max_seconds` long-tail guard, decoupled Producer-Consumer GPU/CPU queues with in-memory PCM16 trim/normalize/QC + single-pass stdin-pipe FFmpeg (`balanced` 24kHz q3 default / `high` 44.1kHz q5), live Streaming Micro-Parts (`stream_<job>_m*.tar`) downloaded concurrently over a persistent TLS `httpx.Client` pool, 12-min Jupyter kernel keepalive, and adaptive time-window GPU sniping (`G4 -> A100-80GB -> A100-40GB`).
 - **Three-Tier Scene-Aware Emotion/Style Tagging (Stage 5A)**:
   1. **Local Scene-Smoothed Model (`rpgv prepare auto-style` / Web UI `annotate_local`, 0 Token)**: Preserves full 10-class CPU `ModernBERT-30m` INT8 ONNX softmax distributions and runs `smooth_scene_emotions()` across `(source_file, event_id, page_index)` with `(face_name, face_index)` expression-lock inertia, narrator/BGM/Balloon/Shake/Flash priors, and archaic-register vs emotion decoupling (prevents warm/affectionate scenes from snapping into harsh commanding tones).
   2. **Hybrid Scene Director (`rpgv prepare direct-scenes` + `rpgv prepare hybrid-style` / Web UI `annotate_hybrid`, Recommended)**: LLM reads each complete scene once (including narrators, face transitions, BGM, and cues) and persists compact `scene_beats` Beat Maps (~10–20× fewer output tokens than per-line JSON), which `annotate_lines_locally()` fuses into composite `style_caption` + verbatim `tts_text`.
@@ -47,6 +48,7 @@ Game Dir (Read-Only until inject)
 | `rpgv/cloud/audio_post.py` | Local `ffmpeg` silence trim, `-16 LUFS` loudnorm, Ogg/M4A, quality gate | `process_wav_to_ogg()`, `check_audio_quality()`, `generate_mock_ogg()` |
 | `rpgv/cloud/tts_client.py` | Async HTTP client for `Irodori-TTS-Server`, retries, `--dry-run` | `IrodoriTTSClient`, `run_cast_generation()`, `run_batch_synthesis()` |
 | `rpgv/cloud/colab_ctl.py` | `colab` CLI orchestrator with kernel-restart retry & timeouts | `cache_models_on_cpu()`, `start_gpu_server()`, `stop_gpu_server()` |
+| `rpgv/cloud/kaggle_ctl.py` | `kaggle` CLI Dual-T4 batch worker controller & shard lease coordinator | `detect_kaggle_cli()`, `submit_kaggle_shard()`, `pull_kaggle_results()`, `run_kaggle_synthesis()` |
 | `rpgv/inject/manifest.py` | Build `voice_manifest.json` (`by_loc` + dual-language `by_hash`) | `build_manifest()`, `write_manifest()` |
 | `rpgv/inject/mv_mz_inject.py` | MV/MZ plugin & `plugins.js` patcher + rollback | `inject_mv_mz()`, `uninstall_mv_mz()` |
 | `rpgv/inject/vxace_inject.py` | VX Ace binary-safe Marshal `Scripts.rvdata2` patcher + rollback | `BinarySafeReader`, `BinarySafeWriter`, `inject_vxace()`, `uninstall_vxace()` |
@@ -57,7 +59,7 @@ Game Dir (Read-Only until inject)
 | `rpgv/mcp_server.py` | Lightweight 11-tool `FastMCP` stdio server (`rpgv mcp`) synced live with Web Studio | `workspace_manage`, `speaker_inspect`, `speaker_update`, `lines_query/update`, `cloud_control`, `cast_manage`, `synth_run`, `game_inject` |
 | `web/` | Node.js React 19 + Vite 6 + TypeScript + Tailwind 4 visual 5-stage Web Studio (`web/dist/`) | Run `rpgv ui` (or `cd web && npm run dev`) |
 | `rpgv/cli.py` | Click CLI (`rpgv` / `python -m rpgv`) | `init`, `extract`, `assets`, `analyze`, `prepare`, `cast`, `cloud`, `synth`, `inject`, `uninstall`, `status`, `ui`, `mcp` |
-| `colab/*.py` | Remote scripts pushed to Colab VM via `colab exec -f` | `cache_models_cpu.py`, `install_server.py`, `start_tts_server.py`, `stop_tts_server.py` |
+| `colab/*.py` | Remote scripts pushed to Colab/Kaggle VMs | `cache_models_cpu.py`, `install_server.py`, `start_tts_server.py`, `fast_runtime_patch.py`, `remote_synth_chunk.py`, `kaggle_synth_worker.py`, `stop_tts_server.py` |
 | `templates/RPGVoicePlayer.js` | MV/MZ standalone `WebAudio` voice player (`F7` mute, `F8` vol) | Hooks `Game_Interpreter.setup/command117/command101`, `Window_Message` |
 | `templates/RPGVoicePlayer.rb` | VX Ace RGSS3 Ruby 1.9.2 hook + flat JSON parser (`F7`/`F8`) | Hooks `Game_Interpreter#setup/command_117/command_101`, `Scene_Base#update` |
 | `tests/` | pytest suite (22 tests covering all modules + Node JS hash parity) | Run `pytest -v` |
@@ -100,10 +102,15 @@ These bugs were discovered against real games and live Colab VMs. Keep all regre
    - Fix: Default `rpgv cloud start` skips Drive mount entirely (`use_drive=False`, zero OAuth clicks) and pulls directly to Colab NVMe `/content/hf_local_cache` using `.env`'s `HF_TOKEN` (~15s). Optional `--use-drive` uses concrete symlink-free `local_dir` folders staged to `/content/models/`.
 7. **Colab CLI Transient Kernel Drops (`colab_ctl.py`)**
    - `colab exec` can drop its WebSocket (`RuntimeError: Connection was lost.`). `_exec_with_retry()` auto-recovers via `colab restart-kernel`, merges config + `start_tts_server.py` into one exec, and `start_tts_server.py` checks `proc.poll()` to fail fast on server errors.
+8. **Irodori-TTS L4 Inference Bottlenecks (`colab/fast_runtime_patch.py`, `colab/start_tts_server.py`)**
+   - **Never enable `torch.backends.cudnn.benchmark = True`** with DACVAE: variable-length 1D audio convolutions trigger multi-minute cuDNN autotuning stalls on every unique frame length.
+   - **Pad `ref_latent` to a fixed multiple (`ref_pad_bucket=128`, `ref_mask=False`)**: PyTorch 2.10 `LatentEncoder` stalls ~1,250ms whenever batch `max(ref_T)` changes; bucket padding eliminates the stall (~16× faster `predict_duration_batched`) with bit-equivalent masked output.
+   - **Prefer `fp16` over `bf16` for DACVAE (`codec_precision="fp16"`)**: `bf16` (7-bit mantissa) degrades reference encoding cosine similarity to `0.958–0.983` and adds `+7.5%` Vorbis noise bloat, whereas `fp16` (10-bit mantissa) preserves `0.9985–0.9994` cosine similarity, `58.7–61.2 dB` decode SNR, `0.00 dB` HF shift, and the full `1.81×` codec speedup (`2.36 -> 6.58 lines/s` on Colab L4). Keep `bs=1` sequential DACVAE decode (faster per item and `3×` lower VRAM than batched conv1d decode) and keep `num_steps=4` (3 steps adds only `+0.15%` speed while degrading Mel fidelity).
 
----
-
-## 5. Development, Testing & Verification
+9. **Tesla T4 (`sm_75` Turing) Precision & Kaggle Quirk (`colab/fast_runtime_patch.py`, `colab/kaggle_synth_worker.py`)**
+   - Turing `sm_75` (Tesla T4 / RTX 20xx) has **NO native `bf16` Tensor Cores** (`torch.cuda.is_bf16_supported(including_emulation=False) == False`), so upstream `bf16` runs slower than `fp32` (`2.25 lines/s` vs `2.61 lines/s`). Setting `IRODORI_MODEL_FP16=1` + `IRODORI_CODEC_FP16=1` unlocks T4's 65 TFLOPS native FP16 Tensor Cores (`3.80 lines/s` single-card = **1.69× faster**, `5.88 lines/s` / `34.1× RTF` on Kaggle T4×2 `4×12`, **0 NaN**, `Mel L1 = 0.284 dB` & `0.05%` duration drift vs T4 `fp32/fp16`).
+   - Kaggle automatically unpacks `.tar` files uploaded inside Kaggle Datasets directly into directories (e.g., `voices.tar` -> `/kaggle/input/<slug>/voices/`). Always handle both unpacked directory and `.tar` fallback.
+   - `remote_synth_chunk.py` discovers multi-instance loopback ports via `"tts_ports"` (now also accepts `"ports"` as fallback). Always pass all GPU ports (`[8088, 8089, 8090, 8091]`) so both T4s balance 50/50.
 
 ### Local Environment
 - Python 3.11+, Node.js 20+, `ffmpeg`, optional `uv` (local GPU TTS) or `colab` CLI (`google-colab-cli`).

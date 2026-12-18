@@ -20,6 +20,13 @@ from rpgv.ai.provider import LLMClient, load_llm_config
 from rpgv.ai.scripter import script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
+from rpgv.cloud.kaggle_ctl import (
+    cleanup_kaggle_resources,
+    detect_kaggle_cli,
+    get_kaggle_job_status,
+    pull_kaggle_results,
+    submit_kaggle_shard,
+)
 from rpgv.cloud.tts_client import IrodoriTTSClient, run_batch_synthesis, run_cast_generation
 from rpgv.config import (
     TEMPLATES_DIR,
@@ -495,9 +502,15 @@ def cloud_control(
     reuse: bool = False,
     use_drive: bool = False,
     session: str = "rpgvoice-gpu",
+    slug: str = "",
+    shard_size: int = 4000,
+    order: str = "desc",
+    cleanup_remote: bool = False,
 ) -> str:
-    """Manage Google Colab GPU Irodori-TTS-Server sessions (status | start | stop).
-    Follow `rpgmaker-voice` skill invariants: ALWAYS stop GPU billing immediately when done.
+    """Manage Google Colab GPU sessions and free Kaggle Dual-T4 (T4x2) batch workers.
+
+    Colab actions: `status` | `start` | `stop` (ALWAYS stop Colab GPU billing immediately when done).
+    Kaggle T4x2 actions: `kaggle_detect` | `kaggle_status` | `kaggle_submit` | `kaggle_pull` | `kaggle_cleanup`.
     """
     act = action.strip().lower()
     if act == "status":
@@ -518,7 +531,34 @@ def cloud_control(
     if act == "stop":
         stop_gpu_server(session=session or None)
         return _dump({"ok": True, "stopped": True})
-    return _dump({"error": f"Unknown action '{action}'. Expected status|start|stop."})
+    if act == "kaggle_detect":
+        return _dump({"ok": True, "kaggle": detect_kaggle_cli()})
+    if act in ("kaggle_status", "kaggle_submit", "kaggle_pull", "kaggle_cleanup"):
+        if not slug.strip():
+            return _dump({"error": f"slug is required for {act}"})
+        ws, _, db = _open(slug.strip())
+        try:
+            if act == "kaggle_status":
+                return _dump({"ok": True, "cli": detect_kaggle_cli(), "job": get_kaggle_job_status(ws, db=db)})
+            if act == "kaggle_submit":
+                res = submit_kaggle_shard(
+                    db,
+                    ws,
+                    slug=slug.strip(),
+                    shard_size=shard_size,
+                    order="asc" if order == "asc" else "desc",
+                )
+                return _dump({"ok": True, **res})
+            if act == "kaggle_pull":
+                res = pull_kaggle_results(db, ws, cleanup_remote=cleanup_remote)
+                return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+            res = cleanup_kaggle_resources(ws, db=db, delete_dataset=True, delete_kernel=True, release_leases=True)
+            return _dump({"ok": True, **res})
+        finally:
+            db.close()
+    return _dump({
+        "error": f"Unknown action '{action}'. Expected status|start|stop|kaggle_detect|kaggle_status|kaggle_submit|kaggle_pull|kaggle_cleanup."
+    })
 
 
 @mcp.tool()

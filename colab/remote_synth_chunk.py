@@ -65,6 +65,39 @@ _RE_DURATION = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _RE_INLINE_TAGS = re.compile(r"<[^>]+>|\[[^\]]+\]")
 
 
+def _effective_char_len(tts_text: str) -> int:
+    plain = _RE_INLINE_TAGS.sub("", tts_text or "").strip()
+    return len(re.sub(r"\s+", "", plain))
+
+
+def _compute_max_seconds(tts_text: str) -> float:
+    """Generous per-line safety ceiling (~2.5x normal Japanese speech rate) that never clips
+    dramatic/slow acting while preventing rare 30s+ silence hallucinations from dragging batch P99.
+    Verified absent from Irodori-TTS `batch_compatibility_key` (zero batch splitting)."""
+    char_len = max(1, _effective_char_len(tts_text))
+    return round(min(28.0, max(6.0, char_len * 0.50 + 4.0)), 2)
+
+
+def _sort_items_for_batching(items: list[dict[str, Any]], bucket_chars: int = 6) -> list[dict[str, Any]]:
+    """Length-bucketed LPT (Longest-Processing-Time first) + speaker-clustered ordering.
+
+    Packing requests with near-identical spoken character lengths into the same dynamic batch
+    eliminates short+long padding waste while keeping speakers clustered inside each bucket
+    and preventing a single long line from straggling at the tail of the chunk.
+    """
+    bw = max(1, int(bucket_chars))
+    indexed = list(enumerate(items))
+    indexed.sort(
+        key=lambda pair: (
+            -(_effective_char_len(str(pair[1].get("tts_text") or "")) // bw),
+            str(pair[1].get("voice") or pair[1].get("speaker_id") or ""),
+            -_effective_char_len(str(pair[1].get("tts_text") or "")),
+            pair[0],
+        )
+    )
+    return [it for _, it in indexed]
+
+
 def _check_audio_quality(tts_text: str, duration_ms: int, max_volume_db: float) -> str | None:
     if duration_ms < 150:
         return "duration_too_short"
@@ -295,7 +328,7 @@ def _encode_wav_bytes_to_ogg(
 
 
 def _discover_tts_ports(cfg: dict[str, Any]) -> list[int]:
-    raw_ports = cfg.get("tts_ports")
+    raw_ports = cfg.get("tts_ports") or cfg.get("ports")
     if isinstance(raw_ports, list) and raw_ports:
         ports = [int(p) for p in raw_ports if int(p) > 0]
         if ports:
@@ -477,6 +510,7 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
         audio_quality = "balanced"
     micro_part_lines: int = int(cfg.get("micro_part_lines", 120 if job_id != "oneshot" else 0))
     use_streaming = (job_id != "oneshot") and (micro_part_lines > 0)
+    use_dynamic_max_sec: bool = bool(cfg.get("dynamic_max_seconds", True))
     items: list[dict[str, Any]] = cfg["items"]
 
     t0 = time.monotonic()
@@ -491,7 +525,8 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
     http_pool = _PortKeepAliveClient(active_ports, api_key)
 
     state_lock = threading.Lock()
-    prog = {"done": 0, "ok": 0, "fail": 0, "inflight": len(items)}
+    prog = {"done": 0, "ok": 0, "fail": 0, "inflight": len(items), "retries": 0}
+    http_latencies_ms: list[float] = []
     all_results: list[dict[str, Any]] = []
     micro_buf: list[dict[str, Any]] = []
     ready_micros: list[str] = []
@@ -563,7 +598,9 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
     work_q: queue.Queue[tuple[dict[str, Any], int] | None] = queue.Queue()
     post_q: queue.Queue[tuple[dict[str, Any], int, bytes] | None] = queue.Queue(maxsize=max(16, concurrency * 2))
 
-    for it in items:
+    # H1: Length-bucketed LPT + speaker-clustered scheduling minimizes dynamic-batch padding waste
+    ordered_items = _sort_items_for_batching(items) if bool(cfg.get("length_bucket_sort", True)) else items
+    for it in ordered_items:
         work_q.put((it, 0))
 
     def _record_final_result(res_dict: dict[str, Any]) -> None:
@@ -618,6 +655,8 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
             relpath = f"{sid}/{dk}.ogg"
 
             irodori: dict[str, Any] = {"seed": random.randint(1000, 9_999_999)}
+            if use_dynamic_max_sec:
+                irodori["max_seconds"] = _compute_max_seconds(tts_text)
             if style_caption:
                 irodori["style_caption"] = style_caption
             if voice == "none" and voice_caption:
@@ -633,10 +672,13 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
                 ensure_ascii=False,
             ).encode("utf-8")
 
+            t_req = time.monotonic()
             try:
                 wav_bytes = http_pool.post_speech(payload)
             except Exception as exc:
                 if attempt < max_retries:
+                    with state_lock:
+                        prog["retries"] += 1
                     time.sleep(0.25 * (attempt + 1))
                     work_q.put((it, attempt + 1))
                 else:
@@ -645,9 +687,14 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
                         "error": f"http:{type(exc).__name__}",
                     })
                 continue
+            lat_ms = (time.monotonic() - t_req) * 1000.0
+            with state_lock:
+                http_latencies_ms.append(lat_ms)
 
             if not wav_bytes or len(wav_bytes) < 256:
                 if attempt < max_retries:
+                    with state_lock:
+                        prog["retries"] += 1
                     work_q.put((it, attempt + 1))
                 else:
                     _record_final_result({
@@ -676,6 +723,8 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
             except Exception as exc:
                 out_ogg.unlink(missing_ok=True)
                 if attempt < max_retries:
+                    with state_lock:
+                        prog["retries"] += 1
                     work_q.put((it, attempt + 1))
                 else:
                     _record_final_result({
@@ -692,6 +741,8 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
             else:
                 out_ogg.unlink(missing_ok=True)
                 if attempt < max_retries:
+                    with state_lock:
+                        prog["retries"] += 1
                     work_q.put((it, attempt + 1))
                 else:
                     _record_final_result({
@@ -759,14 +810,26 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
     elapsed = max(0.1, time.monotonic() - t0)
     _write_progress(len(all_results), ok_cnt, fail_cnt, elapsed, list(ready_micros))
 
+    http_latencies_ms.sort()
+
+    def _pct_ms(p: float) -> float:
+        if not http_latencies_ms:
+            return 0.0
+        idx = int(round((len(http_latencies_ms) - 1) * p))
+        return round(http_latencies_ms[max(0, min(len(http_latencies_ms) - 1, idx))], 1)
+
     summary = {
         "total": len(all_results),
         "ok": ok_cnt,
         "fail": fail_cnt,
+        "retries": prog["retries"],
         "voices_added": reg_added,
         "total_audio_ms": total_ms,
         "elapsed_s": round(elapsed, 2),
         "rate": round(len(all_results) / elapsed, 2),
+        "http_p50_ms": _pct_ms(0.50),
+        "http_p95_ms": _pct_ms(0.95),
+        "http_p99_ms": _pct_ms(0.99),
         "tar_kb": int(total_tar_bytes // 1024),
         "ports": active_ports,
         "audio_quality": audio_quality,

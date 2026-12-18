@@ -16,7 +16,15 @@ import {
 import { useEffect, useState } from "react";
 import { api, mediaUrl } from "../api";
 import { AudioPlayer } from "../components/AudioPlayer";
-import type { CloudStatus, DialogueLine, JobRecord, LocalGpuHardware, Speaker, WorkspaceOverview } from "../types";
+import type {
+  CloudStatus,
+  DialogueLine,
+  JobRecord,
+  KaggleStatusResponse,
+  LocalGpuHardware,
+  Speaker,
+  WorkspaceOverview,
+} from "../types";
 
 interface SynthInjectViewProps {
   slug: string;
@@ -51,6 +59,11 @@ export function SynthInjectView({
   const [localStyleLabel, setLocalStyleLabel] = useState("本地内置小模型");
   const [extUrl, setExtUrl] = useState("http://127.0.0.1:8088");
   const [extKey, setExtKey] = useState("");
+
+  // Kaggle T4x2 free cloud worker state
+  const [kaggleStatus, setKaggleStatus] = useState<KaggleStatusResponse | null>(null);
+  const [kaggleShardSize, setKaggleShardSize] = useState(4000);
+  const [kaggleOrder, setKaggleOrder] = useState<"asc" | "desc">("desc");
 
   // Protagonist mute config for Stage 5C injection
   const [protagonistId, setProtagonistId] = useState<string>(
@@ -110,6 +123,17 @@ export function SynthInjectView({
       .then((res) => setLocalStyleLabel(res.engine_label || "本地内置小模型"))
       .catch(() => {});
   }, []);
+
+  const refreshKaggleStatus = () => {
+    api
+      .getKaggleStatus(slug)
+      .then((res) => setKaggleStatus(res))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshKaggleStatus();
+  }, [slug, dataRev]);
 
   const markReadyFromJp = async () => {
     setBusy("ready");
@@ -186,6 +210,41 @@ export function SynthInjectView({
       const res = await api.connectLocalTts({ url: extUrl, api_key: extKey, mode: "synth" });
       setMsg({ ok: true, text: `已连接本地/自建 TTS 服务：${res.state?.url || extUrl}` });
       onRefresh();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const runKaggleAction = async (kind: "submit" | "synth" | "pull" | "cleanup") => {
+    setBusy(`kaggle_${kind}`);
+    setMsg(null);
+    try {
+      if (kind === "submit") {
+        const res = await api.submitKaggleShard(slug, {
+          shard_size: kaggleShardSize,
+          order: kaggleOrder,
+          audio_quality: "balanced",
+        });
+        onJobStarted(res.job);
+      } else if (kind === "synth") {
+        const res = await api.runKaggleSynth(slug, {
+          shard_size: kaggleShardSize,
+          loop_all: false,
+          order: kaggleOrder,
+          audio_quality: "balanced",
+        });
+        onJobStarted(res.job);
+      } else if (kind === "pull") {
+        const res = await api.pullKaggleResults(slug, false);
+        onJobStarted(res.job);
+      } else {
+        const res = await api.cleanupKaggle(slug, false);
+        setMsg({ ok: true, text: `已释放 Kaggle 分片租约：${JSON.stringify(res)}` });
+        onRefresh();
+        refreshKaggleStatus();
+      }
     } catch (err) {
       setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -505,6 +564,120 @@ export function SynthInjectView({
             >
               <Ban className="h-3.5 w-3.5" /> 中止合成（保留断点）
             </button>
+          )}
+        </div>
+
+        {/* Kaggle T4x2 Free Cloud Worker (30h/week, parallel-safe with Colab / Local via SQLite leases) */}
+        <div className="space-y-2.5 rounded-lg border border-cyan-500/25 bg-cyan-950/15 p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-cyan-200">
+                  Kaggle 免费双卡 T4×2 算力节点（每周 30h 免费 · 可与 Colab / 本地 GPU 并行无重复）
+                </span>
+                {kaggleStatus?.cli.ready ? (
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                    CLI 已认证：{kaggleStatus.cli.username}
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">
+                    {kaggleStatus?.cli.available ? "Kaggle CLI 未登录" : "未检测到 kaggle CLI"}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-zinc-400">
+                自动租用 SQLite 非重叠分片（默认逆序 <code className="text-cyan-300">desc</code> 与 Colab <code className="text-zinc-200">asc</code> 互补），
+                在 Kaggle 双 T4 上以原生 <code className="text-cyan-300">FP16/FP16</code> 全速离网运行，笔记本合盖也不中断。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={refreshKaggleStatus}
+              className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+            >
+              <RotateCcw className="h-3 w-3" /> 刷新状态
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              分片句数
+              <input
+                type="number"
+                min={50}
+                max={50000}
+                step={500}
+                value={kaggleShardSize}
+                onChange={(e) => setKaggleShardSize(Math.max(50, Number(e.target.value) || 4000))}
+                className="w-20 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-center font-mono text-zinc-100"
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              顺序
+              <select
+                value={kaggleOrder}
+                onChange={(e) => setKaggleOrder(e.target.value as "asc" | "desc")}
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-zinc-100"
+              >
+                <option value="desc">desc (推荐·与Colab反向)</option>
+                <option value="asc">asc (正序)</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={busy !== "" || !kaggleStatus?.cli.ready || overview.estimate.unique_pending_synth === 0}
+              onClick={() => void runKaggleAction("submit")}
+              className="flex items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
+              title="上传私密分片并异步启动 Kaggle T4×2 Kernel，随后可同时开 Colab 一起跑"
+            >
+              <Zap className="h-3.5 w-3.5" /> 异步提交分片
+            </button>
+            <button
+              type="button"
+              disabled={busy !== "" || !kaggleStatus?.cli.ready || overview.estimate.unique_pending_synth === 0}
+              onClick={() => void runKaggleAction("synth")}
+              className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-40"
+              title="提交 → 自动轮询状态 → 完成后自动下载 Ogg 并写入数据库"
+            >
+              <Play className="h-3.5 w-3.5" /> 自动提交并拉取
+            </button>
+            <button
+              type="button"
+              disabled={busy !== "" || !kaggleStatus?.cli.ready || !kaggleStatus?.job?.state?.kernel_ref}
+              onClick={() => void runKaggleAction("pull")}
+              className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+            >
+              <Download className="h-3.5 w-3.5" /> 拉取产物导入
+            </button>
+            {(kaggleStatus?.job?.active_leases?.length || 0) > 0 && (
+              <button
+                type="button"
+                disabled={busy !== ""}
+                onClick={() => void runKaggleAction("cleanup")}
+                className="flex items-center gap-1 rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+              >
+                释放租约
+              </button>
+            )}
+          </div>
+
+          {kaggleStatus?.job?.state?.kernel_ref && (
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
+              <span>
+                Kernel：<code className="text-zinc-200">{kaggleStatus.job.state.kernel_ref}</code>
+              </span>
+              <span>
+                远端状态：<strong className="uppercase text-cyan-300">{kaggleStatus.job.remote_status}</strong>
+              </span>
+              {kaggleStatus.job.state.shard_size ? (
+                <span>分片规模：{kaggleStatus.job.state.shard_size.toLocaleString()} 句</span>
+              ) : null}
+              {(kaggleStatus.job.active_leases || []).map((l) => (
+                <span key={l.worker_id} className="rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                  租约 {l.worker_id}: {l.leased_count} 句
+                </span>
+              ))}
+            </div>
           )}
         </div>
 

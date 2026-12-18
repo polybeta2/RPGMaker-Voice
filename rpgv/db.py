@@ -99,6 +99,16 @@ CREATE TABLE IF NOT EXISTS runs (
     total_audio_ms INTEGER NOT NULL DEFAULT 0,
     notes          TEXT
 );
+
+CREATE TABLE IF NOT EXISTS synth_leases (
+    dedup_key      TEXT PRIMARY KEY,
+    worker_id      TEXT NOT NULL,
+    claimed_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_synth_leases_worker ON synth_leases(worker_id);
+CREATE INDEX IF NOT EXISTS idx_synth_leases_expires ON synth_leases(expires_at);
 """
 
 _SPEAKER_MIGRATIONS: list[tuple[str, str]] = [
@@ -894,6 +904,8 @@ class ProjectDB:
         tier_filter: str | None = None,
         scene_filter: str = "all",
         require_locked_voice: bool = False,
+        exclude_leased_for: str | None = None,
+        skip_other_leases: bool = True,
     ) -> list[dict[str, Any]]:
         clauses = [
             "l.status IN ('prepared', 'failed')",
@@ -903,6 +915,18 @@ class ProjectDB:
             "(s.enabled IS NULL OR s.enabled = 1)",
         ]
         params: list[Any] = []
+        if skip_other_leases:
+            if exclude_leased_for:
+                clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM synth_leases sl "
+                    "WHERE sl.dedup_key = l.dedup_key AND sl.worker_id != ? AND sl.expires_at > datetime('now'))"
+                )
+                params.append(exclude_leased_for)
+            else:
+                clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM synth_leases sl "
+                    "WHERE sl.dedup_key = l.dedup_key AND sl.expires_at > datetime('now'))"
+                )
         if speaker_filter:
             clauses.append("l.speaker_id = ?")
             params.append(speaker_filter)
@@ -969,6 +993,98 @@ class ProjectDB:
         """
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
 
+    def prune_expired_leases(self) -> int:
+        cur = self.conn.execute("DELETE FROM synth_leases WHERE expires_at <= datetime('now')")
+        self.conn.commit()
+        return cur.rowcount
+
+    def claim_synth_leases(
+        self,
+        dedup_keys: Iterable[str],
+        worker_id: str,
+        *,
+        ttl_minutes: int = 720,
+    ) -> list[str]:
+        """Atomically lease unleased dedup_keys for a multi-worker synthesis shard (e.g. Kaggle + Colab).
+
+        Returns the subset of `dedup_keys` successfully leased to `worker_id` (excluding keys actively
+        leased by another worker). Safe under concurrent WAL writers.
+        """
+        keys = [str(k) for k in dedup_keys if k]
+        if not keys:
+            return []
+        ttl = max(5, int(ttl_minutes))
+        claimed: list[str] = []
+        with self.conn:
+            self.conn.execute("DELETE FROM synth_leases WHERE expires_at <= datetime('now')")
+            for dk in keys:
+                row = self.conn.execute(
+                    "SELECT worker_id FROM synth_leases WHERE dedup_key = ?",
+                    (dk,),
+                ).fetchone()
+                if row is not None and row["worker_id"] != worker_id:
+                    continue
+                self.conn.execute(
+                    """
+                    INSERT INTO synth_leases (dedup_key, worker_id, claimed_at, expires_at)
+                    VALUES (?, ?, datetime('now'), datetime('now', ?))
+                    ON CONFLICT(dedup_key) DO UPDATE SET
+                        worker_id = excluded.worker_id,
+                        claimed_at = excluded.claimed_at,
+                        expires_at = excluded.expires_at
+                    """,
+                    (dk, worker_id, f"+{ttl} minutes"),
+                )
+                claimed.append(dk)
+        return claimed
+
+    def release_synth_leases(
+        self,
+        worker_id: str | None = None,
+        dedup_keys: Iterable[str] | None = None,
+    ) -> int:
+        """Release active leases for a specific worker, specific keys, or all workers."""
+        with self.conn:
+            if dedup_keys is not None:
+                keys = [str(k) for k in dedup_keys if k]
+                if not keys:
+                    return 0
+                removed = 0
+                for off in range(0, len(keys), 500):
+                    chunk = keys[off : off + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    if worker_id:
+                        cur = self.conn.execute(
+                            f"DELETE FROM synth_leases WHERE worker_id = ? AND dedup_key IN ({ph})",
+                            [worker_id, *chunk],
+                        )
+                    else:
+                        cur = self.conn.execute(
+                            f"DELETE FROM synth_leases WHERE dedup_key IN ({ph})",
+                            chunk,
+                        )
+                    removed += cur.rowcount
+                return removed
+            if worker_id:
+                cur = self.conn.execute("DELETE FROM synth_leases WHERE worker_id = ?", (worker_id,))
+                return cur.rowcount
+            cur = self.conn.execute("DELETE FROM synth_leases")
+            return cur.rowcount
+
+    def get_active_synth_leases(self) -> list[dict[str, Any]]:
+        """Summarize active (non-expired) synthesis shard leases by worker_id."""
+        rows = self.conn.execute(
+            """
+            SELECT worker_id, COUNT(*) AS leased_count,
+                   MIN(claimed_at) AS claimed_at, MAX(expires_at) AS expires_at
+            FROM synth_leases
+            WHERE expires_at > datetime('now')
+            GROUP BY worker_id
+            ORDER BY claimed_at ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def mark_dedup_done(
         self,
         dedup_key: str,
@@ -989,6 +1105,7 @@ class ProjectDB:
             """,
             (audio_relpath, duration_ms, model_used, dedup_key),
         )
+        self.conn.execute("DELETE FROM synth_leases WHERE dedup_key = ?", (dedup_key,))
         self.conn.commit()
         return cur.rowcount
 

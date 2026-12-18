@@ -19,7 +19,7 @@ from typing import Any, Callable, Literal
 
 import httpx
 
-from rpgv.config import DEFAULT_CLOUD_STATE_PATH, ROOT_DIR, TOOLS_DIR, CloudState
+from rpgv.config import COLAB_DIR, DEFAULT_CLOUD_STATE_PATH, ROOT_DIR, TOOLS_DIR, CloudState
 
 DEFAULT_LOCAL_SERVER_DIR = TOOLS_DIR / "Irodori-TTS-Server"
 LOCAL_TTS_PID_PATH = ROOT_DIR / ".local_tts.pid"
@@ -357,24 +357,41 @@ def start_local_tts_server(
         ckpt_label = hf_ckpt
 
     env["IRODORI_CODEC_REPO"] = codec_path.strip() or "Aratako/Semantic-DACVAE-Japanese-32dim"
-    env["IRODORI_MODEL_PRECISION"] = precision or "bf16"
+    # Auto-enable fp16 DiT on Turing (sm_75: T4 / RTX 20xx / GTX 16xx) where bf16 lacks hardware Tensor Cores
+    gpu_upper = gpu_name.upper()
+    is_turing = any(tok in gpu_upper for tok in ("T4", "RTX 20", "GTX 16", "QUADRO RTX", "TITAN RTX"))
+    req_prec = (precision or "").strip().lower()
+    use_model_fp16 = (req_prec == "fp16") or (mode == "synth" and is_turing and req_prec in ("", "bf16", "auto"))
+    patch_script = COLAB_DIR / "fast_runtime_patch.py"
+    use_patch = patch_script.exists()
+    env["IRODORI_MODEL_PRECISION"] = "fp32" if (use_model_fp16 and use_patch) else (req_prec if req_prec in ("fp32", "bf16") else "bf16")
+    env["IRODORI_MODEL_FP16"] = "1" if (use_model_fp16 and use_patch) else "0"
     env["IRODORI_CODEC_PRECISION"] = "fp32"
+    env["IRODORI_CODEC_FP16"] = "1" if (mode == "synth" and use_patch) else "0"
+    env["IRODORI_FAST_RUNTIME"] = "1" if use_patch else "0"
+    env["IRODORI_FAST_BATCH_DP"] = "1"
+    env["IRODORI_FAST_REUSE_COND"] = "1"
+    env["IRODORI_FAST_BATCH_DECODE"] = "0"
+    env["IRODORI_REF_PAD_BUCKET"] = "128"
+    env["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "1"
+    env["NVIDIA_TF32_OVERRIDE"] = "1"
+    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     env["IRODORI_PRELOAD"] = "true"
     env["IRODORI_VOICES_DIR"] = str(voices_dir)
     env["IRODORI_ALLOW_NO_REF_VOICE"] = "true"
     env["IRODORI_MAX_BATCH_SIZE"] = str(max(1, eff_batch))
-    env["IRODORI_BATCH_WAIT_MS"] = "80"
-    env["IRODORI_EMPTY_CACHE_INTERVAL"] = "50"
+    env["IRODORI_BATCH_WAIT_MS"] = "25"
+    env["IRODORI_EMPTY_CACHE_INTERVAL"] = "400"
     env["IRODORI_MAX_CONCURRENT_SYNTHESIS"] = "1"
     env["IRODORI_DEFAULT_RESPONSE_FORMAT"] = "flac"
 
+    entry_args = [str(patch_script)] if use_patch else ["-m", "irodori_openai_tts"]
     cmd = [
         uv_bin,
         "run",
         "--no-sync",
         "python",
-        "-m",
-        "irodori_openai_tts",
+        *entry_args,
         "--host",
         host,
         "--port",

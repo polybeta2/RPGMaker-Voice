@@ -83,6 +83,15 @@ def main() -> None:
     num_instances = max(1, min(4, int(cfg.get("num_instances", 1)))) if (mode == "synth" and skip_tunnel) else 1
     batch_wait_ms = max(10, min(200, int(cfg.get("batch_wait_ms", 50))))
     empty_cache_interval = max(50, int(cfg.get("empty_cache_interval", 200)))
+    fast_runtime = bool(cfg.get("fast_runtime", True))
+    default_codec_prec = "fp16" if (mode == "synth" and fast_runtime) else "fp32"
+    codec_precision = str(cfg.get("codec_precision") or default_codec_prec).strip().lower()
+    if codec_precision not in ("fp32", "bf16", "fp16"):
+        codec_precision = default_codec_prec
+    decode_batch_size = max(1, int(cfg.get("decode_batch_size", 8)))
+    torch_compile = bool(cfg.get("torch_compile", False))
+    torch_compile_mode = str(cfg.get("torch_compile_mode") or "default").strip() or "default"
+    default_num_steps = cfg.get("default_num_steps")
     hf_token = str(cfg.get("hf_token") or os.environ.get("HF_TOKEN") or "").strip()
     folder_name, hf_checkpoint = MODE_MAP.get(mode, MODE_MAP["synth"])
     api_key = secrets.token_hex(24)
@@ -93,7 +102,17 @@ def main() -> None:
     # Stop previous TTS server cleanly before switching mode/checkpoint,
     # but keep any healthy existing cloudflared quick tunnel alive to avoid trycloudflare 429 rate limits.
     subprocess.run(["pkill", "-f", "irodori_openai_tts"], check=False)
-    time.sleep(1.5)
+    subprocess.run(["pkill", "-f", "fast_runtime_patch.py"], check=False)
+    for _ in range(12):
+        r1 = subprocess.run(["pgrep", "-f", "irodori_openai_tts"], capture_output=True)
+        r2 = subprocess.run(["pgrep", "-f", "fast_runtime_patch.py"], capture_output=True)
+        if r1.returncode != 0 and r2.returncode != 0:
+            break
+        time.sleep(0.5)
+    else:
+        subprocess.run(["pkill", "-9", "-f", "irodori_openai_tts"], check=False)
+        subprocess.run(["pkill", "-9", "-f", "fast_runtime_patch.py"], check=False)
+        time.sleep(1.0)
 
     # Stage models from Drive concrete folder if mounted; otherwise Irodori-TTS-Server downloads to local NVMe fast
     staged_model = stage_model_to_nvme(folder_name)
@@ -119,8 +138,15 @@ def main() -> None:
     else:
         env["IRODORI_CODEC_REPO"] = "Aratako/Semantic-DACVAE-Japanese-32dim"
 
-    env["IRODORI_MODEL_PRECISION"] = "bf16"
-    env["IRODORI_CODEC_PRECISION"] = "fp32"
+    env["IRODORI_MODEL_PRECISION"] = "fp32" if (bool(cfg.get("model_fp16", False)) and fast_runtime) else "bf16"
+    env["IRODORI_MODEL_FP16"] = "1" if (bool(cfg.get("model_fp16", False)) and fast_runtime) else "0"
+    if codec_precision == "fp16" and fast_runtime:
+        # Upstream Irodori-TTS only accepts fp32/bf16 in RuntimeKey; fast_runtime_patch casts DACVAE to float16
+        env["IRODORI_CODEC_PRECISION"] = "fp32"
+        env["IRODORI_CODEC_FP16"] = "1"
+    else:
+        env["IRODORI_CODEC_PRECISION"] = "bf16" if codec_precision == "bf16" else "fp32"
+        env["IRODORI_CODEC_FP16"] = "0"
     env["IRODORI_PRELOAD"] = "true"
     env["IRODORI_VOICES_DIR"] = str(VOICES_DIR)
     env["IRODORI_ALLOW_NO_REF_VOICE"] = "true"
@@ -129,11 +155,26 @@ def main() -> None:
     env["IRODORI_EMPTY_CACHE_INTERVAL"] = str(empty_cache_interval)
     env["IRODORI_MAX_CONCURRENT_SYNTHESIS"] = "1"
     env["IRODORI_DEFAULT_RESPONSE_FORMAT"] = "flac"
-    # Unlock TensorCore TF32 on Ampere/Hopper/Blackwell (A100/G4) & avoid multi-instance VRAM fragmentation
+    env["IRODORI_FAST_RUNTIME"] = "1" if fast_runtime else "0"
+    env["IRODORI_DECODE_BATCH_SIZE"] = str(decode_batch_size)
+    env["IRODORI_TORCH_COMPILE"] = "1" if torch_compile else "0"
+    env["IRODORI_TORCH_COMPILE_MODE"] = torch_compile_mode
+    if "fast_batch_dp" in cfg:
+        env["IRODORI_FAST_BATCH_DP"] = "1" if cfg["fast_batch_dp"] else "0"
+    if "fast_reuse_cond" in cfg:
+        env["IRODORI_FAST_REUSE_COND"] = "1" if cfg["fast_reuse_cond"] else "0"
+    if "fast_batch_decode" in cfg:
+        env["IRODORI_FAST_BATCH_DECODE"] = "1" if cfg["fast_batch_decode"] else "0"
+    if "ref_pad_bucket" in cfg:
+        env["IRODORI_REF_PAD_BUCKET"] = str(int(cfg["ref_pad_bucket"]))
+    # Unlock TensorCore TF32 on Ampere/Ada/Hopper/Blackwell (L4/A100/G4) & avoid multi-instance VRAM fragmentation
     env["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "1"
     env["NVIDIA_TF32_OVERRIDE"] = "1"
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-    env.pop("IRODORI_DEFAULT_NUM_STEPS", None)  # Use model default (RF: 40, MF: 4)
+    if default_num_steps is not None and int(default_num_steps) > 0:
+        env["IRODORI_DEFAULT_NUM_STEPS"] = str(int(default_num_steps))
+    else:
+        env.pop("IRODORI_DEFAULT_NUM_STEPS", None)  # Use model default (RF: 40, MF: 4)
 
     uv_bin = shutil.which("uv") or "uv"
     # Print actual GPU hardware & VRAM so A100-80GB vs A100-40GB vs G4 is immediately visible in logs
@@ -152,20 +193,27 @@ def main() -> None:
     ckpt_desc = env.get("IRODORI_CHECKPOINT") or env.get("IRODORI_HF_CHECKPOINT")
     ports = [PORT + i for i in range(num_instances)]
 
+    patch_script = WORK_DIR / "fast_runtime_patch.py"
+    use_patch = fast_runtime and patch_script.exists()
+
     def _spawn_instance(port: int, idx: int) -> tuple[subprocess.Popen, Path]:
         inst_env = env.copy()
         inst_env["IRODORI_PORT"] = str(port)
         # Share the primary log path for port 8088 (warm-adopt checks server.log), suffix extra instances
         log_path = SERVER_LOG if idx == 0 else (WORK_DIR / f"server_{port}.log")
         log_f = log_path.open("wb")
+        entry_args = (
+            [str(patch_script)]
+            if use_patch
+            else ["-m", "irodori_openai_tts"]
+        )
         proc = subprocess.Popen(
             [
                 uv_bin,
                 "run",
                 "--no-sync",
                 "python",
-                "-m",
-                "irodori_openai_tts",
+                *entry_args,
                 "--host",
                 "127.0.0.1",
                 "--port",

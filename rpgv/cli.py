@@ -29,6 +29,14 @@ from rpgv.cloud.colab_ctl import (
     stop_single_session,
 )
 from rpgv.cloud.gpu_sniper import parse_gpu_chain, run_gpu_sniper
+from rpgv.cloud.kaggle_ctl import (
+    cleanup_kaggle_resources,
+    detect_kaggle_cli,
+    get_kaggle_job_status,
+    pull_kaggle_results,
+    run_kaggle_synthesis,
+    submit_kaggle_shard,
+)
 from rpgv.cloud.local_tts import (
     connect_external_tts,
     detect_local_gpu,
@@ -1544,6 +1552,196 @@ def cmd_analyze(
 
         res = asyncio.run(_go())
         click.echo(f"[ok] AI character analysis complete: {json.dumps(res, ensure_ascii=False)}")
+    finally:
+        db.close()
+
+
+@main.group("kaggle")
+def grp_kaggle() -> None:
+    """Free Kaggle Dual-T4 (T4x2, 30h/week) batch synthesis & multi-worker shard coordination."""
+
+
+@grp_kaggle.command("status")
+@click.argument("slug", default="", required=False)
+@click.option("--kernel", default="", help="Optional explicit Kaggle kernel ref (<owner>/<slug>).")
+def cmd_kaggle_status(slug: str, kernel: str) -> None:
+    """Inspect local Kaggle CLI auth, remote T4x2 kernel status, and active SQLite shard leases."""
+    cli_info = detect_kaggle_cli()
+    out: dict[str, object] = {"cli": cli_info}
+    if slug.strip():
+        ws, _, db = _load_ws(slug.strip())
+        try:
+            out["job"] = get_kaggle_job_status(ws, kernel_ref=kernel, db=db)
+        finally:
+            db.close()
+    click.echo(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+@grp_kaggle.command("submit")
+@click.argument("slug")
+@click.option("--shard-size", default=4000, show_default=True, type=int, help="Lines to lease for this Kaggle T4x2 shard (0 = all remaining).")
+@click.option("--order", type=click.Choice(["asc", "desc"]), default="desc", show_default=True, help="Queue traversal direction ('desc' pairs cleanly with Colab 'asc').")
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--speaker", default="", help="Optional speaker_id filter.")
+@click.option("--audio-quality", type=click.Choice(["balanced", "high"]), default="balanced", show_default=True)
+@click.option("--instances-per-gpu", default=0, show_default=True, type=int, help="Server instances per T4 GPU (0 = auto profile).")
+@click.option("--max-batch", default=0, show_default=True, type=int, help="Dynamic batch size per server (0 = auto profile).")
+@click.option("--concurrency", default=0, show_default=True, type=int, help="Total loopback concurrency across both T4s (0 = auto profile).")
+@click.option("--ffmpeg-workers", default=0, show_default=True, type=int, help="Parallel ffmpeg workers on Kaggle CPU (0 = auto profile).")
+@click.option("--require-locked-voice/--allow-unlocked", default=True, show_default=True)
+def cmd_kaggle_submit(
+    slug: str,
+    shard_size: int,
+    order: str,
+    tier: str,
+    scene_filter: str,
+    speaker: str,
+    audio_quality: str,
+    instances_per_gpu: int,
+    max_batch: int,
+    concurrency: int,
+    ffmpeg_workers: int,
+    require_locked_voice: bool,
+) -> None:
+    """Async fire-and-forget: lease a shard in SQLite, upload private dataset, and launch Kaggle T4x2 kernel."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = submit_kaggle_shard(
+            db,
+            ws,
+            slug=slug,
+            shard_size=shard_size,
+            order=order,  # type: ignore[arg-type]
+            tier_filter=tier,
+            scene_filter=scene_filter,
+            speaker_filter=speaker or None,
+            require_locked_voice=require_locked_voice,
+            audio_quality=audio_quality,  # type: ignore[arg-type]
+            instances_per_gpu=instances_per_gpu,
+            max_batch=max_batch,
+            concurrency=concurrency,
+            ffmpeg_workers=ffmpeg_workers,
+            log_fn=click.echo,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("pull")
+@click.argument("slug")
+@click.option("--kernel", default="", help="Optional explicit Kaggle kernel ref (<owner>/<slug>).")
+@click.option("--cleanup", is_flag=True, help="Delete temporary private Kaggle dataset & kernel after importing.")
+def cmd_kaggle_pull(slug: str, kernel: str, cleanup: bool) -> None:
+    """Download completed Ogg archives from Kaggle T4x2 kernel, import into workspace & SQLite, and release leases."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = pull_kaggle_results(
+            db,
+            ws,
+            kernel_ref=kernel,
+            cleanup_remote=cleanup,
+            log_fn=click.echo,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("synth")
+@click.argument("slug")
+@click.option("--shard-size", default=4000, show_default=True, type=int, help="Lines per Kaggle T4x2 kernel run.")
+@click.option("--max-shards", default=1, show_default=True, type=int, help="Max shards to run sequentially (ignored if --loop-all).")
+@click.option("--loop-all", is_flag=True, help="Keep submitting & importing shards until 0 unleased lines remain.")
+@click.option("--order", type=click.Choice(["asc", "desc"]), default="desc", show_default=True)
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--speaker", default="", help="Optional speaker_id filter.")
+@click.option("--audio-quality", type=click.Choice(["balanced", "high"]), default="balanced", show_default=True)
+@click.option("--instances-per-gpu", default=0, show_default=True, type=int)
+@click.option("--max-batch", default=0, show_default=True, type=int)
+@click.option("--concurrency", default=0, show_default=True, type=int)
+@click.option("--ffmpeg-workers", default=0, show_default=True, type=int)
+@click.option("--poll-interval", default=15, show_default=True, type=int, help="Seconds between Kaggle status polls.")
+@click.option("--cleanup", is_flag=True, help="Delete temporary private Kaggle dataset & kernel after finishing.")
+@click.option("--require-locked-voice/--allow-unlocked", default=True, show_default=True)
+def cmd_kaggle_synth(
+    slug: str,
+    shard_size: int,
+    max_shards: int,
+    loop_all: bool,
+    order: str,
+    tier: str,
+    scene_filter: str,
+    speaker: str,
+    audio_quality: str,
+    instances_per_gpu: int,
+    max_batch: int,
+    concurrency: int,
+    ffmpeg_workers: int,
+    poll_interval: int,
+    cleanup: bool,
+    require_locked_voice: bool,
+) -> None:
+    """Automated end-to-end Kaggle T4x2 synthesis: lease shard -> push -> poll -> pull & import (Colab-parallel safe)."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = run_kaggle_synthesis(
+            db,
+            ws,
+            slug=slug,
+            shard_size=shard_size,
+            max_shards=max_shards,
+            loop_all=loop_all,
+            order=order,  # type: ignore[arg-type]
+            tier_filter=tier,
+            scene_filter=scene_filter,
+            speaker_filter=speaker or None,
+            require_locked_voice=require_locked_voice,
+            audio_quality=audio_quality,  # type: ignore[arg-type]
+            instances_per_gpu=instances_per_gpu,
+            max_batch=max_batch,
+            concurrency=concurrency,
+            ffmpeg_workers=ffmpeg_workers,
+            poll_interval=poll_interval,
+            cleanup_remote=cleanup,
+            log_fn=click.echo,
+        )
+        click.echo(f"[ok] Kaggle T4x2 synthesis complete: {json.dumps(res, ensure_ascii=False)}")
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("release")
+@click.argument("slug")
+@click.option("--worker-id", default="", help="Release only a specific worker_id (empty = release ALL active leases).")
+def cmd_kaggle_release(slug: str, worker_id: str) -> None:
+    """Release active SQLite synthesis shard leases so Colab/Local/Kaggle can re-claim them."""
+    _, _, db = _load_ws(slug)
+    try:
+        n = db.release_synth_leases(worker_id=worker_id.strip() or None)
+        click.echo(f"[ok] Released {n} active lease(s).")
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("cleanup")
+@click.argument("slug")
+@click.option("--keep-dataset", is_flag=True, help="Keep the private Kaggle dataset.")
+@click.option("--keep-kernel", is_flag=True, help="Keep the private Kaggle kernel.")
+def cmd_kaggle_cleanup(slug: str, keep_dataset: bool, keep_kernel: bool) -> None:
+    """Delete temporary private Kaggle dataset & kernel and release local leases."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = cleanup_kaggle_resources(
+            ws,
+            db=db,
+            delete_dataset=not keep_dataset,
+            delete_kernel=not keep_kernel,
+            release_leases=True,
+        )
+        click.echo(f"[ok] Kaggle cleanup: {json.dumps(res, ensure_ascii=False)}")
     finally:
         db.close()
 

@@ -27,6 +27,14 @@ from rpgv.ai.scene_director import run_hybrid_scene_annotation
 from rpgv.ai.scripter import script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets, recommend_merge_candidates
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
+from rpgv.cloud.kaggle_ctl import (
+    cleanup_kaggle_resources,
+    detect_kaggle_cli,
+    get_kaggle_job_status,
+    pull_kaggle_results,
+    run_kaggle_synthesis,
+    submit_kaggle_shard,
+)
 from rpgv.cloud.local_tts import (
     connect_external_tts,
     detect_local_gpu,
@@ -1149,6 +1157,164 @@ async def api_synth(request: Request) -> JSONResponse:
     return JSONResponse({"job": job}, status_code=202)
 
 
+async def api_kaggle_status(request: Request) -> JSONResponse:
+    cli_info = await asyncio.to_thread(detect_kaggle_cli)
+    slug = (request.query_params.get("slug") or "").strip()
+    job_info: dict[str, Any] | None = None
+    if slug:
+        ws_root = _ws_root(request)
+
+        def _query_job() -> dict[str, Any] | None:
+            try:
+                ws, _, db = open_workspace(slug, ws_root)
+            except FileNotFoundError:
+                return None
+            try:
+                return get_kaggle_job_status(ws, db=db)
+            finally:
+                db.close()
+
+        job_info = await asyncio.to_thread(_query_job)
+    return JSONResponse({"cli": cli_info, "job": job_info})
+
+
+async def api_kaggle_submit(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    shard_size = max(0, int(body.get("shard_size") if body.get("shard_size") is not None else 4000))
+    order = "asc" if str(body.get("order") or "desc").strip().lower() == "asc" else "desc"
+    audio_quality = "high" if str(body.get("audio_quality") or "balanced").strip().lower() == "high" else "balanced"
+    tier_filter = str(body.get("tier") or "all").strip().lower()
+    scene_filter = str(body.get("scene_filter") or "all").strip().lower()
+    require_locked = bool(body.get("require_locked_voice", True))
+    try:
+        ws, _, db = open_workspace(slug, _ws_root(request))
+        db.close()
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        ctx.log(f"Submitting Kaggle T4x2 shard (size={shard_size or 'ALL'}, order={order}, quality={audio_quality})...")
+
+        def _work() -> dict[str, Any]:
+            with ProjectDB(ws / "project.db") as d:
+                d.init_schema()
+                return submit_kaggle_shard(
+                    d,
+                    ws,
+                    slug=slug,
+                    shard_size=shard_size,
+                    order=order,  # type: ignore[arg-type]
+                    tier_filter=tier_filter,
+                    scene_filter=scene_filter,
+                    require_locked_voice=require_locked,
+                    audio_quality=audio_quality,  # type: ignore[arg-type]
+                    log_fn=ctx.log,
+                )
+
+        res = await asyncio.to_thread(_work)
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return res
+
+    job = _jobs(request).start(kind="kaggle_submit", slug=slug, runner=_runner)
+    return JSONResponse({"job": job}, status_code=202)
+
+
+async def api_kaggle_synth(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    shard_size = max(0, int(body.get("shard_size") if body.get("shard_size") is not None else 4000))
+    loop_all = bool(body.get("loop_all", False))
+    order = "asc" if str(body.get("order") or "desc").strip().lower() == "asc" else "desc"
+    audio_quality = "high" if str(body.get("audio_quality") or "balanced").strip().lower() == "high" else "balanced"
+    cleanup_remote = bool(body.get("cleanup_remote", False))
+    require_locked = bool(body.get("require_locked_voice", True))
+    try:
+        ws, _, db = open_workspace(slug, _ws_root(request))
+        db.close()
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        ctx.log(f"Starting monitored Kaggle T4x2 synthesis (shard={shard_size or 'ALL'}, loop_all={loop_all})...")
+
+        def _work() -> dict[str, Any]:
+            with ProjectDB(ws / "project.db") as d:
+                d.init_schema()
+                return run_kaggle_synthesis(
+                    d,
+                    ws,
+                    slug=slug,
+                    shard_size=shard_size,
+                    loop_all=loop_all,
+                    order=order,  # type: ignore[arg-type]
+                    require_locked_voice=require_locked,
+                    audio_quality=audio_quality,  # type: ignore[arg-type]
+                    cleanup_remote=cleanup_remote,
+                    cancel_event=ctx.cancel_event,
+                    on_progress=lambda done, total, lbl: ctx.progress(done, total, lbl),
+                    log_fn=ctx.log,
+                )
+
+        res = await asyncio.to_thread(_work)
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return res
+
+    job = _jobs(request).start(kind="kaggle_synth", slug=slug, runner=_runner)
+    return JSONResponse({"job": job}, status_code=202)
+
+
+async def api_kaggle_pull(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    cleanup_remote = bool(body.get("cleanup_remote", False))
+    try:
+        ws, _, db = open_workspace(slug, _ws_root(request))
+        db.close()
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        def _work() -> dict[str, Any]:
+            with ProjectDB(ws / "project.db") as d:
+                d.init_schema()
+                return pull_kaggle_results(d, ws, cleanup_remote=cleanup_remote, log_fn=ctx.log)
+
+        res = await asyncio.to_thread(_work)
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return res
+
+    job = _jobs(request).start(kind="kaggle_pull", slug=slug, runner=_runner)
+    return JSONResponse({"job": job}, status_code=202)
+
+
+async def api_kaggle_cleanup(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    delete_remote = bool(body.get("delete_remote", False))
+    ws_root = _ws_root(request)
+
+    def _clean() -> dict[str, Any]:
+        ws, _, db = open_workspace(slug, ws_root)
+        try:
+            return cleanup_kaggle_resources(
+                ws,
+                db=db,
+                delete_dataset=delete_remote,
+                delete_kernel=delete_remote,
+                release_leases=True,
+            )
+        finally:
+            db.close()
+
+    try:
+        res = await asyncio.to_thread(_clean)
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return JSONResponse(res)
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+
 async def api_inject(request: Request) -> JSONResponse:
     slug = request.path_params["slug"]
     body = await _json_body(request)
@@ -1272,6 +1438,11 @@ def build_api_routes() -> list[Route]:
         Route("/api/tts/local/start", api_local_tts_start, methods=["POST"]),
         Route("/api/tts/local/connect", api_local_tts_connect, methods=["POST"]),
         Route("/api/tts/local/stop", api_local_tts_stop, methods=["POST"]),
+        Route("/api/kaggle/status", api_kaggle_status, methods=["GET"]),
+        Route("/api/workspaces/{slug}/kaggle/submit", api_kaggle_submit, methods=["POST"]),
+        Route("/api/workspaces/{slug}/kaggle/synth", api_kaggle_synth, methods=["POST"]),
+        Route("/api/workspaces/{slug}/kaggle/pull", api_kaggle_pull, methods=["POST"]),
+        Route("/api/workspaces/{slug}/kaggle/cleanup", api_kaggle_cleanup, methods=["POST"]),
         Route("/api/style/local/status", api_local_style_status, methods=["GET"]),
         Route("/api/workspaces/{slug}/cast/generate", api_cast_generate, methods=["POST"]),
         Route("/api/workspaces/{slug}/cast/{speaker_id}/lock", api_cast_lock, methods=["POST"]),

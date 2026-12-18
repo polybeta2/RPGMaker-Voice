@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rpgmaker-voice"
 version = "0.2.0"
-description = "End-to-end AI voice-acting studio & CLI for RPG Maker games (XP/VX/VXAce/MV/MZ) with Local NVIDIA GPU & Google Colab Irodori-TTS v5 backends, local ONNX emotion tagging, and non-destructive injection"
+description = "End-to-end AI voice-acting studio & CLI for RPG Maker games (XP/VX/VXAce/MV/MZ) with Local NVIDIA GPU, Free Kaggle T4x2, and Google Colab Irodori-TTS v5 backends, scene-aware emotion tagging, and non-destructive injection"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -31,6 +31,9 @@ local-style = [
 ]
 colab = [
     "google-colab-cli>=0.1",
+]
+kaggle = [
+    "kaggle>=2.0",
 ]
 dev = [
     "pytest>=8.0",

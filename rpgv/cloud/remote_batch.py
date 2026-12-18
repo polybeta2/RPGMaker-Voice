@@ -412,11 +412,11 @@ def _download_and_extract_chunk(
 
 
 def _filter_still_pending(db: ProjectDB, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop any dedup_key already marked 'done' by a concurrent GPU worker."""
+    """Drop any dedup_key already marked 'done' or actively leased by another concurrent GPU worker."""
     if not candidates:
         return []
     keys = [str(g["dedup_key"]) for g in candidates]
-    done_keys: set[str] = set()
+    skip_keys: set[str] = set()
     # SQLite variable limit safety (batches of 500)
     for i in range(0, len(keys), 500):
         batch = keys[i : i + 500]
@@ -426,10 +426,19 @@ def _filter_still_pending(db: ProjectDB, candidates: list[dict[str, Any]]) -> li
             batch,
         ).fetchall()
         for r in rows:
-            done_keys.add(str(r[0]))
-    if not done_keys:
+            skip_keys.add(str(r[0]))
+        try:
+            lease_rows = db.conn.execute(
+                f"SELECT dedup_key FROM synth_leases WHERE dedup_key IN ({ph}) AND expires_at > datetime('now')",
+                batch,
+            ).fetchall()
+            for r in lease_rows:
+                skip_keys.add(str(r[0]))
+        except sqlite3.OperationalError:
+            pass
+    if not skip_keys:
         return candidates
-    return [g for g in candidates if str(g["dedup_key"]) not in done_keys]
+    return [g for g in candidates if str(g["dedup_key"]) not in skip_keys]
 
 
 def run_remote_chunked_synthesis(
@@ -546,6 +555,7 @@ def run_remote_chunked_synthesis(
                                     """,
                                     (r["relpath"], dur_ms, model_label, dk),
                                 )
+                                db.conn.execute("DELETE FROM synth_leases WHERE dedup_key = ?", (dk,))
                                 ch_ok += 1
                                 ch_ms += dur_ms
                             else:
