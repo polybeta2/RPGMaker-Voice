@@ -13,7 +13,12 @@ from rpgv.ai.analyzer import analyze_speakers_with_llm
 from rpgv.ai.dossier import export_character_dossier, pre_screen_minor_speakers
 from rpgv.ai.local_style import annotate_lines_locally, train_local_style_model
 from rpgv.ai.provider import LLMClient, load_extra_llm_configs, load_llm_config
-from rpgv.ai.scene_director import direct_scenes_with_llm, run_hybrid_scene_annotation
+from rpgv.ai.scene_director import (
+    direct_scenes_with_llm,
+    export_director_bundle,
+    import_director_results,
+    run_hybrid_scene_annotation,
+)
 from rpgv.ai.scripter import audit_annotated_lines, script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets
 from rpgv.cloud.colab_ctl import (
@@ -21,6 +26,7 @@ from rpgv.cloud.colab_ctl import (
     get_gpu_profile,
     load_cloud_state,
     normalize_gpu_key,
+    run_colab_director,
     session_state_path,
     start_gpu_pool,
     start_gpu_server,
@@ -30,11 +36,16 @@ from rpgv.cloud.colab_ctl import (
 )
 from rpgv.cloud.gpu_sniper import parse_gpu_chain, run_gpu_sniper
 from rpgv.cloud.kaggle_ctl import (
+    cleanup_kaggle_director,
     cleanup_kaggle_resources,
     detect_kaggle_cli,
+    get_kaggle_director_status,
     get_kaggle_job_status,
+    pull_kaggle_director_results,
     pull_kaggle_results,
+    run_kaggle_director,
     run_kaggle_synthesis,
+    submit_kaggle_director,
     submit_kaggle_shard,
 )
 from rpgv.cloud.local_tts import (
@@ -1556,6 +1567,62 @@ def cmd_analyze(
         db.close()
 
 
+@grp_cloud.command("direct")
+@click.argument("slug")
+@click.option("--gpu", default="L4", show_default=True, help="Colab GPU type (T4 / L4 / A100).")
+@click.option("--session", default="rpgvoice-director", show_default=True)
+@click.option("--reuse", is_flag=True, help="Reuse an already running Colab session.")
+@click.option("--keep-alive", is_flag=True, help="Keep Colab session running after finishing.")
+@click.option("--base-model", default="", help="Base SLM HF repo (default: auto-resolved trained director).")
+@click.option("--adapter", default="", help="Local LoRA folder or HF adapter repo.")
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--overwrite", is_flag=True)
+@click.option("--overwrite-lines", is_flag=True)
+@click.option("--limit", default=0, type=int)
+@click.option("--batch-size", default=8, show_default=True, type=int)
+@click.option("--with-emotion/--no-emotion", default=True, show_default=True)
+def cmd_cloud_direct(
+    slug: str,
+    gpu: str,
+    session: str,
+    reuse: bool,
+    keep_alive: bool,
+    base_model: str,
+    adapter: str,
+    scene_filter: str,
+    tier: str,
+    overwrite: bool,
+    overwrite_lines: bool,
+    limit: int,
+    batch_size: int,
+    with_emotion: bool,
+) -> None:
+    """Run our distilled Scene Director SLM + emotion scoring on Colab GPU, download & fuse locally."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = run_colab_director(
+            db,
+            ws,
+            gpu=gpu,
+            session=session,
+            reuse_session=reuse,
+            keep_alive=keep_alive,
+            base_model=base_model,
+            adapter_ref=adapter,
+            scene_filter=scene_filter,  # type: ignore[arg-type]
+            tier_filter=None if tier == "all" else tier,
+            overwrite=overwrite,
+            overwrite_lines=overwrite_lines,
+            limit_scenes=limit or None,
+            include_emotion_lines=with_emotion,
+            batch_size=batch_size,
+        )
+        click.echo(f"[ok] Colab Scene Director complete: {json.dumps(res, ensure_ascii=False)}")
+    finally:
+        db.close()
+
+
 @main.group("kaggle")
 def grp_kaggle() -> None:
     """Free Kaggle Dual-T4 (T4x2, 30h/week) batch synthesis & multi-worker shard coordination."""
@@ -1742,6 +1809,214 @@ def cmd_kaggle_cleanup(slug: str, keep_dataset: bool, keep_kernel: bool) -> None
             release_leases=True,
         )
         click.echo(f"[ok] Kaggle cleanup: {json.dumps(res, ensure_ascii=False)}")
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("direct-submit")
+@click.argument("slug")
+@click.option("--base-model", default="", help="Base SLM HF repo (default: auto-resolved trained director).")
+@click.option("--adapter", default="", help="Local LoRA folder or HF adapter repo.")
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--overwrite", is_flag=True, help="Re-direct scenes even if cached in scene_beats.")
+@click.option("--limit", default=0, show_default=True, type=int, help="Max scenes (0 = all).")
+@click.option("--batch-size", default=4, show_default=True, type=int)
+@click.option("--with-emotion/--no-emotion", default=True, show_default=True, help="Also score ModernBERT emotions on Kaggle.")
+def cmd_kaggle_direct_submit(
+    slug: str,
+    base_model: str,
+    adapter: str,
+    scene_filter: str,
+    tier: str,
+    overwrite: bool,
+    limit: int,
+    batch_size: int,
+    with_emotion: bool,
+) -> None:
+    """Export compact text bundle (~3-10 MB) and submit a Free Kaggle Dual-T4 Scene Director job (async)."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = submit_kaggle_director(
+            db,
+            ws,
+            slug=slug,
+            base_model=base_model,
+            adapter_ref=adapter,
+            scene_filter=scene_filter,  # type: ignore[arg-type]
+            tier_filter=None if tier == "all" else tier,
+            overwrite=overwrite,
+            limit_scenes=limit or None,
+            include_emotion_lines=with_emotion,
+            batch_size=batch_size,
+            log_fn=click.echo,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("direct-status")
+@click.argument("slug")
+@click.option("--kernel", default="", help="Override Kaggle kernel ref.")
+def cmd_kaggle_direct_status(slug: str, kernel: str) -> None:
+    """Check remote Kaggle Dual-T4 Scene Director job status."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = get_kaggle_director_status(ws, kernel_ref=kernel)
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("direct-pull")
+@click.argument("slug")
+@click.option("--kernel", default="", help="Override Kaggle kernel ref.")
+@click.option("--fuse/--no-fuse", default=True, show_default=True, help="Run local beat+emotion fusion after import.")
+@click.option("--overwrite-lines", is_flag=True, help="Overwrite existing style_caption/tts_text during local fusion.")
+@click.option("--cleanup", is_flag=True, help="Delete temporary private Kaggle dataset & kernel after import.")
+def cmd_kaggle_direct_pull(slug: str, kernel: str, fuse: bool, overwrite_lines: bool, cleanup: bool) -> None:
+    """Download Kaggle Scene Director results, import scene_beats, and fuse local prosody."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = pull_kaggle_director_results(
+            db,
+            ws,
+            kernel_ref=kernel,
+            run_local_fusion=fuse,
+            overwrite_lines=overwrite_lines,
+            cleanup_remote=cleanup,
+            log_fn=click.echo,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("direct")
+@click.argument("slug")
+@click.option("--base-model", default="", help="Base SLM HF repo (default: auto-resolved trained director).")
+@click.option("--adapter", default="", help="Local LoRA folder or HF adapter repo.")
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--overwrite", is_flag=True, help="Re-direct scenes even if cached in scene_beats.")
+@click.option("--overwrite-lines", is_flag=True, help="Overwrite existing style_caption/tts_text during local fusion.")
+@click.option("--limit", default=0, show_default=True, type=int)
+@click.option("--batch-size", default=4, show_default=True, type=int)
+@click.option("--poll-interval", default=20, show_default=True, type=int)
+@click.option("--with-emotion/--no-emotion", default=True, show_default=True)
+@click.option("--cleanup/--keep-remote", default=True, show_default=True)
+def cmd_kaggle_direct(
+    slug: str,
+    base_model: str,
+    adapter: str,
+    scene_filter: str,
+    tier: str,
+    overwrite: bool,
+    overwrite_lines: bool,
+    limit: int,
+    batch_size: int,
+    poll_interval: int,
+    with_emotion: bool,
+    cleanup: bool,
+) -> None:
+    """One-click Free Kaggle Dual-T4 Scene Director + Emotion + Local Fusion (0 API Token)."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = run_kaggle_director(
+            db,
+            ws,
+            slug=slug,
+            base_model=base_model,
+            adapter_ref=adapter,
+            scene_filter=scene_filter,  # type: ignore[arg-type]
+            tier_filter=None if tier == "all" else tier,
+            overwrite=overwrite,
+            overwrite_lines=overwrite_lines,
+            limit_scenes=limit or None,
+            include_emotion_lines=with_emotion,
+            batch_size=batch_size,
+            poll_interval=poll_interval,
+            cleanup_remote=cleanup,
+            log_fn=click.echo,
+        )
+        click.echo(f"[ok] Kaggle Scene Director complete: {json.dumps(res, ensure_ascii=False)}")
+    finally:
+        db.close()
+
+
+@grp_kaggle.command("direct-cleanup")
+@click.argument("slug")
+def cmd_kaggle_direct_cleanup(slug: str) -> None:
+    """Delete temporary private Kaggle Scene Director dataset & kernel."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = cleanup_kaggle_director(ws, delete_dataset=True, delete_kernel=True)
+        click.echo(f"[ok] Kaggle director cleanup: {json.dumps(res, ensure_ascii=False)}")
+    finally:
+        db.close()
+
+
+@grp_prepare.command("export-director")
+@click.argument("slug")
+@click.option("--out", "out_path", default="", help="Output .json.gz path (default: workspaces/<slug>/director_payload.json.gz).")
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--overwrite", is_flag=True)
+@click.option("--limit", default=0, type=int)
+@click.option("--with-emotion/--no-emotion", default=True, show_default=True)
+def cmd_prepare_export_director(
+    slug: str,
+    out_path: str,
+    scene_filter: str,
+    tier: str,
+    overwrite: bool,
+    limit: int,
+    with_emotion: bool,
+) -> None:
+    """Export compact gzipped scene bundle for Cloud (Kaggle/Colab) or Local GPU Director worker."""
+    ws, _, db = _load_ws(slug)
+    try:
+        target = Path(out_path) if out_path else (ws / "director_payload.json.gz")
+        res = export_director_bundle(
+            db,
+            target,
+            reuse_map_path=ws / ".director_reuse_map.json.gz",
+            scene_filter=scene_filter,  # type: ignore[arg-type]
+            tier_filter=None if tier == "all" else tier,
+            overwrite=overwrite,
+            limit_scenes=limit or None,
+            include_emotion_lines=with_emotion,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@grp_prepare.command("import-director")
+@click.argument("slug")
+@click.argument("results_path", type=click.Path(exists=True, path_type=Path))
+@click.option("--fuse/--no-fuse", default=True, show_default=True)
+@click.option("--overwrite-lines", is_flag=True)
+def cmd_prepare_import_director(slug: str, results_path: Path, fuse: bool, overwrite_lines: bool) -> None:
+    """Import Cloud/Local SLM Director results (.json.gz or folder) and fuse local prosody."""
+    from rpgv.config import MODELS_DIR
+
+    ws, _, db = _load_ws(slug)
+    try:
+        reuse_p = ws / ".director_reuse_map.json.gz"
+        onnx_dir = MODELS_DIR / "universal_style_ja"
+        r18_model = MODELS_DIR / "local_style_r18.joblib"
+        res = import_director_results(
+            db,
+            results_path,
+            reuse_map_path=reuse_p if reuse_p.exists() else None,
+            run_local_fusion=fuse,
+            overwrite_lines=overwrite_lines,
+            onnx_model_dir=onnx_dir if onnx_dir.exists() else None,
+            model_path=r18_model if r18_model.exists() else None,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
     finally:
         db.close()
 

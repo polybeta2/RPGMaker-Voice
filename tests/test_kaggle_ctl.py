@@ -317,3 +317,149 @@ def test_mcp_and_server_api_kaggle_status(tmp_path: Path, monkeypatch):
         assert body["cli"]["ready"] is True
         assert body["job"]["active_leases"][0]["leased_count"] == 1
 
+
+def test_cloud_director_bundle_export_import_with_reuse_and_gpu_emotions(tmp_path: Path):
+    import gzip
+
+    from rpgv.ai.scene_director import export_director_bundle, import_director_results
+
+    ws, db = _seed_workspace(tmp_path)
+    try:
+        # Add a second duplicate page (pg=1) sharing the exact same lines to test 0-GPU beat projection!
+        dup_rows = []
+        for i in range(6):
+            dup_rows.append(
+                {
+                    "loc_key": f"map:001:ev:1:pg:1:idx:{i}",
+                    "source_file": "Map001.json",
+                    "event_id": 1,
+                    "page_index": 1,
+                    "cmd_index": i,
+                    "raw_text": f"テスト台詞 {i}",
+                    "clean_text": f"テスト台詞 {i}",
+                    "text_hash": f"hd{i}",
+                    "speaker_id": "alice",
+                    "jp_text": f"テスト台詞 {i}",
+                    "jp_source": "native_jp",
+                    "status": "pending",
+                }
+            )
+        db.insert_lines(dup_rows)
+        db.conn.execute("UPDATE lines SET event_id=1, page_index=0, style_caption='' WHERE loc_key LIKE 'map:001:ev:1:pg:0:%'")
+        db.conn.execute("UPDATE lines SET speaker_id='alice', jp_text=clean_text, status='pending' WHERE loc_key LIKE 'map:001:ev:1:pg:1:%'")
+        db.conn.commit()
+
+        bundle_gz = ws / "director_payload.json.gz"
+        reuse_gz = ws / ".director_reuse_map.json.gz"
+        exp = export_director_bundle(db, bundle_gz, reuse_map_path=reuse_gz, include_emotion_lines=True)
+        assert exp["canonical_scenes"] == 1
+        assert exp["reused_scenes_planned"] == 1
+        assert exp["emotion_lines"] == 12
+
+        with gzip.open(bundle_gz, "rt", encoding="utf-8") as f:
+            payload = json.load(f)
+        sc = payload["canonical_scenes"][0]
+        w0 = sc["windows"][0]
+        lids = w0["line_ids"]
+
+        # Simulate remote GPU director output part + quantized uint16 ModernBERT emotion probs
+        out_dir = tmp_path / "remote_out"
+        out_dir.mkdir()
+        part_gz = out_dir / "director_part_g0_000.json.gz"
+        with gzip.open(part_gz, "wt", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "model_used": "kaggle-slm:test",
+                    "scenes": [
+                        {
+                            "scene_key": sc["scene_key"],
+                            "source_file": sc["source_file"],
+                            "event_id": sc["event_id"],
+                            "page_index": sc["page_index"],
+                            "windows": [
+                                {
+                                    "window_idx": 0,
+                                    "alias_to_spk": w0["alias_to_spk"],
+                                    "line_ids": lids,
+                                    "raw_json": {
+                                        "scene_mood": "明るく親密なやり取り",
+                                        "beats": [
+                                            {
+                                                "start_line_id": min(lids),
+                                                "end_line_id": max(lids),
+                                                "why": "楽しい日常の会話",
+                                                "mood_tag": "playful",
+                                                "mood_ja": "楽しく軽やか",
+                                                "speaker_moods": {
+                                                    "S1": "明るく楽しそうに弾む声で"
+                                                },
+                                            }
+                                        ],
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                    "emotion_labels": ["Angry", "Happy", "Neutral"],
+                    "emotion_probs": {str(lid): [500, 9000, 500] for lid in lids},
+                },
+                f,
+                ensure_ascii=False,
+            )
+
+        imp = import_director_results(
+            db,
+            out_dir,
+            reuse_map_path=reuse_gz,
+            run_local_fusion=True,
+            overwrite_lines=True,
+            skip_done=False,
+        )
+        assert imp["imported_scenes"] == 2
+        assert imp["reused_scenes"] == 1
+        assert imp["beats_created"] == 2
+        assert imp["precomputed_emotion_lines"] == len(lids)
+        assert imp["local_fusion"]["updated"] == 12
+        beats = db.get_all_scene_beats()
+        assert len(beats) == 2
+    finally:
+        db.close()
+
+
+def test_kaggle_director_api_and_mcp_status(tmp_path: Path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from rpgv import mcp_server
+    from rpgv.server.app import create_app
+
+    ws, db = _seed_workspace(tmp_path)
+    db.close()
+
+    fake_cli = {
+        "available": True,
+        "ready": True,
+        "username": "u_dir",
+        "auth_method": "OAUTH",
+        "version": "2.2.5",
+        "kaggle_bin": "kaggle",
+        "error": "",
+    }
+    monkeypatch.setattr("rpgv.mcp_server.detect_kaggle_cli", lambda: fake_cli)
+    monkeypatch.setattr("rpgv.server.routes.detect_kaggle_cli", lambda: fake_cli)
+    monkeypatch.setattr("rpgv.mcp_server.WORKSPACES_DIR", tmp_path)
+
+    mcp_res = json.loads(mcp_server.cloud_control(action="kaggle_direct_status", slug="demo_game"))
+    assert mcp_res["ok"] is True
+    assert mcp_res["director"]["remote_status"] == "idle"
+
+    app = create_app(workspaces_root=tmp_path)
+    with TestClient(app) as client:
+        resp = client.get("/api/kaggle/director/status?slug=demo_game")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["cli"]["username"] == "u_dir"
+        assert body["director"]["remote_status"] == "idle"
+        assert "base_model" in body["default_model"]
+
+

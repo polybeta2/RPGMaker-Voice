@@ -20,6 +20,7 @@ import type {
   CloudStatus,
   DialogueLine,
   JobRecord,
+  KaggleDirectorStatusResponse,
   KaggleStatusResponse,
   LocalGpuHardware,
   Speaker,
@@ -62,6 +63,7 @@ export function SynthInjectView({
 
   // Kaggle T4x2 free cloud worker state
   const [kaggleStatus, setKaggleStatus] = useState<KaggleStatusResponse | null>(null);
+  const [kaggleDirStatus, setKaggleDirStatus] = useState<KaggleDirectorStatusResponse | null>(null);
   const [kaggleShardSize, setKaggleShardSize] = useState(4000);
   const [kaggleOrder, setKaggleOrder] = useState<"asc" | "desc">("desc");
 
@@ -128,6 +130,10 @@ export function SynthInjectView({
     api
       .getKaggleStatus(slug)
       .then((res) => setKaggleStatus(res))
+      .catch(() => {});
+    api
+      .getKaggleDirectorStatus(slug)
+      .then((res) => setKaggleDirStatus(res))
       .catch(() => {});
   };
 
@@ -245,6 +251,30 @@ export function SynthInjectView({
         onRefresh();
         refreshKaggleStatus();
       }
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const runKaggleDirectorAction = async (action: "run" | "submit" | "pull" | "cleanup") => {
+    setBusy(`kdir_${action}`);
+    setMsg(null);
+    try {
+      if (action === "cleanup") {
+        await api.kaggleDirectorCleanup(slug);
+        setMsg({ ok: true, text: "已清理云端免费导演临时数据集与内核。" });
+        refreshKaggleStatus();
+        return;
+      }
+      const res =
+        action === "run"
+          ? await api.kaggleDirectorRun(slug, { include_emotion_lines: true, cleanup_remote: true })
+          : action === "submit"
+            ? await api.kaggleDirectorSubmit(slug, { include_emotion_lines: true })
+            : await api.kaggleDirectorPull(slug, { run_local_fusion: true });
+      onJobStarted(res.job);
     } catch (err) {
       setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -391,10 +421,79 @@ export function SynthInjectView({
           </div>
         </div>
         <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] text-zinc-400">
-          💡 <strong className="text-zinc-200">语气标注三档可选（均已支持场景连续性防跳戏）</strong>：
-          <span className="text-amber-300">① 本地场景平滑</span>（当前引擎：<code className="text-zinc-200">{localStyleLabel}</code>，0 API 费用、含表情差分惯性锁 + BGM/气泡先验）；
-          <span className="text-fuchsia-300">② 场景导演混合</span>（性价比最高：LLM 通读整场戏定情绪分段，本地模型逐句融合微调，Token 省 10~20 倍）；
-          <span className="text-violet-300">③ AI 场景全量精标</span>（带旁白上下文与滑动窗口记忆，适合核心主线精修）。
+          💡 <strong className="text-zinc-200">语气标注四档可选（均已支持场景连续性防跳戏）</strong>：
+          <span className="text-amber-300">① 本地场景平滑</span>（当前引擎：<code className="text-zinc-200">{localStyleLabel}</code>，0 API 费用）；
+          <span className="text-cyan-300">② 云端免费小模型导演 (Kaggle T4×2)</span>（打包几 MB 文本上传免费双 T4 跑专用微调导演模型 + 语气模型，<strong>0 Token 成本</strong>，回传秒融合）；
+          <span className="text-fuchsia-300">③ 外部 LLM 场景导演混合</span>（Token 省 10~20 倍）；
+          <span className="text-violet-300">④ AI 场景全量精标</span>（适合核心主线精修）。
+        </div>
+
+        {/* Cloud Free SLM Director (Kaggle T4x2, 0 API Token) */}
+        <div className="rounded-lg border border-cyan-500/25 bg-cyan-950/15 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2 font-medium text-cyan-200">
+              <span>☁️ 云端免费小模型导演（Kaggle T4×2 · 0 API Token）</span>
+              {kaggleDirStatus?.cli.ready ? (
+                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                  CLI 已登录 ({kaggleDirStatus.cli.username})
+                </span>
+              ) : (
+                <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                  未检测到 Kaggle 登录
+                </span>
+              )}
+              {kaggleDirStatus?.director?.remote_status && kaggleDirStatus.director.remote_status !== "idle" && (
+                <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] text-cyan-200">
+                  远端状态：{kaggleDirStatus.director.remote_status}
+                  {kaggleDirStatus.director.state?.canonical_scenes
+                    ? ` (${kaggleDirStatus.director.state.canonical_scenes} 场景 / ${kaggleDirStatus.director.state.bundle_mb ?? 0} MB)`
+                    : ""}
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-zinc-400">
+              模型：<code className="text-zinc-300">{kaggleDirStatus?.default_model.base_model || "自动解析"}</code>
+              {kaggleDirStatus?.default_model.adapter_ref ? " + 微调 LoRA" : ""} · 全游戏文本 gzip 打包秒传双 T4 批量出导演分镜与情绪，自动回传融合。
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              disabled={busy !== "" || !kaggleDirStatus?.cli.ready}
+              onClick={() => void runKaggleDirectorAction("run")}
+              className="flex items-center gap-1 rounded-lg border border-cyan-400/50 bg-cyan-500/20 px-2.5 py-1 text-xs font-medium text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-40"
+            >
+              <Zap className="h-3 w-3" /> 一键云端导演+融合
+            </button>
+            <button
+              type="button"
+              disabled={busy !== "" || !kaggleDirStatus?.cli.ready}
+              onClick={() => void runKaggleDirectorAction("submit")}
+              className="rounded-lg border border-zinc-700 bg-zinc-800/80 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+              title="仅提交后台任务（关机不断），稍后点拉取融合"
+            >
+              仅提交
+            </button>
+            <button
+              type="button"
+              disabled={busy !== "" || !kaggleDirStatus?.director?.kernel_ref}
+              onClick={() => void runKaggleDirectorAction("pull")}
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+            >
+              拉取并融合
+            </button>
+            {kaggleDirStatus?.director?.kernel_ref && (
+              <button
+                type="button"
+                disabled={busy !== ""}
+                onClick={() => void runKaggleDirectorAction("cleanup")}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-400 hover:text-red-300 disabled:opacity-40"
+                title="清理 Kaggle 上的临时导演数据集与内核"
+              >
+                清理
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

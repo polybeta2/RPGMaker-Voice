@@ -21,10 +21,14 @@ from rpgv.ai.scripter import script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
 from rpgv.cloud.kaggle_ctl import (
+    cleanup_kaggle_director,
     cleanup_kaggle_resources,
     detect_kaggle_cli,
+    get_kaggle_director_status,
     get_kaggle_job_status,
+    pull_kaggle_director_results,
     pull_kaggle_results,
+    submit_kaggle_director,
     submit_kaggle_shard,
 )
 from rpgv.cloud.tts_client import IrodoriTTSClient, run_batch_synthesis, run_cast_generation
@@ -510,7 +514,8 @@ def cloud_control(
     """Manage Google Colab GPU sessions and free Kaggle Dual-T4 (T4x2) batch workers.
 
     Colab actions: `status` | `start` | `stop` (ALWAYS stop Colab GPU billing immediately when done).
-    Kaggle T4x2 actions: `kaggle_detect` | `kaggle_status` | `kaggle_submit` | `kaggle_pull` | `kaggle_cleanup`.
+    Kaggle T4x2 TTS actions: `kaggle_detect` | `kaggle_status` | `kaggle_submit` | `kaggle_pull` | `kaggle_cleanup`.
+    Kaggle T4x2 Scene Director actions: `kaggle_direct_status` | `kaggle_direct_submit` | `kaggle_direct_pull` | `kaggle_direct_cleanup`.
     """
     act = action.strip().lower()
     if act == "status":
@@ -556,8 +561,29 @@ def cloud_control(
             return _dump({"ok": True, **res})
         finally:
             db.close()
+    if act in ("kaggle_direct_status", "kaggle_direct_submit", "kaggle_direct_pull", "kaggle_direct_cleanup"):
+        if not slug.strip():
+            return _dump({"error": f"slug is required for {act}"})
+        ws, _, db = _open(slug.strip())
+        try:
+            if act == "kaggle_direct_status":
+                return _dump({"ok": True, "cli": detect_kaggle_cli(), "director": get_kaggle_director_status(ws)})
+            if act == "kaggle_direct_submit":
+                res = submit_kaggle_director(db, ws, slug=slug.strip())
+                return _dump({"ok": True, **res})
+            if act == "kaggle_direct_pull":
+                res = pull_kaggle_director_results(db, ws, cleanup_remote=cleanup_remote)
+                return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+            res = cleanup_kaggle_director(ws, delete_dataset=True, delete_kernel=True)
+            return _dump({"ok": True, **res})
+        finally:
+            db.close()
     return _dump({
-        "error": f"Unknown action '{action}'. Expected status|start|stop|kaggle_detect|kaggle_status|kaggle_submit|kaggle_pull|kaggle_cleanup."
+        "error": (
+            f"Unknown action '{action}'. Expected status|start|stop|kaggle_detect|"
+            "kaggle_status|kaggle_submit|kaggle_pull|kaggle_cleanup|"
+            "kaggle_direct_status|kaggle_direct_submit|kaggle_direct_pull|kaggle_direct_cleanup."
+        )
     })
 
 

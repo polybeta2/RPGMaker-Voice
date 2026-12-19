@@ -28,11 +28,17 @@ from rpgv.ai.scripter import script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets, recommend_merge_candidates
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
 from rpgv.cloud.kaggle_ctl import (
+    cleanup_kaggle_director,
     cleanup_kaggle_resources,
     detect_kaggle_cli,
+    get_kaggle_director_status,
     get_kaggle_job_status,
+    pull_kaggle_director_results,
     pull_kaggle_results,
+    resolve_default_director_model,
+    run_kaggle_director,
     run_kaggle_synthesis,
+    submit_kaggle_director,
     submit_kaggle_shard,
 )
 from rpgv.cloud.local_tts import (
@@ -1315,6 +1321,169 @@ async def api_kaggle_cleanup(request: Request) -> JSONResponse:
         return _err(str(exc), status=404)
 
 
+async def api_kaggle_director_status(request: Request) -> JSONResponse:
+    slug = (request.query_params.get("slug") or "").strip()
+    ws_root = _ws_root(request)
+
+    def _query() -> dict[str, Any]:
+        cli_info = detect_kaggle_cli()
+        base_model, adapter_ref = resolve_default_director_model()
+        job_info = None
+        if slug:
+            ws = ws_root / slug
+            if ws.exists():
+                job_info = get_kaggle_director_status(ws)
+        return {
+            "cli": cli_info,
+            "default_model": {"base_model": base_model, "adapter_ref": adapter_ref},
+            "director": job_info,
+        }
+
+    return JSONResponse(await asyncio.to_thread(_query))
+
+
+async def api_kaggle_director_submit(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    scene_filter = str(body.get("scene_filter") or "all").strip().lower()
+    if scene_filter not in ("all", "r18", "non_r18"):
+        scene_filter = "all"
+    tier = str(body.get("tier") or "all").strip().lower()
+    overwrite = bool(body.get("overwrite", False))
+    include_emotion = bool(body.get("include_emotion_lines", True))
+    base_model = str(body.get("base_model") or "").strip()
+    adapter_ref = str(body.get("adapter_ref") or "").strip()
+    limit_scenes = int(body.get("limit_scenes") or 0) or None
+    try:
+        ws, _, db = open_workspace(slug, _ws_root(request))
+        db.close()
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        ctx.log(f"Submitting Free Kaggle T4x2 Scene Director (filter={scene_filter}, emotion={include_emotion})...")
+
+        def _work() -> dict[str, Any]:
+            with ProjectDB(ws / "project.db") as d:
+                d.init_schema()
+                return submit_kaggle_director(
+                    d,
+                    ws,
+                    slug=slug,
+                    base_model=base_model,
+                    adapter_ref=adapter_ref,
+                    scene_filter=scene_filter,  # type: ignore[arg-type]
+                    tier_filter=None if tier == "all" else tier,
+                    overwrite=overwrite,
+                    limit_scenes=limit_scenes,
+                    include_emotion_lines=include_emotion,
+                    log_fn=ctx.log,
+                )
+
+        res = await asyncio.to_thread(_work)
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return res
+
+    job = _jobs(request).start(kind="kaggle_direct_submit", slug=slug, runner=_runner)
+    return JSONResponse({"job": job}, status_code=202)
+
+
+async def api_kaggle_director_run(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    scene_filter = str(body.get("scene_filter") or "all").strip().lower()
+    if scene_filter not in ("all", "r18", "non_r18"):
+        scene_filter = "all"
+    tier = str(body.get("tier") or "all").strip().lower()
+    overwrite = bool(body.get("overwrite", False))
+    overwrite_lines = bool(body.get("overwrite_lines", False))
+    include_emotion = bool(body.get("include_emotion_lines", True))
+    cleanup_remote = bool(body.get("cleanup_remote", True))
+    base_model = str(body.get("base_model") or "").strip()
+    adapter_ref = str(body.get("adapter_ref") or "").strip()
+    limit_scenes = int(body.get("limit_scenes") or 0) or None
+    try:
+        ws, _, db = open_workspace(slug, _ws_root(request))
+        db.close()
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        ctx.log("Starting one-click Free Kaggle T4x2 Scene Director + Local Fusion (0 API Token)...")
+
+        def _work() -> dict[str, Any]:
+            with ProjectDB(ws / "project.db") as d:
+                d.init_schema()
+                return run_kaggle_director(
+                    d,
+                    ws,
+                    slug=slug,
+                    base_model=base_model,
+                    adapter_ref=adapter_ref,
+                    scene_filter=scene_filter,  # type: ignore[arg-type]
+                    tier_filter=None if tier == "all" else tier,
+                    overwrite=overwrite,
+                    overwrite_lines=overwrite_lines,
+                    limit_scenes=limit_scenes,
+                    include_emotion_lines=include_emotion,
+                    cleanup_remote=cleanup_remote,
+                    cancel_event=ctx.cancel_event,
+                    on_progress=lambda done, total, lbl: ctx.progress(done, total, lbl),
+                    log_fn=ctx.log,
+                )
+
+        res = await asyncio.to_thread(_work)
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return res
+
+    job = _jobs(request).start(kind="kaggle_direct", slug=slug, runner=_runner)
+    return JSONResponse({"job": job}, status_code=202)
+
+
+async def api_kaggle_director_pull(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    run_fusion = bool(body.get("run_local_fusion", True))
+    overwrite_lines = bool(body.get("overwrite_lines", False))
+    cleanup_remote = bool(body.get("cleanup_remote", False))
+    try:
+        ws, _, db = open_workspace(slug, _ws_root(request))
+        db.close()
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        def _work() -> dict[str, Any]:
+            with ProjectDB(ws / "project.db") as d:
+                d.init_schema()
+                return pull_kaggle_director_results(
+                    d,
+                    ws,
+                    run_local_fusion=run_fusion,
+                    overwrite_lines=overwrite_lines,
+                    cleanup_remote=cleanup_remote,
+                    log_fn=ctx.log,
+                )
+
+        res = await asyncio.to_thread(_work)
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return res
+
+    job = _jobs(request).start(kind="kaggle_direct_pull", slug=slug, runner=_runner)
+    return JSONResponse({"job": job}, status_code=202)
+
+
+async def api_kaggle_director_cleanup(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    ws_root = _ws_root(request)
+    ws = ws_root / slug
+    if not ws.exists():
+        return _err(f"Workspace '{slug}' not found.", status=404)
+    res = await asyncio.to_thread(cleanup_kaggle_director, ws, delete_dataset=True, delete_kernel=True)
+    _hub(request).publish("workspace_changed", {"slug": slug})
+    return JSONResponse(res)
+
+
 async def api_inject(request: Request) -> JSONResponse:
     slug = request.path_params["slug"]
     body = await _json_body(request)
@@ -1443,6 +1612,11 @@ def build_api_routes() -> list[Route]:
         Route("/api/workspaces/{slug}/kaggle/synth", api_kaggle_synth, methods=["POST"]),
         Route("/api/workspaces/{slug}/kaggle/pull", api_kaggle_pull, methods=["POST"]),
         Route("/api/workspaces/{slug}/kaggle/cleanup", api_kaggle_cleanup, methods=["POST"]),
+        Route("/api/kaggle/director/status", api_kaggle_director_status, methods=["GET"]),
+        Route("/api/workspaces/{slug}/kaggle/direct/submit", api_kaggle_director_submit, methods=["POST"]),
+        Route("/api/workspaces/{slug}/kaggle/direct/run", api_kaggle_director_run, methods=["POST"]),
+        Route("/api/workspaces/{slug}/kaggle/direct/pull", api_kaggle_director_pull, methods=["POST"]),
+        Route("/api/workspaces/{slug}/kaggle/direct/cleanup", api_kaggle_director_cleanup, methods=["POST"]),
         Route("/api/style/local/status", api_local_style_status, methods=["GET"]),
         Route("/api/workspaces/{slug}/cast/generate", api_cast_generate, methods=["POST"]),
         Route("/api/workspaces/{slug}/cast/{speaker_id}/lock", api_cast_lock, methods=["POST"]),

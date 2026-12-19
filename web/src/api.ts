@@ -3,6 +3,7 @@ import type {
   DialogueLine,
   DirEntry,
   JobRecord,
+  KaggleDirectorStatusResponse,
   KaggleStatusResponse,
   LLMSettings,
   LocalGpuHardware,
@@ -202,10 +203,39 @@ export const api = {
       engine_label: string;
     }>("/api/style/local/status"),
   prepareReady: (slug: string, speakerId?: string) =>
-    req<{ prepared: number; skipped_invalid: number }>(
+    req<Record<string, unknown>>(
       `/api/workspaces/${encodeURIComponent(slug)}/prepare/ready`,
       { method: "POST", body: JSON.stringify({ speaker_id: speakerId || "" }) }
     ),
+  getKaggleDirectorStatus: (slug?: string) =>
+    req<KaggleDirectorStatusResponse>(
+      `/api/kaggle/director/status${slug ? `?slug=${encodeURIComponent(slug)}` : ""}`
+    ),
+  kaggleDirectorSubmit: (
+    slug: string,
+    payload?: { scene_filter?: string; overwrite?: boolean; include_emotion_lines?: boolean }
+  ) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/direct/submit`, {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  kaggleDirectorRun: (
+    slug: string,
+    payload?: { scene_filter?: string; overwrite?: boolean; include_emotion_lines?: boolean; cleanup_remote?: boolean }
+  ) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/direct/run`, {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  kaggleDirectorPull: (slug: string, payload?: { run_local_fusion?: boolean; cleanup_remote?: boolean }) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/direct/pull`, {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  kaggleDirectorCleanup: (slug: string) =>
+    req<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/direct/cleanup`, {
+      method: "POST",
+    }),
   prepareScript: (
     slug: string,
     payload: {

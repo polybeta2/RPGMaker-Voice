@@ -207,6 +207,32 @@ export interface KaggleStatusResponse {
   } | null;
 }
 
+export interface KaggleDirectorStatusResponse {
+  cli: KaggleCliInfo;
+  default_model: {
+    base_model: string;
+    adapter_ref: string;
+  };
+  director: {
+    active: boolean;
+    remote_status: string;
+    raw_status: string;
+    kernel_ref?: string;
+    state: {
+      job_id?: string;
+      kernel_ref?: string;
+      dataset_ref?: string;
+      base_model?: string;
+      canonical_scenes?: number;
+      reused_scenes_planned?: number;
+      bundle_mb?: number;
+      submitted_at?: string;
+      remote_status?: string;
+      pulled?: boolean;
+    } | null;
+  } | null;
+}
+
 export interface LLMSettings {
   provider: "openai_compat" | "gemini";
   base_url: string;

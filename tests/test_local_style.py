@@ -399,4 +399,68 @@ def test_beat_fusion_dedup_deadpan_and_cheerful_double_excl():
     assert st_bot == "機械的に淡々と実況する"
 
 
+def test_p0_r18_serious_onnx_soft_calibration():
+    """P0: ONNX sensual/warm evidence overrides SLM R18 `serious` over-prediction when Angry/Fearful is low."""
+    from rpgv.ai.local_style import smooth_scene_emotions
+
+    rows = [
+        {"line_id": 1, "speaker_id": "s1", "jp_text": "ふふっ、もっと近くにおいで……", "is_r18": True},
+        {"line_id": 2, "speaker_id": "s1", "jp_text": "逃がさないからね。", "is_r18": False},
+    ]
+    raw_probs = {
+        1: {"Sexual1": 0.55, "Sexual2": 0.15, "Happy": 0.12, "Neutral": 0.10, "Angry": 0.03, "Fearful": 0.05},
+        2: {"Sexual1": 0.55, "Sexual2": 0.15, "Happy": 0.12, "Neutral": 0.10, "Angry": 0.03, "Fearful": 0.05},
+    }
+    sm = smooth_scene_emotions(rows, raw_probs_by_lid=raw_probs, beat_mood_by_lid={1: "serious", 2: "serious"})
+    assert sm[1]["scene_mood"] == "intimate"
+    assert sm[2]["scene_mood"] == "serious"  # SFW respects SLM beat tag
+
+
+def test_p0_truncated_json_beat_salvage_and_p1_mood_first_order():
+    """P0 truncated JSON salvage recovers closed beats; P1 Mood-First puts why & mood_ja before mood_tag."""
+    import importlib.util
+
+    w_spec = importlib.util.spec_from_file_location(
+        "cloud_director_worker", Path(__file__).resolve().parents[1] / "colab" / "cloud_director_worker.py"
+    )
+    assert w_spec and w_spec.loader
+    w_mod = importlib.util.module_from_spec(w_spec)
+    w_spec.loader.exec_module(w_mod)
+
+    truncated = (
+        '{"scene_mood":"甘くからかう空気","beats":['
+        '{"start_line_id":1,"end_line_id":5,"why":"軽口","mood_ja":"甘くからかう","mood_tag":"playful","speaker_moods":{"S1":"優しく笑う"}},'
+        '{"start_line_id":6,"end_line_id":12,"why":"途切れたビート","mood_ja":"甘い'
+    )
+    salvaged = w_mod._extract_json_obj(truncated)
+    assert salvaged is not None
+    assert salvaged["scene_mood"] == "甘くからかう空気"
+    assert len(salvaged["beats"]) == 1
+    assert salvaged["beats"][0]["mood_tag"] == "playful"
+
+    p_spec = importlib.util.spec_from_file_location(
+        "prepare_sft_dataset", Path(__file__).resolve().parents[1] / "scripts" / "prepare_sft_dataset.py"
+    )
+    assert p_spec and p_spec.loader
+    p_mod = importlib.util.module_from_spec(p_spec)
+    p_spec.loader.exec_module(p_mod)
+
+    reordered = p_mod._reorder_beat_mood_first({
+        "scene_mood": "test",
+        "beats": [
+            {
+                "start_line_id": 1,
+                "end_line_id": 5,
+                "why": "x",
+                "mood_tag": "gentle",
+                "mood_ja": "優しい",
+                "speaker_moods": {"S1": "穏やか"},
+            }
+        ],
+    })
+    keys = list(reordered["beats"][0].keys())
+    assert keys.index("why") < keys.index("mood_ja") < keys.index("mood_tag") < keys.index("speaker_moods")
+
+
+
 

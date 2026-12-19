@@ -267,14 +267,36 @@ def _synthesize_rule_probs(text: str, *, is_narrator: bool = False, is_r18: bool
     return _normalize_probs(scores)
 
 
-def _derive_scene_mood(probs: dict[str, float], *, cues: str = "", beat_mood_tag: str = "") -> str:
+def _derive_scene_mood(
+    probs: dict[str, float],
+    *,
+    cues: str = "",
+    beat_mood_tag: str = "",
+    is_r18: bool = False,
+) -> str:
     tag = (beat_mood_tag or "").strip().lower()
-    if tag in _BEAT_MOOD_PRIORS:
-        return tag
     warm_mass = probs.get("Happy", 0.0) + probs.get("Embarrassed", 0.0) + probs.get("Sexual1", 0.0)
+    sensual_mass = probs.get("Sexual1", 0.0) + probs.get("Sexual2", 0.0)
+    harsh_mass = probs.get("Angry", 0.0) + probs.get("Fearful", 0.0)
+    if tag in _BEAT_MOOD_PRIORS:
+        # P0 R18 calibration: if SLM defaulted an R18 beat to `serious`, let strong ONNX
+        # sensual/warm/heart evidence override `serious` when Angry+Fearful is clearly low.
+        if (
+            is_r18
+            and tag == "serious"
+            and harsh_mass < 0.22
+            and (
+                "balloon:heart" in (cues or "").lower()
+                or sensual_mass >= 0.48
+                or warm_mass >= 0.55
+            )
+        ):
+            pass
+        else:
+            return tag
     if "balloon:heart" in (cues or "").lower():
         return "affectionate"
-    if probs.get("Sexual1", 0.0) + probs.get("Sexual2", 0.0) >= 0.44:
+    if sensual_mass >= 0.44:
         return "intimate"
     if warm_mass >= 0.46 and (
         probs.get("Embarrassed", 0.0) >= 0.15 or probs.get("Sexual1", 0.0) >= 0.12
@@ -288,7 +310,7 @@ def _derive_scene_mood(probs: dict[str, float], *, cues: str = "", beat_mood_tag
         return "tense"
     if probs.get("Angry", 0.0) >= 0.48:
         return "angry"
-    return ""
+    return tag if tag in _BEAT_MOOD_PRIORS else ""
 
 
 def smooth_scene_emotions(
@@ -336,7 +358,18 @@ def smooth_scene_emotions(
         btag = (beat_map.get(lid) or "").strip().lower()
         if btag in _BEAT_MOOD_PRIORS:
             bp = _normalize_probs(_BEAT_MOOD_PRIORS[btag])
-            p = _normalize_probs({c: 0.62 * p[c] + 0.38 * bp[c] for c in EMOTION_CLASSES})
+            # P0 R18 calibration: dampen SLM `serious` prior when ONNX/rules strongly indicate
+            # sensual/warm/playful R18 delivery with no combat/shock turn.
+            bw = 0.38
+            if (
+                is_r18
+                and btag == "serious"
+                and not is_turn
+                and (p["Sexual1"] + p["Sexual2"] + p["Happy"] + p["Embarrassed"]) >= 0.50
+                and (p["Angry"] + p["Fearful"]) < 0.25
+            ):
+                bw = 0.12
+            p = _normalize_probs({c: (1.0 - bw) * p[c] + bw * bp[c] for c in EMOTION_CLASSES})
 
         base_probs.append(p)
 
@@ -441,6 +474,7 @@ def smooth_scene_emotions(
             p_smooth,
             cues=str(r.get("scene_cues") or ""),
             beat_mood_tag=beat_map.get(lid, ""),
+            is_r18=bool(r.get("is_r18")),
         )
         out[lid] = {
             "emotion": top_emo,
@@ -1487,6 +1521,7 @@ def annotate_lines_locally(
     skip_done: bool = True,
     model_path: Path | None = None,
     onnx_model_dir: Path | None = None,
+    precomputed_neural_probs: dict[int, dict[str, float]] | None = None,
     scene_smoothing: bool = True,
     use_scene_beats: bool = True,
     limit: int | None = None,
@@ -1625,19 +1660,36 @@ def annotate_lines_locally(
                 if spk_m:
                     speaker_beat_mood_by_lid[lid] = spk_m
 
-    # Universal CPU ONNX emotion model (preserve full 10-class probability vectors!)
+    # Universal ONNX emotion model (reuse cloud GPU precomputed probs when available!)
     neural_preds: dict[int, tuple[str, float]] = {}
     raw_probs_by_lid: dict[int, dict[str, float]] = {}
     neural_dist: Counter[str] = Counter()
-    onnx_model = OnnxEmotionModel.try_load(onnx_model_dir)
-    if onnx_model is not None:
-        all_texts = [r["jp_text"] for r in rows]
-        n_labels, n_confs, n_prob_dicts = onnx_model.predict_batch(all_texts, batch_size=64)
-        for r, nl, nc, pd in zip(rows, n_labels, n_confs, n_prob_dicts):
+    missing_onnx_rows: list[Any] = []
+    if precomputed_neural_probs:
+        for r in rows:
             lid = int(r["line_id"])
-            neural_preds[lid] = (nl, nc)
-            raw_probs_by_lid[lid] = pd
-            neural_dist[nl] += 1
+            pd = precomputed_neural_probs.get(lid)
+            if pd:
+                best_lbl = max(pd.items(), key=lambda kv: kv[1])[0]
+                best_conf = float(pd[best_lbl])
+                neural_preds[lid] = (best_lbl, best_conf)
+                raw_probs_by_lid[lid] = pd
+                neural_dist[best_lbl] += 1
+            else:
+                missing_onnx_rows.append(r)
+    else:
+        missing_onnx_rows = list(rows)
+
+    if missing_onnx_rows:
+        onnx_model = OnnxEmotionModel.try_load(onnx_model_dir)
+        if onnx_model is not None:
+            all_texts = [r["jp_text"] for r in missing_onnx_rows]
+            n_labels, n_confs, n_prob_dicts = onnx_model.predict_batch(all_texts, batch_size=64)
+            for r, nl, nc, pd in zip(missing_onnx_rows, n_labels, n_confs, n_prob_dicts):
+                lid = int(r["line_id"])
+                neural_preds[lid] = (nl, nc)
+                raw_probs_by_lid[lid] = pd
+                neural_dist[nl] += 1
 
     # Scene-level temporal smoothing + expression anchor + narrator/stage-cue context (Part A)
     smoothed_by_lid: dict[int, dict[str, Any]] = {}

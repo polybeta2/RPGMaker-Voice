@@ -27,7 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from rpgv.config import COLAB_DIR
+from rpgv.ai.scene_director import export_director_bundle, import_director_results
+from rpgv.config import COLAB_DIR, MODELS_DIR
 from rpgv.db import ProjectDB
 
 KAGGLE_T4X2_PROFILE: dict[str, Any] = {
@@ -238,7 +239,11 @@ def _wait_dataset_ready(dataset_ref: str, *, timeout_sec: int = 120) -> None:
         low = out.lower()
         if "ready" in low:
             return
-        if "error" in low or "failed" in low:
+        # Brand-new private datasets frequently return transient 403/404 for a few seconds during propagation
+        if any(tok in low for tok in ("403", "404", "forbidden", "not found", "502", "503", "504", "timeout")):
+            time.sleep(3.0)
+            continue
+        if res.returncode == 0 and ("error" in low or "failed" in low):
             raise RuntimeError(f"Kaggle dataset '{dataset_ref}' entered error state: {out}")
         time.sleep(3.0)
     raise TimeoutError(f"Timed out waiting for Kaggle dataset '{dataset_ref}' to become ready (last='{last_out}').")
@@ -820,3 +825,470 @@ def run_kaggle_synthesis(
         "total_audio_ms": total_audio_ms,
         "cancelled": False,
     }
+
+
+# ---------------------------------------------------------------------------
+# Kaggle Dual-T4 Cloud Scene Director + GPU Emotion Scoring (Stage 5A)
+# ---------------------------------------------------------------------------
+
+KAGGLE_DIRECTOR_DEFAULTS: dict[str, Any] = {
+    "accelerator": "NvidiaTeslaT4",
+    "base_model": "Qwen/Qwen3.5-4B",
+    "adapter_ref": "",  # Local `models/scene_director_lora` or HF repo id
+    "batch_size": 4,
+    "max_seq_len": 6144,
+    "max_new_tokens": 2048,
+    "checkpoint_scenes": 400,
+    "max_runtime_sec": 39600,
+}
+
+
+def kaggle_director_state_path(workspace_dir: Path) -> Path:
+    return Path(workspace_dir) / ".kaggle_director_state.json"
+
+
+def load_kaggle_director_state(workspace_dir: Path) -> dict[str, Any] | None:
+    p = kaggle_director_state_path(workspace_dir)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_kaggle_director_state(workspace_dir: Path, state: dict[str, Any]) -> None:
+    p = kaggle_director_state_path(workspace_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def resolve_default_director_model() -> tuple[str, str]:
+    """Return `(base_model, adapter_ref)` preferring local `models/scene_director_lora/director_meta.json`."""
+    local_lora = MODELS_DIR / "scene_director_lora"
+    meta_file = local_lora / "director_meta.json"
+    base_model = str(KAGGLE_DIRECTOR_DEFAULTS["base_model"])
+    adapter_ref = str(KAGGLE_DIRECTOR_DEFAULTS["adapter_ref"])
+    if meta_file.exists():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if meta.get("base_model"):
+                base_model = str(meta["base_model"])
+            if meta.get("adapter_ref"):
+                adapter_ref = str(meta["adapter_ref"])
+        except Exception:
+            pass
+    if not adapter_ref and (local_lora / "adapter_config.json").exists():
+        adapter_ref = str(local_lora)
+    return base_model, adapter_ref
+
+
+def get_kaggle_director_status(workspace_dir: Path, *, kernel_ref: str = "") -> dict[str, Any]:
+    """Query remote Kaggle Director kernel status."""
+    st = load_kaggle_director_state(workspace_dir)
+    ref = kernel_ref.strip() or (str(st.get("kernel_ref") or "") if st else "")
+    if not ref:
+        return {
+            "active": False,
+            "remote_status": "idle",
+            "raw_status": "",
+            "state": st,
+        }
+    res = _run_kaggle(["kernels", "status", ref], timeout=30, check=False)
+    raw = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+    remote_status = _parse_kernel_status_text(raw) if res.returncode == 0 else "error"
+    if st is not None:
+        st["remote_status"] = remote_status
+        st["last_checked_at"] = _utc_now()
+        save_kaggle_director_state(workspace_dir, st)
+    return {
+        "active": remote_status in ("queued", "running"),
+        "remote_status": remote_status,
+        "raw_status": raw,
+        "kernel_ref": ref,
+        "state": st,
+    }
+
+
+def submit_kaggle_director(
+    db: ProjectDB,
+    workspace_dir: Path,
+    *,
+    slug: str,
+    base_model: str = "",
+    adapter_ref: str = "",
+    scene_filter: Literal["all", "r18", "non_r18"] = "all",
+    tier_filter: str | None = None,
+    min_scene_lines: int = 3,
+    max_scene_lines: int = 160,
+    overwrite: bool = False,
+    limit_scenes: int | None = None,
+    include_emotion_lines: bool = True,
+    batch_size: int | None = None,
+    dataset_slug: str = "",
+    kernel_slug: str = "",
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Export compact gzipped scenes (~3-10 MB) and push a private Kaggle Dual-T4 Scene Director job."""
+
+    def _emit(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+        else:
+            print(msg, flush=True)
+
+    info = detect_kaggle_cli()
+    if not info["ready"]:
+        raise RuntimeError(info.get("error") or "Kaggle CLI is not authenticated.")
+    username = str(info["username"])
+
+    ws = Path(workspace_dir)
+    def_base, def_adapter = resolve_default_director_model()
+    eff_base = (base_model or def_base).strip()
+    eff_adapter = (adapter_ref or def_adapter).strip()
+    eff_bs = int(batch_size or KAGGLE_DIRECTOR_DEFAULTS["batch_size"])
+
+    job_id = f"dir_{int(time.time())}_{secrets.token_hex(3)}"
+    clean_slug = _sanitize_kaggle_slug(slug, max_len=24)
+    eff_ds_slug = _sanitize_kaggle_slug(dataset_slug or f"rpgv-dirwork-{clean_slug}")
+    eff_kn_slug = _sanitize_kaggle_slug(kernel_slug or f"rpgv-director-{clean_slug}")
+    dataset_ref = f"{username}/{eff_ds_slug}"
+    kernel_ref = f"{username}/{eff_kn_slug}"
+
+    reuse_map_path = ws / ".director_reuse_map.json.gz"
+
+    with tempfile.TemporaryDirectory(prefix="rpgv_kaggle_dir_") as tmp_root:
+        tmp = Path(tmp_root)
+        ds_dir = tmp / "dataset"
+        kn_dir = tmp / "kernel"
+        ds_dir.mkdir(parents=True, exist_ok=True)
+        kn_dir.mkdir(parents=True, exist_ok=True)
+
+        payload_gz = ds_dir / "director_payload.json.gz"
+        exp = export_director_bundle(
+            db,
+            payload_gz,
+            reuse_map_path=reuse_map_path,
+            scene_filter=scene_filter,
+            tier_filter=tier_filter,
+            min_scene_lines=min_scene_lines,
+            max_scene_lines=max_scene_lines,
+            overwrite=overwrite,
+            limit_scenes=limit_scenes,
+            include_emotion_lines=include_emotion_lines,
+        )
+        if exp["canonical_scenes"] == 0:
+            return {
+                "submitted": False,
+                "reason": "no_pending_scenes",
+                "export": exp,
+            }
+
+        # Pack local LoRA adapter directory into dataset if adapter_ref is a local path
+        cfg_adapter_ref = eff_adapter
+        if eff_adapter and Path(eff_adapter).is_dir():
+            adapter_tar = ds_dir / "adapter.tar"
+            with tarfile.open(adapter_tar, "w") as tf:
+                for fp in sorted(Path(eff_adapter).iterdir()):
+                    if fp.is_file():
+                        tf.add(str(fp), arcname=fp.name)
+            cfg_adapter_ref = ""  # Worker auto-discovers unpacked adapter_config.json under /kaggle/input
+
+        # Optionally pack local ModernBERT-ja-30m ONNX emotion model for fast cloud scoring
+        onnx_dir = MODELS_DIR / "universal_style_ja"
+        packed_onnx = False
+        if include_emotion_lines and (onnx_dir / "model_int8.onnx").exists():
+            onnx_tar = ds_dir / "universal_style_ja.tar"
+            with tarfile.open(onnx_tar, "w") as tf:
+                for name in ("model_int8.onnx", "tokenizer.json", "labels.json"):
+                    fp = onnx_dir / name
+                    if fp.exists():
+                        tf.add(str(fp), arcname=name)
+            packed_onnx = True
+
+        dir_cfg = {
+            "job_id": job_id,
+            "base_model": eff_base,
+            "adapter_ref": cfg_adapter_ref,
+            "model_used_label": f"kaggle-slm:{Path(eff_adapter).name if eff_adapter else eff_base.split('/')[-1]}",
+            "batch_size": eff_bs,
+            "max_seq_len": int(KAGGLE_DIRECTOR_DEFAULTS["max_seq_len"]),
+            "max_new_tokens": int(KAGGLE_DIRECTOR_DEFAULTS["max_new_tokens"]),
+            "checkpoint_scenes": int(KAGGLE_DIRECTOR_DEFAULTS["checkpoint_scenes"]),
+            "max_runtime_sec": int(KAGGLE_DIRECTOR_DEFAULTS["max_runtime_sec"]),
+        }
+        (ds_dir / "director_config.json").write_text(
+            json.dumps(dir_cfg, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        (ds_dir / "dataset-metadata.json").write_text(
+            json.dumps(
+                {"title": eff_ds_slug, "id": dataset_ref, "licenses": [{"name": "CC0-1.0"}]},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        _emit(
+            f"[kaggle-director] Uploading private dataset '{dataset_ref}' "
+            f"({exp['canonical_scenes']} canonical scenes / {exp['bundle_mb']} MB, "
+            f"reuse={exp['reused_scenes_planned']}, onnx={packed_onnx})..."
+        )
+        ver_res = _run_kaggle(
+            ["datasets", "version", "-p", str(ds_dir), "-m", f"director {job_id}", "-d", "-r", "skip"],
+            timeout=300,
+            check=False,
+        )
+        if ver_res.returncode != 0:
+            _run_kaggle(["datasets", "create", "-p", str(ds_dir), "-r", "skip"], timeout=300, check=True)
+        _wait_dataset_ready(dataset_ref, timeout_sec=120)
+
+        shutil.copy2(COLAB_DIR / "cloud_director_worker.py", kn_dir / "cloud_director_worker.py")
+        (kn_dir / "kernel-metadata.json").write_text(
+            json.dumps(
+                {
+                    "id": kernel_ref,
+                    "title": eff_kn_slug,
+                    "code_file": "cloud_director_worker.py",
+                    "language": "python",
+                    "kernel_type": "script",
+                    "is_private": True,
+                    "enable_gpu": True,
+                    "enable_tpu": False,
+                    "enable_internet": True,
+                    "dataset_sources": [dataset_ref],
+                    "competition_sources": [],
+                    "kernel_sources": [],
+                    "model_sources": [],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        _emit(
+            f"[kaggle-director] Pushing private T4x2 kernel '{kernel_ref}' "
+            f"(model={eff_base}, batch={eff_bs})..."
+        )
+        push_res = _run_kaggle(
+            ["kernels", "push", "-p", str(kn_dir), "--accelerator", str(KAGGLE_DIRECTOR_DEFAULTS["accelerator"])],
+            timeout=120,
+            check=True,
+        )
+        _emit(f"[kaggle-director] {(push_res.stdout or '').strip()}")
+
+    state: dict[str, Any] = {
+        "submitted": True,
+        "job_id": job_id,
+        "username": username,
+        "dataset_ref": dataset_ref,
+        "kernel_ref": kernel_ref,
+        "base_model": eff_base,
+        "adapter_ref": eff_adapter,
+        "canonical_scenes": exp["canonical_scenes"],
+        "reused_scenes_planned": exp["reused_scenes_planned"],
+        "bundle_mb": exp["bundle_mb"],
+        "scene_filter": scene_filter,
+        "tier_filter": tier_filter,
+        "submitted_at": _utc_now(),
+        "remote_status": "queued",
+        "pulled": False,
+    }
+    save_kaggle_director_state(ws, state)
+    return state
+
+
+def pull_kaggle_director_results(
+    db: ProjectDB,
+    workspace_dir: Path,
+    *,
+    kernel_ref: str = "",
+    run_local_fusion: bool = True,
+    overwrite_lines: bool = False,
+    cleanup_remote: bool = False,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Download `director_part_*.json.gz` from Kaggle, import Scene Beat Maps, and run local fusion."""
+
+    def _emit(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+        else:
+            print(msg, flush=True)
+
+    ws = Path(workspace_dir)
+    st = load_kaggle_director_state(ws) or {}
+    ref = kernel_ref.strip() or str(st.get("kernel_ref") or "")
+    if not ref:
+        raise RuntimeError("No Kaggle director kernel reference found. Submit a director job first.")
+
+    with tempfile.TemporaryDirectory(prefix="rpgv_kaggle_dir_pull_") as tmp_root:
+        dl_dir = Path(tmp_root)
+        _emit(f"[kaggle-director] Downloading outputs from '{ref}'...")
+        _run_kaggle(["kernels", "output", ref, "-p", str(dl_dir)], timeout=300, check=True)
+
+        reuse_map_path = ws / ".director_reuse_map.json.gz"
+        onnx_dir = MODELS_DIR / "universal_style_ja"
+        r18_model = MODELS_DIR / "local_style_r18.joblib"
+        imp = import_director_results(
+            db,
+            dl_dir,
+            reuse_map_path=reuse_map_path if reuse_map_path.exists() else None,
+            model_label=str(st.get("base_model") or "kaggle-slm"),
+            run_local_fusion=run_local_fusion,
+            scene_filter=st.get("scene_filter") or "all",
+            tier_filter=st.get("tier_filter"),
+            overwrite_lines=overwrite_lines,
+            onnx_model_dir=onnx_dir if onnx_dir.exists() else None,
+            model_path=r18_model if r18_model.exists() else None,
+        )
+
+    if st:
+        st["pulled"] = True
+        st["pulled_at"] = _utc_now()
+        st["last_import"] = {
+            "imported_scenes": imp["imported_scenes"],
+            "reused_scenes": imp["reused_scenes"],
+            "beats_created": imp["beats_created"],
+            "precomputed_emotion_lines": imp["precomputed_emotion_lines"],
+        }
+        save_kaggle_director_state(ws, st)
+
+    if cleanup_remote:
+        cleanup_kaggle_director(ws)
+
+    _emit(
+        f"[kaggle-director] Imported {imp['imported_scenes']} scenes "
+        f"(+{imp['reused_scenes']} reused, {imp['beats_created']} beats, "
+        f"{imp['precomputed_emotion_lines']} cloud emotion probs)."
+    )
+    return imp
+
+
+def cleanup_kaggle_director(
+    workspace_dir: Path,
+    *,
+    delete_dataset: bool = True,
+    delete_kernel: bool = True,
+) -> dict[str, Any]:
+    """Delete temporary private Kaggle Director dataset & kernel."""
+    ws = Path(workspace_dir)
+    st = load_kaggle_director_state(ws) or {}
+    ds_ref = str(st.get("dataset_ref") or "")
+    kn_ref = str(st.get("kernel_ref") or "")
+    deleted_ds = False
+    deleted_kn = False
+    errors: list[str] = []
+
+    if delete_kernel and kn_ref:
+        try:
+            r = _run_kaggle(["kernels", "delete", kn_ref, "--yes"], timeout=60, check=False)
+            deleted_kn = r.returncode == 0
+        except Exception as exc:
+            errors.append(f"kernel_delete: {exc}")
+
+    if delete_dataset and ds_ref:
+        try:
+            r = _run_kaggle(["datasets", "delete", ds_ref, "--yes"], timeout=60, check=False)
+            deleted_ds = r.returncode == 0
+        except Exception as exc:
+            errors.append(f"dataset_delete: {exc}")
+
+    p = kaggle_director_state_path(ws)
+    if p.exists() and delete_kernel and delete_dataset:
+        p.unlink(missing_ok=True)
+
+    return {
+        "dataset_ref": ds_ref,
+        "kernel_ref": kn_ref,
+        "deleted_dataset": deleted_ds,
+        "deleted_kernel": deleted_kn,
+        "errors": errors,
+    }
+
+
+def run_kaggle_director(
+    db: ProjectDB,
+    workspace_dir: Path,
+    *,
+    slug: str,
+    base_model: str = "",
+    adapter_ref: str = "",
+    scene_filter: Literal["all", "r18", "non_r18"] = "all",
+    tier_filter: str | None = None,
+    overwrite: bool = False,
+    overwrite_lines: bool = False,
+    limit_scenes: int | None = None,
+    include_emotion_lines: bool = True,
+    batch_size: int | None = None,
+    poll_interval: int = 20,
+    cleanup_remote: bool = True,
+    cancel_event: threading.Event | None = None,
+    log_fn: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """One-click End-to-End Free Kaggle Dual-T4 Scene Director + Local Fusion."""
+
+    def _emit(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+        else:
+            print(msg, flush=True)
+
+    ws = Path(workspace_dir)
+    sub = submit_kaggle_director(
+        db,
+        ws,
+        slug=slug,
+        base_model=base_model,
+        adapter_ref=adapter_ref,
+        scene_filter=scene_filter,
+        tier_filter=tier_filter,
+        overwrite=overwrite,
+        limit_scenes=limit_scenes,
+        include_emotion_lines=include_emotion_lines,
+        batch_size=batch_size,
+        log_fn=_emit,
+    )
+    if not sub.get("submitted"):
+        return sub
+
+    kref = str(sub["kernel_ref"])
+    n_scenes = int(sub["canonical_scenes"])
+    t0 = time.monotonic()
+    if on_progress:
+        on_progress(0, n_scenes, f"Kaggle T4x2 directing {n_scenes} scenes...")
+
+    final_status = "unknown"
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return {"cancelled": True, "kernel_ref": kref}
+        st = get_kaggle_director_status(ws, kernel_ref=kref)
+        rs = str(st["remote_status"])
+        el_m = (time.monotonic() - t0) / 60.0
+        _emit(f"[kaggle-director] status={rs} elapsed={el_m:.1f}m ({kref})")
+        if rs in ("complete", "error", "cancelled"):
+            final_status = rs
+            break
+        time.sleep(max(5, int(poll_interval)))
+
+    if final_status != "complete":
+        try:
+            imp = pull_kaggle_director_results(
+                db, ws, kernel_ref=kref, run_local_fusion=True, overwrite_lines=overwrite_lines, log_fn=_emit
+            )
+            return {"status": final_status, "partial_import": imp}
+        except Exception:
+            raise RuntimeError(f"Kaggle director kernel '{kref}' ended with status '{final_status}'.")
+
+    imp = pull_kaggle_director_results(
+        db,
+        ws,
+        kernel_ref=kref,
+        run_local_fusion=True,
+        overwrite_lines=overwrite_lines,
+        cleanup_remote=cleanup_remote,
+        log_fn=_emit,
+    )
+    if on_progress:
+        on_progress(n_scenes, n_scenes, f"Imported {imp['imported_scenes']} scenes & fused styles")
+    return imp

@@ -942,3 +942,154 @@ def stop_gpu_pool(sessions: list[str] | None = None) -> None:
 
     for sf in state_files:
         clear_cloud_state(sf)
+
+
+def run_colab_director(
+    db: Any,
+    workspace_dir: Path,
+    *,
+    gpu: str = "L4",
+    session: str = "rpgvoice-director",
+    reuse_session: bool = False,
+    keep_alive: bool = False,
+    base_model: str = "",
+    adapter_ref: str = "",
+    scene_filter: Literal["all", "r18", "non_r18"] = "all",
+    tier_filter: str | None = None,
+    overwrite: bool = False,
+    overwrite_lines: bool = False,
+    limit_scenes: int | None = None,
+    include_emotion_lines: bool = True,
+    batch_size: int = 8,
+) -> dict[str, Any]:
+    """Export compact gzipped scenes, run `colab/cloud_director_worker.py` on Colab GPU, download & fuse locally.
+
+    Always stops Colab GPU billing in `finally` unless `keep_alive=True`.
+    """
+    import tarfile
+    import tempfile
+
+    from rpgv.ai.scene_director import export_director_bundle, import_director_results
+    from rpgv.cloud.kaggle_ctl import resolve_default_director_model
+    from rpgv.config import MODELS_DIR
+
+    ws = Path(workspace_dir)
+    def_base, def_adapter = resolve_default_director_model()
+    eff_base = (base_model or def_base).strip()
+    eff_adapter = (adapter_ref or def_adapter).strip()
+    reuse_map_path = ws / ".director_reuse_map.json.gz"
+
+    with tempfile.TemporaryDirectory(prefix="rpgv_colab_dir_") as tmp_root:
+        tmp = Path(tmp_root)
+        payload_gz = tmp / "director_payload.json.gz"
+        exp = export_director_bundle(
+            db,
+            payload_gz,
+            reuse_map_path=reuse_map_path,
+            scene_filter=scene_filter,
+            tier_filter=tier_filter,
+            overwrite=overwrite,
+            limit_scenes=limit_scenes,
+            include_emotion_lines=include_emotion_lines,
+        )
+        if exp["canonical_scenes"] == 0:
+            return {"ran": False, "reason": "no_pending_scenes", "export": exp}
+
+        # Stage remote files in /tmp/rpgv_director on Colab
+        started_new = False
+        if not reuse_session:
+            print(f"=== Starting Colab {gpu} session '{session}' for Scene Director ===", flush=True)
+            _run_colab(["start", "--gpu", gpu, "-s", session], timeout=300)
+            started_new = True
+
+        try:
+            _run_colab(
+                ["exec", "-s", session, "--timeout", "60", "-c", "import os; os.makedirs('/tmp/rpgv_director/out', exist_ok=True)"],
+                timeout=90,
+            )
+            _run_colab(["upload", "-s", session, str(payload_gz), "/tmp/rpgv_director/director_payload.json.gz"], timeout=180)
+            _run_colab(["upload", "-s", session, str(COLAB_DIR / "cloud_director_worker.py"), "/tmp/rpgv_director/cloud_director_worker.py"], timeout=90)
+
+            remote_adapter = eff_adapter
+            if eff_adapter and Path(eff_adapter).is_dir():
+                atar = tmp / "adapter.tar"
+                with tarfile.open(atar, "w") as tf:
+                    for fp in sorted(Path(eff_adapter).iterdir()):
+                        if fp.is_file():
+                            tf.add(str(fp), arcname=fp.name)
+                _run_colab(["upload", "-s", session, str(atar), "/tmp/rpgv_director/adapter.tar"], timeout=180)
+                _run_colab(
+                    ["exec", "-s", session, "--timeout", "60", "-c", "import tarfile; tarfile.open('/tmp/rpgv_director/adapter.tar').extractall('/tmp/rpgv_director/adapter')"],
+                    timeout=90,
+                )
+                remote_adapter = "/tmp/rpgv_director/adapter"
+
+            onnx_arg = ""
+            onnx_dir = MODELS_DIR / "universal_style_ja"
+            if include_emotion_lines and (onnx_dir / "model_int8.onnx").exists():
+                otar = tmp / "universal_style_ja.tar"
+                with tarfile.open(otar, "w") as tf:
+                    for name in ("model_int8.onnx", "tokenizer.json", "labels.json"):
+                        fp = onnx_dir / name
+                        if fp.exists():
+                            tf.add(str(fp), arcname=name)
+                _run_colab(["upload", "-s", session, str(otar), "/tmp/rpgv_director/onnx.tar"], timeout=180)
+                _run_colab(
+                    ["exec", "-s", session, "--timeout", "60", "-c", "import tarfile; tarfile.open('/tmp/rpgv_director/onnx.tar').extractall('/tmp/rpgv_director/onnx')"],
+                    timeout=90,
+                )
+                onnx_arg = " --onnx-dir /tmp/rpgv_director/onnx"
+
+            cfg_obj = {
+                "base_model": eff_base,
+                "adapter_ref": remote_adapter,
+                "model_used_label": f"colab-slm:{Path(eff_adapter).name if eff_adapter else eff_base.split('/')[-1]}",
+                "batch_size": max(1, int(batch_size)),
+                "max_seq_len": 4096,
+                "max_new_tokens": 1024,
+                "checkpoint_scenes": 500,
+            }
+            cfg_p = tmp / "director_config.json"
+            cfg_p.write_text(json.dumps(cfg_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+            _run_colab(["upload", "-s", session, str(cfg_p), "/tmp/rpgv_director/director_config.json"], timeout=90)
+
+            hf_tok = _load_hf_token()
+            run_code = (
+                "import os, subprocess, tarfile\n"
+                f"os.environ['HF_TOKEN'] = {hf_tok!r}\n"
+                "cmd = 'python3 /tmp/rpgv_director/cloud_director_worker.py "
+                "--payload /tmp/rpgv_director/director_payload.json.gz "
+                "--config /tmp/rpgv_director/director_config.json "
+                f"--out-dir /tmp/rpgv_director/out{onnx_arg}'\n"
+                "subprocess.check_call(cmd, shell=True)\n"
+                "with tarfile.open('/tmp/rpgv_director/results.tar', 'w') as tf:\n"
+                "    tf.add('/tmp/rpgv_director/out', arcname='.')\n"
+            )
+            print(f"=== Running Scene Director on Colab {gpu} ({exp['canonical_scenes']} scenes / {exp['bundle_mb']} MB) ===", flush=True)
+            _run_colab(["exec", "-s", session, "--timeout", "7200", "-c", run_code], timeout=7300)
+
+            res_tar = tmp / "results.tar"
+            _run_colab(["download", "-s", session, "/tmp/rpgv_director/results.tar", str(res_tar)], timeout=300)
+            res_dir = tmp / "results"
+            res_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(res_tar, "r") as tf:
+                tf.extractall(res_dir)
+
+            r18_model = MODELS_DIR / "local_style_r18.joblib"
+            imp = import_director_results(
+                db,
+                res_dir,
+                reuse_map_path=reuse_map_path if reuse_map_path.exists() else None,
+                model_label=cfg_obj["model_used_label"],
+                run_local_fusion=True,
+                scene_filter=scene_filter,
+                tier_filter=tier_filter,
+                overwrite_lines=overwrite_lines,
+                onnx_model_dir=onnx_dir if onnx_dir.exists() else None,
+                model_path=r18_model if r18_model.exists() else None,
+            )
+            return {"ran": True, "export": exp, "import": imp}
+        finally:
+            if started_new and not keep_alive:
+                print(f"=== Stopping Colab director session '{session}' (stopping billing) ===", flush=True)
+                _run_colab(["stop", "-s", session], check=False, timeout=60)

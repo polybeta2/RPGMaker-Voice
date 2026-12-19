@@ -15,6 +15,7 @@ WORKSPACES_DIR = ROOT_DIR / "workspaces"
 TOOLS_DIR = ROOT_DIR / "tools"
 TEMPLATES_DIR = ROOT_DIR / "templates"
 COLAB_DIR = ROOT_DIR / "colab"
+MODELS_DIR = ROOT_DIR / "models"
 WEB_DIST_DIR = ROOT_DIR / "web" / "dist"
 DEFAULT_CLOUD_STATE_PATH = ROOT_DIR / ".cloud_state.json"
 

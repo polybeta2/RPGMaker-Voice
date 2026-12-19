@@ -29,6 +29,8 @@ Japanese Irodori-TTS v5 tag generation.
 from __future__ import annotations
 
 import asyncio
+import gzip
+import json
 import re
 import time
 from collections import Counter, defaultdict
@@ -62,10 +64,10 @@ You read an ENTIRE scene transcript in chronological order (including narrator s
 Do NOT rewrite dialogue lines. Segment the scene into 1-8 coherent emotional beats (`beats`) covering every line_id from first to last.
 
 RULES:
-1. Before choosing `mood_tag`, write a tiny `why` (<=22 Japanese chars) identifying what is happening AND each speaker's actual awareness/perspective.
+1. Before choosing `mood_tag`, write a tiny `why` (<=22 Japanese chars) identifying what is happening AND each speaker's actual awareness/perspective, followed by `mood_ja` (<=32 Japanese chars describing the vocal nuance).
 2. PER-SPEAKER PERSPECTIVE: Different speakers in the SAME beat can hold different emotions! E.g. if S2 notices a strange time-loop or danger while S1 is completely unaware and cheerfully wanting pizza/snacks, keep S1 playful/lighthearted — NEVER project S2's tension onto unaware S1!
-3. Choose `mood_tag` strictly from: affectionate, playful, gentle, comedic, intimate, sad, tense, angry, serious, neutral.
-4. ARCHAIC / PROUD CHARACTERS IN DAILY/COMEDIC SCENES: Characters using 余/貴様/のじゃ/ぞ who are eating, joking, visiting a festival, or being tsundere are NOT genuinely stern or angry! Use `playful`/`comedic`/`affectionate`/`gentle`, and write softened composite Japanese moods like "偉そうにしつつ食い気と可愛さが滲む" or "甘えるように柔らかく、強がっても可愛らしさを残す" — NEVER cold/harsh "威厳ある口調で" unless the scene is truly hostile/solemn.
+3. Choose `mood_tag` strictly from: affectionate, playful, gentle, comedic, intimate, sad, tense, angry, serious, neutral — consistent with `why` and `mood_ja`.
+4. ARCHAIC / PROUD / SEDUCTIVE CHARACTERS: Characters using 余/貴様/のじゃ/ぞ who are eating, joking, visiting a festival, flirting, teasing, or being tsundere are NOT genuinely stern or angry! Similarly, in sensual, teasing, affectionate, or intimate R18 scenes, NEVER default to `serious` merely because a speaker uses commanding/proud wording — use `intimate`/`playful`/`gentle`/`affectionate`, and write softened composite Japanese moods like "偉そうにしつつ食い気と可愛さが滲む" or "甘えるように柔らかく、強がっても可愛らしさを残す".
 5. Split into a new beat ONLY when atmosphere or a speaker's emotional state genuinely shifts (e.g. face change `f*`, BGM change, shock, confession, sudden conflict).
 6. In `speaker_moods`, use ONLY the exact short speaker aliases (`S1`, `S2`, ...) shown in `SPEAKERS:` (NEVER invent suffixed keys like `S1_2`; split into two beats instead). Each value must be natural Japanese vocal delivery guidance (8-40 chars).
 7. Keep ALL Japanese fields (`scene_mood`, `why`, `mood_ja`, `speaker_moods`) in idiomatic Japanese ONLY (<=36 chars for `scene_mood`/`mood_ja`; NEVER use Chinese words like 女僕/魯卡 — use メイド/ルカ).
@@ -78,8 +80,8 @@ Return STRICT JSON ONLY:
       "start_line_id": 1001,
       "end_line_id": 1018,
       "why": "ピザを巡る軽口・S1は異変を知らず上機嫌",
-      "mood_tag": "playful",
       "mood_ja": "照れ隠しの欲張り",
+      "mood_tag": "playful",
       "speaker_moods": {
         "S1": "偉そうにしつつ食い気と可愛さが滲む強がり口調",
         "S2": "戸惑いながらも優しくツッコむ柔らかな声"
@@ -851,4 +853,477 @@ async def run_hybrid_scene_annotation(
         "updated": loc_res.get("updated", 0),
         "scene_beats_applied": loc_res.get("scene_beats_applied", 0),
         "cancelled": False,
+    }
+
+
+def _query_target_scenes_and_reuse(
+    db: ProjectDB,
+    *,
+    scene_filter: Literal["all", "r18", "non_r18"] = "all",
+    tier_filter: str | None = None,
+    min_scene_lines: int = 3,
+    overwrite: bool = False,
+    limit_scenes: int | None = None,
+) -> tuple[
+    list[tuple[str, Any, int]],
+    dict[tuple[str, Any, int], list[dict[str, Any]]],
+    list[tuple[str, Any, int]],
+    dict[tuple[str, Any, int], list[tuple[tuple[str, Any, int], list[tuple[dict[str, Any], dict[str, Any]]]]]],
+    int,
+]:
+    """Shared scene selection + cross-scene fingerprint dedup planner (used by Cloud Director export)."""
+    clauses = [
+        "l.status != 'skipped'",
+        "(s.enabled IS NULL OR s.enabled = 1)",
+        "l.jp_text IS NOT NULL AND l.jp_text != ''",
+        "l.source_file NOT LIKE 'Scripts.%'",
+    ]
+    params: list[Any] = []
+    if tier_filter and tier_filter != "all":
+        clauses.append("s.role_tier = ?")
+        params.append(tier_filter)
+
+    cte_sql = """
+    WITH r18_events AS (
+        SELECT DISTINCT source_file, event_id
+        FROM lines
+        WHERE event_id IS NOT NULL
+          AND source_file NOT LIKE 'Scripts.%'
+          AND (
+              LOWER(COALESCE(picture_name, '')) LIKE 'ev_%'
+              OR LOWER(COALESCE(picture_name, '')) LIKE 'cg_%'
+              OR LOWER(COALESCE(picture_name, '')) LIKE '%_h%'
+              OR COALESCE(jp_text, '') LIKE '%♡%'
+              OR COALESCE(jp_text, '') LIKE '%♥%'
+          )
+    )
+    """
+    is_r18_expr = "(re.event_id IS NOT NULL)"
+    if scene_filter == "r18":
+        clauses.append(is_r18_expr)
+    elif scene_filter == "non_r18":
+        clauses.append(f"NOT {is_r18_expr}")
+
+    cand_rows = db.conn.execute(
+        f"""
+        {cte_sql}
+        SELECT l.source_file, l.event_id, l.page_index, COUNT(*) AS enabled_cnt
+        FROM lines l
+        LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+        LEFT JOIN r18_events re ON re.source_file = l.source_file AND re.event_id = l.event_id
+        WHERE {' AND '.join(clauses)}
+        GROUP BY l.source_file, l.event_id, l.page_index
+        HAVING COUNT(*) >= ?
+        ORDER BY l.source_file ASC, l.event_id ASC, l.page_index ASC
+        """,
+        [*params, max(1, int(min_scene_lines))],
+    ).fetchall()
+
+    existing_keys = set() if overwrite else set(db.get_all_scene_beats().keys())
+    target_scenes: list[tuple[str, Any, int]] = []
+    skipped_cached = 0
+    for r in cand_rows:
+        sk = (str(r["source_file"]), r["event_id"], int(r["page_index"] or 0))
+        if db.make_scene_key(*sk) in existing_keys:
+            skipped_cached += 1
+            continue
+        target_scenes.append(sk)
+        if limit_scenes and limit_scenes > 0 and len(target_scenes) >= limit_scenes:
+            break
+
+    if not target_scenes:
+        return [], {}, [], {}, skipped_cached
+
+    target_scene_set = set(target_scenes)
+    target_files = sorted({sf for sf, _, _ in target_scenes})
+    scene_rows_map: dict[tuple[str, Any, int], list[dict[str, Any]]] = defaultdict(list)
+    for f_start in range(0, len(target_files), 400):
+        f_chunk = target_files[f_start : f_start + 400]
+        ph = ",".join("?" for _ in f_chunk)
+        rows = db.conn.execute(
+            f"""
+            SELECT l.line_id, l.source_file, l.event_id, l.page_index, l.cmd_index,
+                   l.face_name, l.face_index, l.picture_name,
+                   COALESCE(l.bgm_name, '') AS bgm_name,
+                   COALESCE(l.scene_cues, '') AS scene_cues,
+                   l.speaker_id, l.jp_text, l.clean_text,
+                   COALESCE(s.display_name, l.speaker_id, 'Narrator') AS display_name,
+                   COALESCE(s.persona_summary, '') AS persona_summary
+            FROM lines l
+            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+            WHERE l.status != 'skipped' AND l.source_file IN ({ph})
+            ORDER BY l.source_file ASC, l.event_id ASC, l.page_index ASC, l.cmd_index ASC, l.line_id ASC
+            """,
+            f_chunk,
+        ).fetchall()
+        for r in rows:
+            sk = (str(r["source_file"]), r["event_id"], int(r["page_index"] or 0))
+            if sk in target_scene_set:
+                scene_rows_map[sk].append(dict(r))
+
+    ordered_by_len = sorted(
+        target_scenes,
+        key=lambda sk: (-sum(1 for r in scene_rows_map.get(sk, []) if str(r.get("jp_text") or "").strip()), sk),
+    )
+    canonical_scenes: list[tuple[str, Any, int]] = []
+    reuse_dependents: dict[
+        tuple[str, Any, int],
+        list[tuple[tuple[str, Any, int], list[tuple[dict[str, Any], dict[str, Any]]]]],
+    ] = defaultdict(list)
+    sig_to_canonicals: dict[str, list[tuple[str, Any, int]]] = defaultdict(list)
+
+    for sk in ordered_by_len:
+        s_rows = scene_rows_map.get(sk) or []
+        voiced_sigs = [_norm_line_sig(r) for r in s_rows if str(r.get("jp_text") or "").strip()]
+        n_voiced = len(voiced_sigs)
+        matched_parent: tuple[str, Any, int] | None = None
+        matched_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        if n_voiced >= 3:
+            cand_hits: Counter[tuple[str, Any, int]] = Counter()
+            uniq_sigs = set(voiced_sigs)
+            for sig in uniq_sigs:
+                for c_sk in sig_to_canonicals.get(sig, ()):
+                    cand_hits[c_sk] += 1
+            min_hits = max(2, int(len(uniq_sigs) * 0.60))
+            for c_sk, hcnt in cand_hits.most_common(6):
+                if hcnt < min_hits:
+                    break
+                pairs = _match_subsequence_rows(scene_rows_map[c_sk], s_rows)
+                if len(pairs) / float(n_voiced) >= 0.80:
+                    matched_parent = c_sk
+                    matched_pairs = pairs
+                    break
+        if matched_parent is not None:
+            reuse_dependents[matched_parent].append((sk, matched_pairs))
+        else:
+            canonical_scenes.append(sk)
+            for sig in set(voiced_sigs):
+                sig_to_canonicals[sig].append(sk)
+
+    return target_scenes, scene_rows_map, canonical_scenes, reuse_dependents, skipped_cached
+
+
+def export_director_bundle(
+    db: ProjectDB,
+    out_gz_path: Path,
+    *,
+    reuse_map_path: Path | None = None,
+    scene_filter: Literal["all", "r18", "non_r18"] = "all",
+    tier_filter: str | None = None,
+    min_scene_lines: int = 3,
+    max_scene_lines: int = 160,
+    overwrite: bool = False,
+    limit_scenes: int | None = None,
+    include_emotion_lines: bool = True,
+    overwrite_lines: bool = False,
+    skip_done: bool = True,
+) -> dict[str, Any]:
+    """Export compact gzipped scene bundle (~3-10 MB even for 250k-line mega-RPGs) for Cloud SLM Director.
+
+    Deduplicates subset/rematch scenes locally before export so the remote GPU processes only
+    unique canonical scenes. Optionally embeds `emotion_lines` (`[[line_id, jp_text], ...]`) so the
+    remote GPU can also run ModernBERT-ja-30m emotion classification in ~15 seconds.
+    """
+    t0 = time.monotonic()
+    target_scenes, scene_rows_map, canonical_scenes, reuse_dependents, skipped_cached = (
+        _query_target_scenes_and_reuse(
+            db,
+            scene_filter=scene_filter,
+            tier_filter=tier_filter,
+            min_scene_lines=min_scene_lines,
+            overwrite=overwrite,
+            limit_scenes=limit_scenes,
+        )
+    )
+
+    win_sz = max(20, int(max_scene_lines))
+    exported_scenes: list[dict[str, Any]] = []
+    total_windows = 0
+    for sk in canonical_scenes:
+        s_rows = scene_rows_map.get(sk) or []
+        if not s_rows:
+            continue
+        skey = db.make_scene_key(*sk)
+        win_list: list[dict[str, Any]] = []
+        for wi, start in enumerate(range(0, len(s_rows), win_sz)):
+            win_rows = s_rows[start : start + win_sz]
+            user_prompt, alias_to_spk = _format_scene_transcript(sk, win_rows, prev_beat_summary="")
+            win_list.append({
+                "window_idx": wi,
+                "user_prompt": user_prompt,
+                "alias_to_spk": alias_to_spk,
+                "line_ids": [int(r["line_id"]) for r in win_rows],
+            })
+            total_windows += 1
+        exported_scenes.append({
+            "scene_key": skey,
+            "source_file": sk[0],
+            "event_id": sk[1],
+            "page_index": sk[2],
+            "n_lines": len(s_rows),
+            "windows": win_list,
+        })
+
+    # Optional emotion lines for GPU-accelerated ModernBERT inference in the same cloud job
+    emotion_lines: list[list[Any]] = []
+    if include_emotion_lines:
+        e_clauses = [
+            "l.status != 'skipped'",
+            "(s.enabled IS NULL OR s.enabled = 1)",
+            "l.jp_text IS NOT NULL AND l.jp_text != ''",
+        ]
+        e_params: list[Any] = []
+        if skip_done:
+            e_clauses.append("l.status != 'done'")
+        if not overwrite_lines:
+            e_clauses.append("(l.style_caption IS NULL OR l.style_caption = '')")
+        if tier_filter and tier_filter != "all":
+            e_clauses.append("s.role_tier = ?")
+            e_params.append(tier_filter)
+        erows = db.conn.execute(
+            f"""
+            SELECT l.line_id, l.jp_text
+            FROM lines l
+            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+            WHERE {' AND '.join(e_clauses)}
+            ORDER BY l.line_id ASC
+            """,
+            e_params,
+        ).fetchall()
+        emotion_lines = [[int(r["line_id"]), str(r["jp_text"])] for r in erows]
+
+    payload = {
+        "schema_version": 1,
+        "system_prompt": _SCENE_DIRECTOR_SYSTEM,
+        "canonical_scenes": exported_scenes,
+        "emotion_lines": emotion_lines,
+    }
+    out_gz_path = Path(out_gz_path)
+    out_gz_path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(out_gz_path, "wt", encoding="utf-8", compresslevel=6) as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+
+    # Persist local reuse & window metadata map so import_director_results() projects cleanly
+    reused_count = sum(len(v) for v in reuse_dependents.values())
+    if reuse_map_path is not None:
+        reuse_records: dict[str, list[dict[str, Any]]] = {}
+        for parent_sk, deps in reuse_dependents.items():
+            pkey = db.make_scene_key(*parent_sk)
+            dep_list: list[dict[str, Any]] = []
+            for dep_sk, pairs in deps:
+                dep_rows = scene_rows_map.get(dep_sk) or []
+                dep_list.append({
+                    "source_file": dep_sk[0],
+                    "event_id": dep_sk[1],
+                    "page_index": dep_sk[2],
+                    "matched_pairs": [
+                        [
+                            {"line_id": int(sr["line_id"]), "speaker_id": str(sr.get("speaker_id") or "")},
+                            {"line_id": int(tr["line_id"]), "speaker_id": str(tr.get("speaker_id") or "")},
+                        ]
+                        for sr, tr in pairs
+                    ],
+                    "tgt_lids": [int(r["line_id"]) for r in dep_rows],
+                })
+            reuse_records[pkey] = dep_list
+
+        # Also save compact per-window speaker lookup for accurate alias remapping on import
+        win_meta: dict[str, list[dict[str, Any]]] = {}
+        for sc in exported_scenes:
+            win_meta[sc["scene_key"]] = [
+                {
+                    "window_idx": w["window_idx"],
+                    "alias_to_spk": w["alias_to_spk"],
+                    "line_ids": w["line_ids"],
+                }
+                for w in sc["windows"]
+            ]
+
+        rm_path = Path(reuse_map_path)
+        rm_path.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(rm_path, "wt", encoding="utf-8", compresslevel=6) as f:
+            json.dump(
+                {"reuse_dependents": reuse_records, "window_meta": win_meta},
+                f,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
+    size_mb = round(out_gz_path.stat().st_size / (1024 * 1024), 3)
+    return {
+        "total_target_scenes": len(target_scenes),
+        "canonical_scenes": len(exported_scenes),
+        "reused_scenes_planned": reused_count,
+        "skipped_cached": skipped_cached,
+        "total_windows": total_windows,
+        "emotion_lines": len(emotion_lines),
+        "bundle_path": str(out_gz_path),
+        "bundle_mb": size_mb,
+        "elapsed_sec": round(time.monotonic() - t0, 2),
+    }
+
+
+def import_director_results(
+    db: ProjectDB,
+    results_path: Path,
+    *,
+    reuse_map_path: Path | None = None,
+    model_label: str = "cloud-director",
+    run_local_fusion: bool = True,
+    scene_filter: AutoSceneFilter = "all",
+    tier_filter: str | None = None,
+    overwrite_lines: bool = False,
+    skip_done: bool = True,
+    model_path: Path | None = None,
+    onnx_model_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Import Cloud SLM Director results (single `.json.gz` or directory of `director_part_*.json.gz`).
+
+    Validates and remaps `S1..Sk` aliases back to real `speaker_id`s, upserts into `scene_beats`,
+    projects beats onto all dependent duplicate/subset scenes at 0 GPU cost, and optionally runs
+    `annotate_lines_locally()` fusing any GPU-scored `emotion_probs` into final `style_caption` + `tts_text`.
+    """
+    t0 = time.monotonic()
+    rpath = Path(results_path)
+    if rpath.is_dir():
+        part_files = sorted(rpath.glob("director_part_*.json.gz"))
+        single = rpath / "director_results.json.gz"
+        if single.exists() and single not in part_files:
+            part_files.append(single)
+    else:
+        part_files = [rpath]
+
+    if not part_files:
+        raise FileNotFoundError(f"No director results (.json.gz) found at {rpath}")
+
+    reuse_dependents: dict[str, list[dict[str, Any]]] = {}
+    win_meta_map: dict[str, list[dict[str, Any]]] = {}
+    if reuse_map_path and Path(reuse_map_path).exists():
+        with gzip.open(reuse_map_path, "rt", encoding="utf-8") as f:
+            rm = json.load(f)
+            reuse_dependents = rm.get("reuse_dependents") or {}
+            win_meta_map = rm.get("window_meta") or {}
+
+    imported_scenes = 0
+    reused_scenes = 0
+    failed_scenes = 0
+    beats_created = 0
+    precomputed_probs: dict[int, dict[str, float]] = {}
+    detected_model = model_label
+
+    for pf in part_files:
+        with gzip.open(pf, "rt", encoding="utf-8") as f:
+            part = json.load(f)
+        if part.get("model_used"):
+            detected_model = str(part["model_used"])
+
+        # Optional GPU-computed ModernBERT 10-class probabilities
+        emo_labels = part.get("emotion_labels") or []
+        emo_map = part.get("emotion_probs") or {}
+        if isinstance(emo_map, dict) and emo_labels:
+            for lid_str, vec in emo_map.items():
+                try:
+                    lid = int(lid_str)
+                    if isinstance(vec, list) and len(vec) == len(emo_labels):
+                        # Support both float probs and uint16 (0..10000) compact quantized probs
+                        scale = 10000.0 if any(v > 1.01 for v in vec) else 1.0
+                        precomputed_probs[lid] = {
+                            str(lbl): float(v) / scale for lbl, v in zip(emo_labels, vec)
+                        }
+                except Exception:
+                    continue
+
+        for sc in part.get("scenes") or []:
+            skey = str(sc.get("scene_key") or "")
+            src = str(sc.get("source_file") or "")
+            ev_id = sc.get("event_id")
+            pg = int(sc.get("page_index") or 0)
+            wins = sc.get("windows") or []
+            if not src or not wins:
+                failed_scenes += 1
+                continue
+
+            meta_wins = {int(m["window_idx"]): m for m in (win_meta_map.get(skey) or [])}
+            all_beats: list[dict[str, Any]] = []
+            first_mood = ""
+            for w in wins:
+                raw_json = w.get("raw_json")
+                if not isinstance(raw_json, dict):
+                    continue
+                wi = int(w.get("window_idx") or 0)
+                wm = meta_wins.get(wi) or {}
+                alias_to_spk = w.get("alias_to_spk") or wm.get("alias_to_spk") or {}
+                line_ids = w.get("line_ids") or wm.get("line_ids") or []
+                if not line_ids:
+                    continue
+                synth_rows = [{"line_id": int(lid)} for lid in line_ids]
+                try:
+                    s_mood, w_beats = _sanitize_beat_response(
+                        raw_json, synth_rows, alias_to_spk=alias_to_spk
+                    )
+                    if not first_mood and s_mood:
+                        first_mood = s_mood
+                    all_beats.extend(w_beats)
+                except Exception:
+                    continue
+
+            if not all_beats:
+                failed_scenes += 1
+                continue
+
+            final_mood = first_mood or str(all_beats[0].get("mood_ja") or "落ち着いた自然な空気")
+            db.upsert_scene_beat(
+                source_file=src,
+                event_id=ev_id,
+                page_index=pg,
+                scene_mood=final_mood,
+                beats=all_beats,
+                model_used=detected_model,
+            )
+            imported_scenes += 1
+            beats_created += len(all_beats)
+
+            # Project onto all dependent duplicate/subset scenes at 0 GPU cost
+            for dep in reuse_dependents.get(skey, ()):
+                pairs = [(p[0], p[1]) for p in (dep.get("matched_pairs") or [])]
+                tgt_rows = [{"line_id": int(lid)} for lid in (dep.get("tgt_lids") or [])]
+                dep_mood, dep_beats = _project_beats_to_target_scene(final_mood, all_beats, pairs, tgt_rows)
+                if dep_beats:
+                    db.upsert_scene_beat(
+                        source_file=str(dep["source_file"]),
+                        event_id=dep.get("event_id"),
+                        page_index=int(dep.get("page_index") or 0),
+                        scene_mood=dep_mood,
+                        beats=dep_beats,
+                        model_used=f"{detected_model}:reused",
+                    )
+                    imported_scenes += 1
+                    reused_scenes += 1
+                    beats_created += len(dep_beats)
+
+    local_res = None
+    if run_local_fusion:
+        local_res = annotate_lines_locally(
+            db,
+            scene_filter=scene_filter,
+            tier_filter=tier_filter,
+            overwrite=overwrite_lines,
+            skip_done=skip_done,
+            model_path=model_path,
+            onnx_model_dir=onnx_model_dir,
+            precomputed_neural_probs=precomputed_probs or None,
+            scene_smoothing=True,
+            use_scene_beats=True,
+        )
+
+    return {
+        "part_files": len(part_files),
+        "imported_scenes": imported_scenes,
+        "reused_scenes": reused_scenes,
+        "failed_scenes": failed_scenes,
+        "beats_created": beats_created,
+        "precomputed_emotion_lines": len(precomputed_probs),
+        "model_used": detected_model,
+        "local_fusion": local_res,
+        "elapsed_sec": round(time.monotonic() - t0, 2),
     }
