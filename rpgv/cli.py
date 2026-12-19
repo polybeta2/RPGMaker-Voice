@@ -1817,10 +1817,14 @@ def cmd_kaggle_cleanup(slug: str, keep_dataset: bool, keep_kernel: bool) -> None
 @grp_kaggle.command("direct-submit")
 @click.argument("slug")
 @click.option("--base-model", default="", help="Base SLM HF repo (default: auto-resolved trained director).")
-@click.option("--adapter", default="", help="Local LoRA folder or HF adapter repo.")
+@click.option("--adapter", default="", help="Local LoRA folder, HF repo, or GitHub Release .tar.gz URL.")
+@click.option("--backend", type=click.Choice(["auto", "llama", "hf"]), default="auto", show_default=True)
+@click.option("--quant", "gguf_quant", type=click.Choice(["Q6_K", "Q4_K_M", "Q8_0", "F16"]), default="Q6_K", show_default=True)
 @click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
 @click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
 @click.option("--overwrite", is_flag=True, help="Re-direct scenes even if cached in scene_beats.")
+@click.option("--overwrite-lines", is_flag=True, help="Also re-score emotion for lines that already have style_caption.")
+@click.option("--include-done", is_flag=True, help="Include already synthesized ('done') lines in emotion scoring.")
 @click.option("--limit", default=0, show_default=True, type=int, help="Max scenes (0 = all).")
 @click.option("--batch-size", default=4, show_default=True, type=int)
 @click.option("--with-emotion/--no-emotion", default=True, show_default=True, help="Also score ModernBERT emotions on Kaggle.")
@@ -1828,9 +1832,13 @@ def cmd_kaggle_direct_submit(
     slug: str,
     base_model: str,
     adapter: str,
+    backend: str,
+    gguf_quant: str,
     scene_filter: str,
     tier: str,
     overwrite: bool,
+    overwrite_lines: bool,
+    include_done: bool,
     limit: int,
     batch_size: int,
     with_emotion: bool,
@@ -1844,9 +1852,13 @@ def cmd_kaggle_direct_submit(
             slug=slug,
             base_model=base_model,
             adapter_ref=adapter,
+            backend=backend,
+            gguf_quant=gguf_quant,
             scene_filter=scene_filter,  # type: ignore[arg-type]
             tier_filter=None if tier == "all" else tier,
             overwrite=overwrite,
+            overwrite_lines=overwrite_lines,
+            skip_done=not include_done,
             limit_scenes=limit or None,
             include_emotion_lines=with_emotion,
             batch_size=batch_size,
@@ -1875,8 +1887,9 @@ def cmd_kaggle_direct_status(slug: str, kernel: str) -> None:
 @click.option("--kernel", default="", help="Override Kaggle kernel ref.")
 @click.option("--fuse/--no-fuse", default=True, show_default=True, help="Run local beat+emotion fusion after import.")
 @click.option("--overwrite-lines", is_flag=True, help="Overwrite existing style_caption/tts_text during local fusion.")
+@click.option("--include-done", is_flag=True, help="Also update already synthesized ('done') lines during local fusion.")
 @click.option("--cleanup", is_flag=True, help="Delete temporary private Kaggle dataset & kernel after import.")
-def cmd_kaggle_direct_pull(slug: str, kernel: str, fuse: bool, overwrite_lines: bool, cleanup: bool) -> None:
+def cmd_kaggle_direct_pull(slug: str, kernel: str, fuse: bool, overwrite_lines: bool, include_done: bool, cleanup: bool) -> None:
     """Download Kaggle Scene Director results, import scene_beats, and fuse local prosody."""
     ws, _, db = _load_ws(slug)
     try:
@@ -1886,6 +1899,7 @@ def cmd_kaggle_direct_pull(slug: str, kernel: str, fuse: bool, overwrite_lines: 
             kernel_ref=kernel,
             run_local_fusion=fuse,
             overwrite_lines=overwrite_lines,
+            skip_done=False if include_done else None,
             cleanup_remote=cleanup,
             log_fn=click.echo,
         )
@@ -1897,11 +1911,14 @@ def cmd_kaggle_direct_pull(slug: str, kernel: str, fuse: bool, overwrite_lines: 
 @grp_kaggle.command("direct")
 @click.argument("slug")
 @click.option("--base-model", default="", help="Base SLM HF repo (default: auto-resolved trained director).")
-@click.option("--adapter", default="", help="Local LoRA folder or HF adapter repo.")
+@click.option("--adapter", default="", help="Local LoRA folder, HF repo, or GitHub Release .tar.gz URL.")
+@click.option("--backend", type=click.Choice(["auto", "llama", "hf"]), default="auto", show_default=True)
+@click.option("--quant", "gguf_quant", type=click.Choice(["Q6_K", "Q4_K_M", "Q8_0", "F16"]), default="Q6_K", show_default=True)
 @click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
 @click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
 @click.option("--overwrite", is_flag=True, help="Re-direct scenes even if cached in scene_beats.")
 @click.option("--overwrite-lines", is_flag=True, help="Overwrite existing style_caption/tts_text during local fusion.")
+@click.option("--include-done", is_flag=True, help="Also re-annotate already synthesized ('done') lines.")
 @click.option("--limit", default=0, show_default=True, type=int)
 @click.option("--batch-size", default=4, show_default=True, type=int)
 @click.option("--poll-interval", default=20, show_default=True, type=int)
@@ -1911,10 +1928,13 @@ def cmd_kaggle_direct(
     slug: str,
     base_model: str,
     adapter: str,
+    backend: str,
+    gguf_quant: str,
     scene_filter: str,
     tier: str,
     overwrite: bool,
     overwrite_lines: bool,
+    include_done: bool,
     limit: int,
     batch_size: int,
     poll_interval: int,
@@ -1930,10 +1950,13 @@ def cmd_kaggle_direct(
             slug=slug,
             base_model=base_model,
             adapter_ref=adapter,
+            backend=backend,
+            gguf_quant=gguf_quant,
             scene_filter=scene_filter,  # type: ignore[arg-type]
             tier_filter=None if tier == "all" else tier,
             overwrite=overwrite,
             overwrite_lines=overwrite_lines,
+            skip_done=not include_done,
             limit_scenes=limit or None,
             include_emotion_lines=with_emotion,
             batch_size=batch_size,

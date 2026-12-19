@@ -229,7 +229,10 @@ def get_kaggle_job_status(
     }
 
 
-def _wait_dataset_ready(dataset_ref: str, *, timeout_sec: int = 120) -> None:
+def _wait_dataset_ready(dataset_ref: str, *, timeout_sec: int = 120, after_version: bool = False) -> None:
+    if after_version:
+        # Kaggle returns "ready" for the previous version for several seconds right after `datasets version`
+        time.sleep(10.0)
     deadline = time.monotonic() + max(15, timeout_sec)
     last_out = ""
     while time.monotonic() < deadline:
@@ -841,6 +844,9 @@ KAGGLE_DIRECTOR_DEFAULTS: dict[str, Any] = {
     "accelerator": "NvidiaTeslaT4",
     "base_model": "Qwen/Qwen3.5-4B",
     "adapter_ref": "",  # Local `models/scene_director_lora`, HF repo id, or GitHub Release .tar.gz URL
+    "backend": "auto",  # "auto" (uses llama.cpp CUDA on Linux x86_64 -> ~3x faster on T4x2), "llama", or "hf"
+    "gguf_quant": "Q6_K",  # "Q6_K" (near-lossless NSFW+SFW F1), "Q4_K_M" (fastest), or "Q8_0"
+    "llama_np": 16,
     "batch_size": 4,
     "max_seq_len": 6144,
     "max_new_tokens": 2048,
@@ -1004,11 +1010,16 @@ def submit_kaggle_director(
     slug: str,
     base_model: str = "",
     adapter_ref: str = "",
+    backend: str = "auto",
+    gguf_quant: str = "Q6_K",
+    llama_np: int = 0,
     scene_filter: Literal["all", "r18", "non_r18"] = "all",
     tier_filter: str | None = None,
     min_scene_lines: int = 3,
     max_scene_lines: int = 160,
     overwrite: bool = False,
+    overwrite_lines: bool = False,
+    skip_done: bool = True,
     limit_scenes: int | None = None,
     include_emotion_lines: bool = True,
     batch_size: int | None = None,
@@ -1033,7 +1044,21 @@ def submit_kaggle_director(
     def_base, def_adapter = resolve_default_director_model()
     eff_base = (base_model or def_base).strip()
     eff_adapter = (adapter_ref or def_adapter).strip()
+    eff_backend = (backend or str(KAGGLE_DIRECTOR_DEFAULTS["backend"])).strip().lower()
+    eff_quant = (gguf_quant or str(KAGGLE_DIRECTOR_DEFAULTS["gguf_quant"])).strip().upper()
+    eff_np = int(llama_np or KAGGLE_DIRECTOR_DEFAULTS["llama_np"])
     eff_bs = int(batch_size or KAGGLE_DIRECTOR_DEFAULTS["batch_size"])
+
+    # Avoid uploading 260 MB local v2 LoRA from home broadband when Kaggle can pull the exact GitHub Release in ~10s
+    if not adapter_ref and eff_adapter and Path(eff_adapter).resolve() == (MODELS_DIR / "scene_director_lora").resolve():
+        meta_f = Path(eff_adapter) / "director_meta.json"
+        if meta_f.exists():
+            try:
+                meta_obj = json.loads(meta_f.read_text(encoding="utf-8"))
+                if str(meta_obj.get("version") or "").startswith("v2") or meta_obj.get("run_tag") == "qwen3_5_4b_v2_p1":
+                    eff_adapter = DIRECTOR_RELEASE_ASSET_URL
+            except Exception:
+                pass
 
     job_id = f"dir_{int(time.time())}_{secrets.token_hex(3)}"
     clean_slug = _sanitize_kaggle_slug(slug, max_len=24)
@@ -1063,6 +1088,8 @@ def submit_kaggle_director(
             overwrite=overwrite,
             limit_scenes=limit_scenes,
             include_emotion_lines=include_emotion_lines,
+            overwrite_lines=overwrite_lines,
+            skip_done=skip_done,
         )
         if exp["canonical_scenes"] == 0:
             return {
@@ -1073,7 +1100,7 @@ def submit_kaggle_director(
 
         # Pack local LoRA adapter directory into dataset if adapter_ref is a local path
         cfg_adapter_ref = eff_adapter
-        if eff_adapter and Path(eff_adapter).is_dir():
+        if eff_adapter and not eff_adapter.startswith(("http://", "https://")) and Path(eff_adapter).is_dir():
             adapter_tar = ds_dir / "adapter.tar"
             with tarfile.open(adapter_tar, "w") as tf:
                 for fp in sorted(Path(eff_adapter).iterdir()):
@@ -1097,7 +1124,10 @@ def submit_kaggle_director(
             "job_id": job_id,
             "base_model": eff_base,
             "adapter_ref": cfg_adapter_ref,
-            "model_used_label": f"kaggle-slm:{Path(eff_adapter).name if eff_adapter else eff_base.split('/')[-1]}",
+            "backend": eff_backend,
+            "gguf_quant": eff_quant,
+            "llama_np": eff_np,
+            "model_used_label": f"kaggle-slm:{eff_base.split('/')[-1]}:{eff_quant}" if eff_backend != "hf" else f"kaggle-slm:{eff_base.split('/')[-1]}",
             "batch_size": eff_bs,
             "max_seq_len": int(KAGGLE_DIRECTOR_DEFAULTS["max_seq_len"]),
             "max_new_tokens": int(KAGGLE_DIRECTOR_DEFAULTS["max_new_tokens"]),
@@ -1118,16 +1148,17 @@ def submit_kaggle_director(
         _emit(
             f"[kaggle-director] Uploading private dataset '{dataset_ref}' "
             f"({exp['canonical_scenes']} canonical scenes / {exp['bundle_mb']} MB, "
-            f"reuse={exp['reused_scenes_planned']}, onnx={packed_onnx})..."
+            f"reuse={exp['reused_scenes_planned']}, emo={exp['emotion_lines']}, onnx={packed_onnx})..."
         )
         ver_res = _run_kaggle(
             ["datasets", "version", "-p", str(ds_dir), "-m", f"director {job_id}", "-d", "-r", "skip"],
             timeout=300,
             check=False,
         )
-        if ver_res.returncode != 0:
+        was_version = ver_res.returncode == 0
+        if not was_version:
             _run_kaggle(["datasets", "create", "-p", str(ds_dir), "-r", "skip"], timeout=300, check=True)
-        _wait_dataset_ready(dataset_ref, timeout_sec=120)
+        _wait_dataset_ready(dataset_ref, timeout_sec=120, after_version=was_version)
 
         shutil.copy2(COLAB_DIR / "cloud_director_worker.py", kn_dir / "cloud_director_worker.py")
         (kn_dir / "kernel-metadata.json").write_text(
@@ -1153,7 +1184,7 @@ def submit_kaggle_director(
         )
         _emit(
             f"[kaggle-director] Pushing private T4x2 kernel '{kernel_ref}' "
-            f"(model={eff_base}, batch={eff_bs})..."
+            f"(model={eff_base}, backend={eff_backend}/{eff_quant}, np={eff_np})..."
         )
         push_res = _run_kaggle(
             ["kernels", "push", "-p", str(kn_dir), "--accelerator", str(KAGGLE_DIRECTOR_DEFAULTS["accelerator"])],
@@ -1170,11 +1201,16 @@ def submit_kaggle_director(
         "kernel_ref": kernel_ref,
         "base_model": eff_base,
         "adapter_ref": eff_adapter,
+        "backend": eff_backend,
+        "gguf_quant": eff_quant,
         "canonical_scenes": exp["canonical_scenes"],
         "reused_scenes_planned": exp["reused_scenes_planned"],
+        "emotion_lines": exp["emotion_lines"],
         "bundle_mb": exp["bundle_mb"],
         "scene_filter": scene_filter,
         "tier_filter": tier_filter,
+        "overwrite_lines": overwrite_lines,
+        "skip_done": skip_done,
         "submitted_at": _utc_now(),
         "remote_status": "queued",
         "pulled": False,
@@ -1190,6 +1226,8 @@ def pull_kaggle_director_results(
     kernel_ref: str = "",
     run_local_fusion: bool = True,
     overwrite_lines: bool = False,
+    skip_done: bool | None = None,
+    save_raw_dir: Path | None = None,
     cleanup_remote: bool = False,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -1206,9 +1244,11 @@ def pull_kaggle_director_results(
     ref = kernel_ref.strip() or str(st.get("kernel_ref") or "")
     if not ref:
         raise RuntimeError("No Kaggle director kernel reference found. Submit a director job first.")
+    eff_skip_done = bool(st.get("skip_done", True)) if skip_done is None else bool(skip_done)
 
     with tempfile.TemporaryDirectory(prefix="rpgv_kaggle_dir_pull_") as tmp_root:
-        dl_dir = Path(tmp_root)
+        dl_dir = Path(save_raw_dir) if save_raw_dir is not None else Path(tmp_root)
+        dl_dir.mkdir(parents=True, exist_ok=True)
         _emit(f"[kaggle-director] Downloading outputs from '{ref}'...")
         _run_kaggle(["kernels", "output", ref, "-p", str(dl_dir)], timeout=300, check=True)
 
@@ -1224,6 +1264,7 @@ def pull_kaggle_director_results(
             scene_filter=st.get("scene_filter") or "all",
             tier_filter=st.get("tier_filter"),
             overwrite_lines=overwrite_lines,
+            skip_done=eff_skip_done,
             onnx_model_dir=onnx_dir if onnx_dir.exists() else None,
             model_path=r18_model if r18_model.exists() else None,
         )
@@ -1299,10 +1340,14 @@ def run_kaggle_director(
     slug: str,
     base_model: str = "",
     adapter_ref: str = "",
+    backend: str = "auto",
+    gguf_quant: str = "Q6_K",
+    llama_np: int = 0,
     scene_filter: Literal["all", "r18", "non_r18"] = "all",
     tier_filter: str | None = None,
     overwrite: bool = False,
     overwrite_lines: bool = False,
+    skip_done: bool = True,
     limit_scenes: int | None = None,
     include_emotion_lines: bool = True,
     batch_size: int | None = None,
@@ -1327,9 +1372,14 @@ def run_kaggle_director(
         slug=slug,
         base_model=base_model,
         adapter_ref=adapter_ref,
+        backend=backend,
+        gguf_quant=gguf_quant,
+        llama_np=llama_np,
         scene_filter=scene_filter,
         tier_filter=tier_filter,
         overwrite=overwrite,
+        overwrite_lines=overwrite_lines,
+        skip_done=skip_done,
         limit_scenes=limit_scenes,
         include_emotion_lines=include_emotion_lines,
         batch_size=batch_size,
@@ -1360,7 +1410,13 @@ def run_kaggle_director(
     if final_status != "complete":
         try:
             imp = pull_kaggle_director_results(
-                db, ws, kernel_ref=kref, run_local_fusion=True, overwrite_lines=overwrite_lines, log_fn=_emit
+                db,
+                ws,
+                kernel_ref=kref,
+                run_local_fusion=True,
+                overwrite_lines=overwrite_lines,
+                skip_done=skip_done,
+                log_fn=_emit,
             )
             return {"status": final_status, "partial_import": imp}
         except Exception:
@@ -1372,6 +1428,7 @@ def run_kaggle_director(
         kernel_ref=kref,
         run_local_fusion=True,
         overwrite_lines=overwrite_lines,
+        skip_done=skip_done,
         cleanup_remote=cleanup_remote,
         log_fn=_emit,
     )
