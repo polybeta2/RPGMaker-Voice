@@ -156,31 +156,43 @@ def resolve_japanese(
 
     rows = db.conn.execute(
         """
-        SELECT line_id, loc_key, speaker_id, clean_text, raw_text, style_caption, jp_text, status
-        FROM lines
-        WHERE status != 'skipped'
-        ORDER BY line_id ASC
+        SELECT l.line_id, l.loc_key, l.speaker_id, l.clean_text, l.raw_text, l.style_caption,
+               l.jp_text, l.alt_text_hash, l.status, COALESCE(s.voice_rev, 0) AS voice_rev
+        FROM lines l
+        LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+        WHERE l.status != 'skipped'
+        ORDER BY l.line_id ASC
         """
     ).fetchall()
 
-    # Group ALL non-empty/non-placeholder DB rows by scope so counts match JP mirror 1:1 even when narrator is skipped
+    # Build hardened per-scope mirror index: require equal (event_id, page_index) AND equal cmd_index sequence
     all_scope_rows = db.conn.execute(
         """
-        SELECT line_id, loc_key
+        SELECT line_id, loc_key, event_id, page_index, cmd_index
         FROM lines
         WHERE skip_reason IS NULL OR skip_reason = 'speaker_disabled'
-        ORDER BY line_id ASC
+        ORDER BY cmd_index ASC, line_id ASC
         """
     ).fetchall()
-    db_by_scope: dict[str, list[int]] = {}
+    db_by_scope: dict[str, list[tuple[int, int | None, int, int]]] = {}
     for r in all_scope_rows:
         scope = r["loc_key"].rsplit(":idx:", 1)[0]
-        db_by_scope.setdefault(scope, []).append(r["line_id"])
+        db_by_scope.setdefault(scope, []).append((
+            int(r["line_id"]),
+            r["event_id"],
+            int(r["page_index"] or 0),
+            int(r["cmd_index"]),
+        ))
     ordinal_mirror: dict[int, ExtractedLine] = {}
-    for scope, line_ids in db_by_scope.items():
+    for scope, db_list in db_by_scope.items():
         m_list = mirror_by_scope.get(scope)
-        if m_list and len(m_list) == len(line_ids):
-            for lid, mln in zip(line_ids, m_list):
+        if not m_list or len(m_list) != len(db_list):
+            continue
+        if all(
+            eid == mln.event_id and pidx == int(mln.page_index or 0) and cidx == int(mln.cmd_index)
+            for (_lid, eid, pidx, cidx), mln in zip(db_list, m_list)
+        ):
+            for (lid, _eid, _pidx, _cidx), mln in zip(db_list, m_list):
                 ordinal_mirror[lid] = mln
 
     stats = {
@@ -189,18 +201,24 @@ def resolve_japanese(
         "reverse_dict": 0,
         "already_resolved": 0,
         "unresolved": 0,
+        "alt_hash_backfilled": 0,
     }
     updates: list[tuple[str, str, str, str, str, str, int]] = []
+    backfill_updates: list[tuple[str, int]] = []
 
     for r in rows:
         if r["jp_text"]:
             stats["already_resolved"] += 1
+            if not r["alt_text_hash"]:
+                backfill_updates.append((fnv1a_djb2_hash(r["jp_text"]), int(r["line_id"])))
+                stats["alt_hash_backfilled"] += 1
             continue
 
         clean = r["clean_text"] or ""
         loc_key = r["loc_key"]
         sid = r["speaker_id"] or "narrator"
         style = r["style_caption"] or ""
+        voice_rev = int(r["voice_rev"] or 0)
 
         resolved_jp: str | None = None
         source: str | None = None
@@ -210,7 +228,7 @@ def resolve_japanese(
             resolved_jp = clean
             source = "native"
             stats["native"] += 1
-        # Priority 2: Paired JP game mirror by exact loc_key or same-scope 1:1 ordinal match
+        # Priority 2: Paired JP game mirror by exact loc_key or validated cmd_index-matched scope match
         elif loc_key in mirror and is_japanese_text(mirror[loc_key].clean_text):
             resolved_jp = mirror[loc_key].clean_text
             source = "jp_mirror"
@@ -229,27 +247,39 @@ def resolve_japanese(
 
         if resolved_jp and source:
             spoken = _strip_spoken_speaker_prefix(resolved_jp)
-            alt_hash = fnv1a_djb2_hash(resolved_jp)
-            dedup_key = compute_dedup_key(sid, spoken, style)
+            alt_hash = fnv1a_djb2_hash(spoken)
+            dedup_key = compute_dedup_key(sid, spoken, style, voice_rev=voice_rev)
             new_status = "prepared" if r["status"] == "pending" else r["status"]
             updates.append((spoken, source, alt_hash, spoken, dedup_key, new_status, r["line_id"]))
         else:
             stats["unresolved"] += 1
 
-    if updates:
+    if updates or backfill_updates:
         with db.conn:
-            db.conn.executemany(
-                """
-                UPDATE lines
-                SET jp_text = ?,
-                    jp_source = ?,
-                    alt_text_hash = ?,
-                    tts_text = ?,
-                    dedup_key = ?,
-                    status = ?,
-                    updated_at = datetime('now')
-                WHERE line_id = ?
-                """,
-                updates,
-            )
+            if updates:
+                db.conn.executemany(
+                    """
+                    UPDATE lines
+                    SET jp_text = ?,
+                        jp_source = ?,
+                        alt_text_hash = ?,
+                        tts_text = ?,
+                        dedup_key = ?,
+                        status = ?,
+                        updated_at = datetime('now')
+                    WHERE line_id = ?
+                    """,
+                    updates,
+                )
+            if backfill_updates:
+                db.conn.executemany(
+                    """
+                    UPDATE lines
+                    SET alt_text_hash = ?,
+                        updated_at = datetime('now')
+                    WHERE line_id = ?
+                    """,
+                    backfill_updates,
+                )
+            db.bump_rev(commit=False)
     return stats

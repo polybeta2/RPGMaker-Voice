@@ -1,6 +1,7 @@
 import type {
   AutoDLProbeResponse,
   AutoDLStatusResponse,
+  AutoDLStopResponse,
   CloudStatus,
   DialogueLine,
   DirEntry,
@@ -16,10 +17,46 @@ import type {
   WorkspaceOverview,
 } from "./types";
 
+export function getSessionToken(): string {
+  if (typeof document === "undefined") return "";
+  const meta = document.querySelector('meta[name="rpgv-token"]')?.getAttribute("content")?.trim();
+  if (meta) return meta;
+  const cookieStr = document.cookie || "";
+  for (const part of cookieStr.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === "rpgv_token") {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return "";
+}
+
+export function withAuthToken(url: string): string {
+  const token = getSessionToken();
+  if (!token) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}token=${encodeURIComponent(token)}`;
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  const isFormData = init?.body instanceof FormData;
+  if (!isFormData && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const token = getSessionToken();
+  if (token) {
+    headers.set("X-RPGV-Token", token);
+  }
   const res = await fetch(url, {
-    headers: init?.body instanceof FormData ? undefined : { "Content-Type": "application/json" },
     ...init,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -31,23 +68,34 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export function mediaUrl(slug: string, relpath: string, bust?: string | number): string {
   if (!slug || !relpath) return "";
-  const clean = relpath.replace(/^\/+/, "");
-  const q = bust !== undefined ? `?v=${encodeURIComponent(String(bust))}` : "";
-  return `/api/media/${encodeURIComponent(slug)}/${clean}${q}`;
+  const encodedPath = relpath
+    .replace(/^\/+/, "")
+    .split("/")
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  if (!encodedPath) return "";
+  const qs = new URLSearchParams();
+  if (bust !== undefined) qs.set("v", String(bust));
+  const token = getSessionToken();
+  if (token) qs.set("token", token);
+  const suffix = qs.toString();
+  return `/api/media/${encodeURIComponent(slug)}/${encodedPath}${suffix ? `?${suffix}` : ""}`;
 }
 
 export const api = {
-  browseDir: (path = "") =>
+  browseDir: (path = "", signal?: AbortSignal) =>
     req<{ current: string; parent: string; entries: DirEntry[] }>(
-      `/api/fs/browse?path=${encodeURIComponent(path)}`
+      `/api/fs/browse?path=${encodeURIComponent(path)}`,
+      { signal }
     ),
 
-  getLlmSettings: () => req<LLMSettings>("/api/settings/llm"),
+  getLlmSettings: (signal?: AbortSignal) => req<LLMSettings>("/api/settings/llm", { signal }),
   saveLlmSettings: (payload: Partial<LLMSettings> & { api_key?: string }) =>
     req<LLMSettings>("/api/settings/llm", { method: "PUT", body: JSON.stringify(payload) }),
   testLlmSettings: () => req<{ ok: boolean; provider: string; model: string }>("/api/settings/llm/test", { method: "POST" }),
 
-  listWorkspaces: () => req<{ workspaces: WorkspaceListItem[] }>("/api/workspaces"),
+  listWorkspaces: (signal?: AbortSignal) => req<{ workspaces: WorkspaceListItem[] }>("/api/workspaces", { signal }),
   createWorkspace: (payload: {
     game_dir: string;
     slug?: string;
@@ -56,7 +104,8 @@ export const api = {
     narrator_enabled?: boolean;
     include_troops?: boolean;
   }) => req<{ slug: string; job: JobRecord }>("/api/workspaces", { method: "POST", body: JSON.stringify(payload) }),
-  getWorkspace: (slug: string) => req<WorkspaceOverview>(`/api/workspaces/${encodeURIComponent(slug)}`),
+  getWorkspace: (slug: string, signal?: AbortSignal) =>
+    req<WorkspaceOverview>(`/api/workspaces/${encodeURIComponent(slug)}`, { signal }),
   reextractWorkspace: (slug: string, include_troops = false) =>
     req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/extract`, {
       method: "POST",
@@ -65,24 +114,31 @@ export const api = {
   refreshAssets: (slug: string) =>
     req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/assets`, { method: "POST" }),
 
-  listSpeakers: (slug: string, params: Record<string, string | number | boolean | undefined> = {}) => {
+  listSpeakers: (
+    slug: string,
+    params: Record<string, string | number | boolean | undefined> = {},
+    signal?: AbortSignal
+  ) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== "") qs.set(k, String(v));
     });
     return req<{ total: number; speakers: Speaker[] }>(
-      `/api/workspaces/${encodeURIComponent(slug)}/speakers?${qs.toString()}`
+      `/api/workspaces/${encodeURIComponent(slug)}/speakers?${qs.toString()}`,
+      { signal }
     );
   },
-  getSpeaker: (slug: string, speakerId: string) =>
+  getSpeaker: (slug: string, speakerId: string, signal?: AbortSignal) =>
     req<{ speaker: Speaker; sample_lines: SampleLine[] }>(
-      `/api/workspaces/${encodeURIComponent(slug)}/speakers/${encodeURIComponent(speakerId)}`
+      `/api/workspaces/${encodeURIComponent(slug)}/speakers/${encodeURIComponent(speakerId)}`,
+      { signal }
     ),
-  getMergeCandidates: (slug: string, speakerId: string, q = "", limit = 25) => {
+  getMergeCandidates: (slug: string, speakerId: string, q = "", limit = 25, signal?: AbortSignal) => {
     const qs = new URLSearchParams({ limit: String(limit) });
     if (q.trim()) qs.set("q", q.trim());
     return req<{ candidates: MergeCandidate[] }>(
-      `/api/workspaces/${encodeURIComponent(slug)}/speakers/${encodeURIComponent(speakerId)}/merge-candidates?${qs.toString()}`
+      `/api/workspaces/${encodeURIComponent(slug)}/speakers/${encodeURIComponent(speakerId)}/merge-candidates?${qs.toString()}`,
+      { signal }
     );
   },
   patchSpeaker: (slug: string, speakerId: string, payload: Partial<Speaker>) =>
@@ -102,7 +158,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getCloudStatus: () => req<CloudStatus>("/api/cloud/status"),
+  getCloudStatus: (signal?: AbortSignal) => req<CloudStatus>("/api/cloud/status", { signal }),
   startCloud: (payload: {
     mode: "cast" | "synth" | "full";
     gpu?: string;
@@ -127,8 +183,10 @@ export const api = {
     req<CloudStatus>("/api/tts/local/connect", { method: "POST", body: JSON.stringify(payload) }),
   stopLocalTts: () => req<Record<string, unknown>>("/api/tts/local/stop", { method: "POST", body: JSON.stringify({}) }),
 
-  getKaggleStatus: (slug?: string) =>
-    req<KaggleStatusResponse>(slug ? `/api/kaggle/status?slug=${encodeURIComponent(slug)}` : "/api/kaggle/status"),
+  getKaggleStatus: (slug?: string, signal?: AbortSignal) =>
+    req<KaggleStatusResponse>(slug ? `/api/kaggle/status?slug=${encodeURIComponent(slug)}` : "/api/kaggle/status", {
+      signal,
+    }),
   submitKaggleShard: (
     slug: string,
     payload: { shard_size?: number; order?: "asc" | "desc"; audio_quality?: "balanced" | "high" }
@@ -182,13 +240,18 @@ export const api = {
     );
   },
 
-  queryLines: (slug: string, params: Record<string, string | number | boolean | undefined> = {}) => {
+  queryLines: (
+    slug: string,
+    params: Record<string, string | number | boolean | undefined> = {},
+    signal?: AbortSignal
+  ) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== "") qs.set(k, String(v));
     });
     return req<{ total: number; offset: number; limit: number; items: DialogueLine[] }>(
-      `/api/workspaces/${encodeURIComponent(slug)}/lines?${qs.toString()}`
+      `/api/workspaces/${encodeURIComponent(slug)}/lines?${qs.toString()}`,
+      { signal }
     );
   },
   patchLine: (slug: string, lineId: number, payload: Record<string, unknown>) =>
@@ -209,9 +272,10 @@ export const api = {
       `/api/workspaces/${encodeURIComponent(slug)}/prepare/ready`,
       { method: "POST", body: JSON.stringify({ speaker_id: speakerId || "" }) }
     ),
-  getKaggleDirectorStatus: (slug?: string) =>
+  getKaggleDirectorStatus: (slug?: string, signal?: AbortSignal) =>
     req<KaggleDirectorStatusResponse>(
-      `/api/kaggle/director/status${slug ? `?slug=${encodeURIComponent(slug)}` : ""}`
+      `/api/kaggle/director/status${slug ? `?slug=${encodeURIComponent(slug)}` : ""}`,
+      { signal }
     ),
   kaggleDirectorSubmit: (
     slug: string,
@@ -238,8 +302,10 @@ export const api = {
     req<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/direct/cleanup`, {
       method: "POST",
     }),
-  getAutoDLStatus: (slug?: string) =>
-    req<AutoDLStatusResponse>(slug ? `/api/autodl/status?slug=${encodeURIComponent(slug)}` : "/api/autodl/status"),
+  getAutoDLStatus: (slug?: string, signal?: AbortSignal) =>
+    req<AutoDLStatusResponse>(slug ? `/api/autodl/status?slug=${encodeURIComponent(slug)}` : "/api/autodl/status", {
+      signal,
+    }),
   probeAutoDL: (payload: { ssh_command?: string; host?: string; port?: number; user?: string; password: string }) =>
     req<AutoDLProbeResponse>("/api/autodl/probe", {
       method: "POST",
@@ -268,7 +334,7 @@ export const api = {
     slug: string,
     payload?: { ssh_command?: string; host?: string; port?: number; user?: string; password?: string }
   ) =>
-    req<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(slug)}/autodl/stop`, {
+    req<AutoDLStopResponse>(`/api/workspaces/${encodeURIComponent(slug)}/autodl/stop`, {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
@@ -312,7 +378,8 @@ export const api = {
   uninstallGame: (slug: string) =>
     req<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(slug)}/uninstall`, { method: "POST" }),
 
-  listJobs: () => req<{ jobs: JobRecord[] }>("/api/jobs"),
-  getJob: (jobId: string) => req<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}`),
+  listJobs: (signal?: AbortSignal) => req<{ jobs: JobRecord[] }>("/api/jobs", { signal }),
+  getJob: (jobId: string, signal?: AbortSignal) =>
+    req<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}`, { signal }),
   cancelJob: (jobId: string) => req<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }),
 };

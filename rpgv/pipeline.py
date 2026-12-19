@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +16,8 @@ from rpgv.config import (
     WorkspaceConfig,
     load_cast_entries,
     load_workspace_config,
+    safe_workspace_dir,
     save_cast_entries,
-    workspace_dir,
 )
 from rpgv.db import ProjectDB
 from rpgv.script.chunks import compute_dedup_key, validate_irodori_tags
@@ -31,7 +34,8 @@ def _get_cached_status_summary(db: ProjectDB) -> dict[str, Any]:
     if cached is not None and cached[0] == rev:
         return dict(cached[1])
     summary = db.get_status_summary()
-    _SUMMARY_CACHE[key] = (rev, summary)
+    actual_rev = int(summary.get("data_rev", rev))
+    _SUMMARY_CACHE[key] = (actual_rev, summary)
     return dict(summary)
 
 
@@ -72,7 +76,7 @@ def list_workspaces(workspaces_root: Path | None = None) -> list[dict[str, Any]]
 
 def open_workspace(slug: str, workspaces_root: Path | None = None) -> tuple[Path, WorkspaceConfig, ProjectDB]:
     """Load workspace directory, config, and initialized ProjectDB."""
-    ws = (Path(workspaces_root) / slug) if workspaces_root is not None else workspace_dir(slug)
+    ws = safe_workspace_dir(slug, workspaces_root)
     cfg_path = ws / "workspace.json"
     if not cfg_path.exists():
         raise FileNotFoundError(f"Workspace '{slug}' not found at {cfg_path}")
@@ -163,7 +167,7 @@ def prepare_ready_from_jp(
 
     rows = db.conn.execute(
         f"""
-        SELECT l.line_id, l.speaker_id, l.jp_text, l.style_caption
+        SELECT l.line_id, l.speaker_id, l.jp_text, l.style_caption, COALESCE(s.voice_rev, 0) AS voice_rev
         FROM lines l
         LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
         WHERE {' AND '.join(clauses)}
@@ -180,7 +184,7 @@ def prepare_ready_from_jp(
             skipped_invalid += 1
             continue
         sid = r["speaker_id"] or "narrator"
-        dk = compute_dedup_key(sid, tts, r["style_caption"] or "")
+        dk = compute_dedup_key(sid, tts, r["style_caption"] or "", voice_rev=int(r["voice_rev"] or 0))
         updates.append((tts, dk, int(r["line_id"])))
 
     if updates:
@@ -236,6 +240,17 @@ def lock_speaker_candidate(ws: Path, db: ProjectDB, speaker_id: str, candidate: 
     return lock_custom_ref_audio(ws, db, speaker_id, cand_file, ref_text=sp.get("sample_text") or "")
 
 
+def _file_sha1(path: Path) -> str:
+    h = hashlib.sha1()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def lock_custom_ref_audio(
     ws: Path,
     db: ProjectDB,
@@ -244,7 +259,7 @@ def lock_custom_ref_audio(
     *,
     ref_text: str | None = None,
 ) -> dict[str, Any]:
-    """Copy a WAV file to cast/<speaker_id>.wav as canonical reference audio and sync DB + cast.json."""
+    """Atomically copy a WAV file to cast/<speaker_id>.wav, bump voice_rev on change, and invalidate stale audio."""
     src_wav = Path(src_wav)
     if not src_wav.exists():
         raise FileNotFoundError(f"Reference WAV not found: {src_wav}")
@@ -255,12 +270,80 @@ def lock_custom_ref_audio(
     cast_dir = ws / "cast"
     cast_dir.mkdir(parents=True, exist_ok=True)
     locked = cast_dir / f"{speaker_id}.wav"
+    old_sha1 = _file_sha1(locked) if locked.exists() else ""
+    new_sha1 = _file_sha1(src_wav)
+
     if src_wav.resolve() != locked.resolve():
-        shutil.copy2(src_wav, locked)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".wav", dir=str(cast_dir))
+        os.close(fd)
+        tmp_wav = Path(tmp_name)
+        try:
+            shutil.copy2(src_wav, tmp_wav)
+            os.replace(tmp_wav, locked)
+        finally:
+            if tmp_wav.exists():
+                tmp_wav.unlink(missing_ok=True)
 
     rel = f"cast/{speaker_id}.wav"
     final_ref_text = ref_text if ref_text is not None else (sp.get("sample_text") or "")
-    db.update_speaker_cast(speaker_id, ref_audio_path=rel, ref_text=final_ref_text)
+    old_voice_rev = int(sp.get("voice_rev") or 0)
+    voice_changed = (sp.get("ref_audio_path") != rel) or (old_sha1 != new_sha1)
+    new_voice_rev = (old_voice_rev + 1) if voice_changed else old_voice_rev
+    invalidated_lines = 0
+
+    with db.conn:
+        db.update_speaker_cast(
+            speaker_id,
+            ref_audio_path=rel,
+            ref_text=final_ref_text,
+            voice_rev=new_voice_rev,
+            commit=False,
+        )
+        if voice_changed:
+            rows = db.conn.execute(
+                """
+                SELECT line_id, tts_text, style_caption, dedup_key, status
+                FROM lines
+                WHERE speaker_id = ? AND status IN ('done', 'prepared', 'failed')
+                """,
+                (speaker_id,),
+            ).fetchall()
+            old_keys: list[str] = []
+            updates: list[tuple[str | None, str, int]] = []
+            for r in rows:
+                if r["dedup_key"]:
+                    old_keys.append(str(r["dedup_key"]))
+                tts = (r["tts_text"] or "").strip()
+                new_dk = (
+                    compute_dedup_key(speaker_id, tts, r["style_caption"] or "", voice_rev=new_voice_rev)
+                    if tts
+                    else None
+                )
+                new_status = "pending" if not tts else "prepared"
+                updates.append((new_dk, new_status, int(r["line_id"])))
+            if updates:
+                db.conn.executemany(
+                    """
+                    UPDATE lines
+                    SET dedup_key = ?,
+                        status = ?,
+                        audio_relpath = NULL,
+                        duration_ms = NULL,
+                        model_used = NULL,
+                        error_msg = NULL,
+                        updated_at = datetime('now')
+                    WHERE line_id = ?
+                    """,
+                    updates,
+                )
+                invalidated_lines = len(updates)
+            if old_keys:
+                unique_old = list(dict.fromkeys(old_keys))
+                for off in range(0, len(unique_old), 500):
+                    chunk = unique_old[off : off + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    db.conn.execute(f"DELETE FROM synth_leases WHERE dedup_key IN ({ph})", chunk)
+            db.bump_rev(commit=False)
 
     cast_path = cast_dir / "cast.json"
     if cast_path.exists():
@@ -283,6 +366,8 @@ def lock_custom_ref_audio(
         "ref_audio_path": rel,
         "ref_text": final_ref_text,
         "abs_path": str(locked),
+        "voice_rev": new_voice_rev,
+        "invalidated_lines": invalidated_lines,
     }
 
 

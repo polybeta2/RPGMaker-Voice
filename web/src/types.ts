@@ -261,6 +261,15 @@ export interface AutoDLStatusResponse {
   } | null;
 }
 
+export interface AutoDLStopResponse {
+  ok?: boolean;
+  remote_killed?: boolean;
+  leases_released?: number | boolean;
+  error?: string | null;
+  billing_reminder?: string;
+  [key: string]: unknown;
+}
+
 export interface AutoDLProbeResponse {
   ok: boolean;
   host: string;
@@ -303,7 +312,7 @@ export interface JobRecord {
   job_id: string;
   kind: string;
   slug: string;
-  status: "running" | "completed" | "failed" | "cancelled";
+  status: "running" | "cancelling" | "completed" | "failed" | "cancelled";
   created_at: string;
   finished_at: string | null;
   done: number;

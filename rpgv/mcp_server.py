@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import json
+import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 
 from rpgv.ai.analyzer import analyze_speakers_with_llm
 from rpgv.ai.dossier import (
-    apply_character_analyses,
     export_character_dossier,
     pre_screen_minor_speakers,
     select_diverse_samples,
 )
 from rpgv.ai.provider import LLMClient, load_llm_config
-from rpgv.ai.scripter import script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets
 from rpgv.cloud.autodl_ctl import (
     detect_ssh_backend,
@@ -41,9 +41,12 @@ from rpgv.config import (
     TEMPLATES_DIR,
     TOOLS_DIR,
     WORKSPACES_DIR,
+    CloudState,
     WorkspaceConfig,
+    safe_workspace_dir,
     save_workspace_config,
     slugify,
+    validate_slug,
 )
 from rpgv.db import ProjectDB
 from rpgv.detect import decrypt_if_needed, detect_game
@@ -65,6 +68,8 @@ from rpgv.script.chunks import export_ai_chunks, import_ai_chunks
 from rpgv.script.jp_resolver import resolve_japanese
 from rpgv.script.speaker import assign_speakers_in_db, build_cast_file, sync_cast_file_to_db
 
+_T = TypeVar("_T")
+
 _MCP_INSTRUCTIONS = (
     "MANDATORY BEFORE FIRST USE: Read the project's GEMINI.md / operational SOP before calling any tool in this server. "
     "At the start of a voice-acting workflow, ALWAYS ask the user whether they want to launch the local "
@@ -83,12 +88,38 @@ def _dump(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def _public_cloud_state(st: CloudState | None) -> dict[str, Any] | None:
+    if st is None:
+        return None
+    return st.public_dict()
+
+
+def _run_with_stderr(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Defense-in-depth: redirect any accidental print() to stderr so MCP stdio JSON-RPC stays pure."""
+    with contextlib.redirect_stdout(sys.stderr):
+        return fn(*args, **kwargs)
+
+
+async def _to_thread_safe(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Offload blocking work to a worker thread with stdout redirected to stderr."""
+    return await anyio.to_thread.run_sync(lambda: _run_with_stderr(fn, *args, **kwargs))
+
+
+def _require_slug(slug: str, context: str = "operation") -> str:
+    s = (slug or "").strip()
+    if not s:
+        raise ValueError(f"slug is required for {context}")
+    return validate_slug(s)
+
+
 def _open(slug: str) -> tuple[Path, WorkspaceConfig, ProjectDB]:
-    return open_workspace(slug, WORKSPACES_DIR)
+    clean = validate_slug(slug)
+    safe_workspace_dir(clean, WORKSPACES_DIR)
+    return open_workspace(clean, WORKSPACES_DIR)
 
 
 @mcp.tool()
-def workspace_manage(
+async def workspace_manage(
     action: str,
     slug: str = "",
     game_dir: str = "",
@@ -111,120 +142,132 @@ def workspace_manage(
     """
     act = action.strip().lower()
     if act == "list":
-        return _dump({"workspaces": list_workspaces(WORKSPACES_DIR)})
+        res = await _to_thread_safe(list_workspaces, WORKSPACES_DIR)
+        return _dump({"workspaces": res})
 
     if act == "status":
-        if not slug:
-            return _dump({"error": "slug is required for status"})
-        return _dump(get_workspace_overview(slug, WORKSPACES_DIR))
+        clean_slug = _require_slug(slug, "status")
+        overview = await _to_thread_safe(get_workspace_overview, clean_slug, WORKSPACES_DIR)
+        return _dump(overview)
 
     if act == "init":
-        if not game_dir:
-            return _dump({"error": "game_dir is required for init"})
-        det = detect_game(Path(game_dir))
-        ws_slug = slug.strip() or slugify(Path(game_dir).name)
-        ws = WORKSPACES_DIR / ws_slug
-        ws.mkdir(parents=True, exist_ok=True)
-        decrypted_dir = ws / "decrypted"
-        data_dir = decrypt_if_needed(det, decrypted_dir, TOOLS_DIR)
-        resolved_mtool = mtool_json or (str(det.mtool_json) if det.mtool_json else "")
-        cfg = WorkspaceConfig(
-            slug=ws_slug,
-            game_dir=str(det.root_dir),
-            engine=det.engine,
-            data_dir=str(data_dir),
-            audio_dir=str(det.audio_dir or ""),
-            decrypted_dir=str(decrypted_dir) if det.encrypted and det.data_dir is None else "",
-            jp_source_dir=jp_source,
-            mtool_json=resolved_mtool,
-            narrator_enabled=narrator,
-        )
-        save_workspace_config(cfg, ws / "workspace.json")
-        with ProjectDB(ws / "project.db") as db:
-            db.init_schema()
-        return _dump({"ok": True, "slug": ws_slug, "config": cfg.model_dump()})
+        if not game_dir or not game_dir.strip():
+            raise ValueError("game_dir is required for init")
+        raw_slug = slug.strip() or slugify(Path(game_dir).name)
+        ws_slug = validate_slug(raw_slug)
+        ws = safe_workspace_dir(ws_slug, WORKSPACES_DIR)
+
+        def _init_sync() -> dict[str, Any]:
+            det = detect_game(Path(game_dir))
+            ws.mkdir(parents=True, exist_ok=True)
+            decrypted_dir = ws / "decrypted"
+            data_dir = decrypt_if_needed(det, decrypted_dir, TOOLS_DIR)
+            resolved_mtool = mtool_json or (str(det.mtool_json) if det.mtool_json else "")
+            cfg = WorkspaceConfig(
+                slug=ws_slug,
+                game_dir=str(det.root_dir),
+                engine=det.engine,
+                data_dir=str(data_dir),
+                audio_dir=str(det.audio_dir or ""),
+                decrypted_dir=str(decrypted_dir) if det.encrypted and det.data_dir is None else "",
+                jp_source_dir=jp_source,
+                mtool_json=resolved_mtool,
+                narrator_enabled=narrator,
+            )
+            save_workspace_config(cfg, ws / "workspace.json")
+            with ProjectDB(ws / "project.db") as db:
+                db.init_schema()
+            return {"ok": True, "slug": ws_slug, "config": cfg.model_dump()}
+
+        return _dump(await _to_thread_safe(_init_sync))
 
     if act == "extract":
-        if not slug:
-            return _dump({"error": "slug is required for extract"})
-        ws, cfg, db = _open(slug)
-        try:
-            data_dir = Path(cfg.data_dir)
-            lines, actors = (
-                extract_mv_mz(
-                    data_dir,
-                    include_troops=include_troops,
-                    actor_overrides=cfg.actor_name_overrides,
-                    extra_skip_patterns=cfg.skip_patterns,
-                )
-                if cfg.engine in ("mv", "mz")
-                else extract_rgss(
-                    data_dir,
-                    include_troops=include_troops,
-                    actor_overrides=cfg.actor_name_overrides,
-                    extra_skip_patterns=cfg.skip_patterns,
-                )
-            )
-            rows = [
-                {
-                    "loc_key": ln.loc_key,
-                    "source_file": ln.source_file,
-                    "map_id": ln.map_id,
-                    "event_id": ln.event_id,
-                    "page_index": ln.page_index,
-                    "cmd_index": ln.cmd_index,
-                    "face_name": ln.face_name,
-                    "face_index": ln.face_index,
-                    "picture_name": ln.picture_name,
-                    "raw_speaker": ln.raw_speaker,
-                    "raw_text": ln.raw_text,
-                    "clean_text": ln.clean_text,
-                    "text_hash": ln.text_hash,
-                    "status": "skipped" if ln.skip_reason else "pending",
-                    "skip_reason": ln.skip_reason,
-                }
-                for ln in lines
-            ]
-            db.insert_lines(rows)
-            spk_stats = assign_speakers_in_db(db, narrator_enabled=cfg.narrator_enabled)
+        clean_slug = _require_slug(slug, "extract")
 
-            jp_mirror = None
-            if cfg.jp_source_dir and Path(cfg.jp_source_dir).exists():
-                jp_det = detect_game(Path(cfg.jp_source_dir))
-                if jp_det.data_dir:
-                    jp_lines, _ = (
-                        extract_mv_mz(jp_det.data_dir)
-                        if jp_det.engine in ("mv", "mz")
-                        else extract_rgss(jp_det.data_dir)
+        def _extract_sync() -> dict[str, Any]:
+            ws, cfg, db = _open(clean_slug)
+            try:
+                data_dir = Path(cfg.data_dir)
+                lines, actors = (
+                    extract_mv_mz(
+                        data_dir,
+                        include_troops=include_troops,
+                        actor_overrides=cfg.actor_name_overrides,
+                        extra_skip_patterns=cfg.skip_patterns,
                     )
-                    jp_mirror = {ln.loc_key: ln for ln in jp_lines}
-            mtool_path = Path(cfg.mtool_json) if cfg.mtool_json else None
-            jp_stats = resolve_japanese(db, mtool_json=mtool_path, jp_mirror_lines=jp_mirror)
-            asset_stats = extract_workspace_assets(cfg, db, ws)
-            build_cast_file(db, ws / "cast" / "cast.json")
-            return _dump({
-                "ok": True,
-                "blocks": len(rows),
-                "actors": len(actors),
-                "speakers": spk_stats["speakers"],
-                "jp_resolution": jp_stats,
-                "assets": asset_stats,
-                "data_rev": db.get_data_rev(),
-            })
-        finally:
-            db.close()
+                    if cfg.engine in ("mv", "mz")
+                    else extract_rgss(
+                        data_dir,
+                        include_troops=include_troops,
+                        actor_overrides=cfg.actor_name_overrides,
+                        extra_skip_patterns=cfg.skip_patterns,
+                    )
+                )
+                rows = [
+                    {
+                        "loc_key": ln.loc_key,
+                        "source_file": ln.source_file,
+                        "map_id": ln.map_id,
+                        "event_id": ln.event_id,
+                        "page_index": ln.page_index,
+                        "cmd_index": ln.cmd_index,
+                        "face_name": ln.face_name,
+                        "face_index": ln.face_index,
+                        "picture_name": ln.picture_name,
+                        "raw_speaker": ln.raw_speaker,
+                        "raw_text": ln.raw_text,
+                        "clean_text": ln.clean_text,
+                        "text_hash": ln.text_hash,
+                        "status": "skipped" if ln.skip_reason else "pending",
+                        "skip_reason": ln.skip_reason,
+                    }
+                    for ln in lines
+                ]
+                db.insert_lines(rows)
+                spk_stats = assign_speakers_in_db(db, narrator_enabled=cfg.narrator_enabled)
+
+                jp_mirror = None
+                if cfg.jp_source_dir and Path(cfg.jp_source_dir).exists():
+                    jp_det = detect_game(Path(cfg.jp_source_dir))
+                    if jp_det.data_dir:
+                        jp_lines, _ = (
+                            extract_mv_mz(jp_det.data_dir)
+                            if jp_det.engine in ("mv", "mz")
+                            else extract_rgss(jp_det.data_dir)
+                        )
+                        jp_mirror = {ln.loc_key: ln for ln in jp_lines}
+                mtool_path = Path(cfg.mtool_json) if cfg.mtool_json else None
+                jp_stats = resolve_japanese(db, mtool_json=mtool_path, jp_mirror_lines=jp_mirror)
+                asset_stats = extract_workspace_assets(cfg, db, ws)
+                build_cast_file(db, ws / "cast" / "cast.json")
+                return {
+                    "ok": True,
+                    "blocks": len(rows),
+                    "actors": len(actors),
+                    "speakers": spk_stats["speakers"],
+                    "jp_resolution": jp_stats,
+                    "assets": asset_stats,
+                    "data_rev": db.get_data_rev(),
+                }
+            finally:
+                db.close()
+
+        return _dump(await _to_thread_safe(_extract_sync))
 
     if act == "refresh_assets":
-        if not slug:
-            return _dump({"error": "slug is required for refresh_assets"})
-        ws, cfg, db = _open(slug)
-        try:
-            stats = extract_workspace_assets(cfg, db, ws)
-            return _dump({"ok": True, "assets": stats, "data_rev": db.get_data_rev()})
-        finally:
-            db.close()
+        clean_slug = _require_slug(slug, "refresh_assets")
 
-    return _dump({"error": f"Unknown action '{action}'. Expected list|status|init|extract|refresh_assets."})
+        def _assets_sync() -> dict[str, Any]:
+            ws, cfg, db = _open(clean_slug)
+            try:
+                stats = extract_workspace_assets(cfg, db, ws)
+                return {"ok": True, "assets": stats, "data_rev": db.get_data_rev()}
+            finally:
+                db.close()
+
+        return _dump(await _to_thread_safe(_assets_sync))
+
+    raise ValueError(f"Unknown action '{action}'. Expected list|status|init|extract|refresh_assets.")
 
 
 @mcp.tool()
@@ -252,7 +295,7 @@ def speaker_inspect(
         if speaker_id:
             row = db.get_speaker(speaker_id)
             if not row:
-                return _dump({"error": f"Speaker '{speaker_id}' not found"})
+                raise ValueError(f"Speaker '{speaker_id}' not found")
             sp = parse_speaker_row(row, ws)
             abs_portraits = [str((ws / rel).resolve()) for rel in sp["portraits"] if (ws / rel).exists()]
             abs_candidates = [
@@ -403,25 +446,29 @@ async def ai_analyze_speakers(
     pre_screen_minor: bool = True,
 ) -> str:
     """Run configured external LLM/VLM API to analyze characters' dialogue & portraits and write results to DB."""
-    llm_cfg = load_llm_config()
+    clean_slug = _require_slug(slug, "ai_analyze_speakers")
+    llm_cfg = await _to_thread_safe(load_llm_config)
     if not llm_cfg.api_key and "localhost" not in llm_cfg.base_url and "127.0.0.1" not in llm_cfg.base_url:
-        return _dump({
-            "error": "No LLM API key configured in .env. Use speaker_inspect + read_file + speaker_update directly, or configure API settings in Web Studio."
-        })
-    ws, _, db = _open(slug)
+        raise ValueError(
+            "No LLM API key configured in .env. Use speaker_inspect + read_file + speaker_update directly, "
+            "or configure API settings in Web Studio."
+        )
+    ws, _, db = _open(clean_slug)
     try:
-        async with LLMClient(llm_cfg) as client:
-            res = await analyze_speakers_with_llm(
-                db,
-                ws,
-                client,
-                speaker_ids=speaker_ids,
-                only_unanalyzed=only_unanalyzed,
-                min_lines=min_lines,
-                with_images=with_images,
-                pre_screen_minor=pre_screen_minor,
-            )
-        return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+        with contextlib.redirect_stdout(sys.stderr):
+            async with LLMClient(llm_cfg) as client:
+                res = await analyze_speakers_with_llm(
+                    db,
+                    ws,
+                    client,
+                    speaker_ids=speaker_ids,
+                    only_unanalyzed=only_unanalyzed,
+                    min_lines=min_lines,
+                    with_images=with_images,
+                    pre_screen_minor=pre_screen_minor,
+                )
+        rev = db.get_data_rev()
+        return _dump({"ok": True, **res, "data_rev": rev})
     finally:
         db.close()
 
@@ -499,13 +546,13 @@ def lines_update(
             db.bump_rev()
             build_cast_file(db, ws / "cast" / "cast.json")
             return _dump({"ok": res["errors"] == 0, **res, "data_rev": db.get_data_rev()})
-        return _dump({"error": f"Unknown action '{action}'"})
+        raise ValueError(f"Unknown action '{action}'. Expected patch|mark_ready_from_jp|export_chunks|import_chunks.")
     finally:
         db.close()
 
 
 @mcp.tool()
-def cloud_control(
+async def cloud_control(
     action: str,
     mode: str = "synth",
     gpu: str = "L4",
@@ -527,12 +574,13 @@ def cloud_control(
     """
     act = action.strip().lower()
     if act == "status":
-        st = load_cloud_state()
-        return _dump({"active": st is not None, "state": st.model_dump() if st else None})
+        st = await _to_thread_safe(load_cloud_state)
+        return _dump({"active": st is not None, "state": _public_cloud_state(st)})
     if act == "start":
         if mode not in ("cast", "synth", "full"):
-            return _dump({"error": "mode must be cast, synth, or full"})
-        st = start_gpu_server(
+            raise ValueError("mode must be cast, synth, or full")
+        st = await _to_thread_safe(
+            start_gpu_server,
             mode=mode,  # type: ignore[arg-type]
             gpu=gpu,
             session=session,
@@ -540,73 +588,80 @@ def cloud_control(
             reuse_session=reuse,
             use_drive=use_drive,
         )
-        return _dump({"ok": True, "state": st.model_dump()})
+        return _dump({"ok": True, "state": _public_cloud_state(st)})
     if act == "stop":
-        stop_gpu_server(session=session or None)
+        await _to_thread_safe(stop_gpu_server, session=session or None)
         return _dump({"ok": True, "stopped": True})
     if act == "kaggle_detect":
-        return _dump({"ok": True, "kaggle": detect_kaggle_cli()})
+        return _dump({"ok": True, "kaggle": await _to_thread_safe(detect_kaggle_cli)})
     if act in ("kaggle_status", "kaggle_submit", "kaggle_pull", "kaggle_cleanup"):
-        if not slug.strip():
-            return _dump({"error": f"slug is required for {act}"})
-        ws, _, db = _open(slug.strip())
-        try:
-            if act == "kaggle_status":
-                return _dump({"ok": True, "cli": detect_kaggle_cli(), "job": get_kaggle_job_status(ws, db=db)})
-            if act == "kaggle_submit":
-                res = submit_kaggle_shard(
-                    db,
-                    ws,
-                    slug=slug.strip(),
-                    shard_size=shard_size,
-                    order="asc" if order == "asc" else "desc",
-                )
-                return _dump({"ok": True, **res})
-            if act == "kaggle_pull":
-                res = pull_kaggle_results(db, ws, cleanup_remote=cleanup_remote)
-                return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
-            res = cleanup_kaggle_resources(ws, db=db, delete_dataset=True, delete_kernel=True, release_leases=True)
-            return _dump({"ok": True, **res})
-        finally:
-            db.close()
+        clean_slug = _require_slug(slug, act)
+
+        def _kaggle_op() -> dict[str, Any]:
+            ws, _, db = _open(clean_slug)
+            try:
+                if act == "kaggle_status":
+                    return {"ok": True, "cli": detect_kaggle_cli(), "job": get_kaggle_job_status(ws, db=db)}
+                if act == "kaggle_submit":
+                    res = submit_kaggle_shard(
+                        db,
+                        ws,
+                        slug=clean_slug,
+                        shard_size=shard_size,
+                        order="asc" if order == "asc" else "desc",
+                    )
+                    return {"ok": True, **res}
+                if act == "kaggle_pull":
+                    res = pull_kaggle_results(db, ws, cleanup_remote=cleanup_remote)
+                    return {"ok": True, **res, "data_rev": db.get_data_rev()}
+                res = cleanup_kaggle_resources(ws, db=db, delete_dataset=True, delete_kernel=True, release_leases=True)
+                return {"ok": True, **res}
+            finally:
+                db.close()
+
+        return _dump(await _to_thread_safe(_kaggle_op))
     if act in ("kaggle_direct_status", "kaggle_direct_submit", "kaggle_direct_pull", "kaggle_direct_cleanup"):
-        if not slug.strip():
-            return _dump({"error": f"slug is required for {act}"})
-        ws, _, db = _open(slug.strip())
-        try:
-            if act == "kaggle_direct_status":
-                return _dump({"ok": True, "cli": detect_kaggle_cli(), "director": get_kaggle_director_status(ws)})
-            if act == "kaggle_direct_submit":
-                res = submit_kaggle_director(db, ws, slug=slug.strip())
-                return _dump({"ok": True, **res})
-            if act == "kaggle_direct_pull":
-                res = pull_kaggle_director_results(db, ws, cleanup_remote=cleanup_remote)
-                return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
-            res = cleanup_kaggle_director(ws, delete_dataset=True, delete_kernel=True)
-            return _dump({"ok": True, **res})
-        finally:
-            db.close()
+        clean_slug = _require_slug(slug, act)
+
+        def _kaggle_dir_op() -> dict[str, Any]:
+            ws, _, db = _open(clean_slug)
+            try:
+                if act == "kaggle_direct_status":
+                    return {"ok": True, "cli": detect_kaggle_cli(), "director": get_kaggle_director_status(ws)}
+                if act == "kaggle_direct_submit":
+                    res = submit_kaggle_director(db, ws, slug=clean_slug)
+                    return {"ok": True, **res}
+                if act == "kaggle_direct_pull":
+                    res = pull_kaggle_director_results(db, ws, cleanup_remote=cleanup_remote)
+                    return {"ok": True, **res, "data_rev": db.get_data_rev()}
+                res = cleanup_kaggle_director(ws, delete_dataset=True, delete_kernel=True)
+                return {"ok": True, **res}
+            finally:
+                db.close()
+
+        return _dump(await _to_thread_safe(_kaggle_dir_op))
     if act == "autodl_detect":
-        return _dump({"ok": True, "ssh": detect_ssh_backend()})
+        return _dump({"ok": True, "ssh": await _to_thread_safe(detect_ssh_backend)})
     if act in ("autodl_status", "autodl_stop"):
-        if not slug.strip():
-            return _dump({"error": f"slug is required for {act}"})
-        ws, _, db = _open(slug.strip())
-        try:
-            if act == "autodl_status":
-                return _dump({"ok": True, "ssh": detect_ssh_backend(), "job": get_autodl_job_status(ws, db=db)})
-            res = stop_autodl_worker(ws, db=db, release_leases=True)
-            return _dump({"ok": True, **res})
-        finally:
-            db.close()
-    return _dump({
-        "error": (
-            f"Unknown action '{action}'. Expected status|start|stop|kaggle_detect|"
-            "kaggle_status|kaggle_submit|kaggle_pull|kaggle_cleanup|"
-            "kaggle_direct_status|kaggle_direct_submit|kaggle_direct_pull|kaggle_direct_cleanup|"
-            "autodl_detect|autodl_status|autodl_stop."
-        )
-    })
+        clean_slug = _require_slug(slug, act)
+
+        def _autodl_op() -> dict[str, Any]:
+            ws, _, db = _open(clean_slug)
+            try:
+                if act == "autodl_status":
+                    return {"ok": True, "ssh": detect_ssh_backend(), "job": get_autodl_job_status(ws, db=db)}
+                res = stop_autodl_worker(ws, db=db, release_leases=True)
+                return {**res}
+            finally:
+                db.close()
+
+        return _dump(await _to_thread_safe(_autodl_op))
+    raise ValueError(
+        f"Unknown action '{action}'. Expected status|start|stop|kaggle_detect|"
+        "kaggle_status|kaggle_submit|kaggle_pull|kaggle_cleanup|"
+        "kaggle_direct_status|kaggle_direct_submit|kaggle_direct_pull|kaggle_direct_cleanup|"
+        "autodl_detect|autodl_status|autodl_stop."
+    )
 
 
 @mcp.tool()
@@ -627,34 +682,59 @@ async def cast_manage(
       - generate: Generate candidates on active Colab cast server.
       - lock: Lock `candidate_index` (or custom `ref_wav_path`) as canonical cast/<speaker_id>.wav.
     """
-    ws, _, db = _open(slug)
-    try:
-        act = action.strip().lower()
-        if act == "list_candidates":
-            if speaker_id:
-                cands = get_speaker_candidates(ws, speaker_id)
-                return _dump({"speaker_id": speaker_id, "candidates": cands})
-            out = {
-                sp["speaker_id"]: get_speaker_candidates(ws, sp["speaker_id"])
-                for sp in db.get_speakers(enabled_only=True)
-            }
-            return _dump({"candidates_by_speaker": out})
+    clean_slug = _require_slug(slug, "cast_manage")
+    act = action.strip().lower()
 
-        if act == "lock":
-            if not speaker_id:
-                return _dump({"error": "speaker_id is required for lock"})
-            if ref_wav_path:
-                res = lock_custom_ref_audio(ws, db, speaker_id, Path(ref_wav_path))
-            else:
-                res = lock_speaker_candidate(ws, db, speaker_id, candidate_index)
-            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+    if act == "list_candidates":
+        def _list_sync() -> dict[str, Any]:
+            ws, _, db = _open(clean_slug)
+            try:
+                if speaker_id:
+                    cands = get_speaker_candidates(ws, speaker_id)
+                    return {"speaker_id": speaker_id, "candidates": cands}
+                out = {
+                    sp["speaker_id"]: get_speaker_candidates(ws, sp["speaker_id"])
+                    for sp in db.get_speakers(enabled_only=True)
+                }
+                return {"candidates_by_speaker": out}
+            finally:
+                db.close()
 
-        if act == "generate":
-            st = load_cloud_state()
-            if not st:
-                return _dump({"error": "No active cloud TTS server. Call cloud_control(action='start', mode='cast') first."})
-            cast_path = ws / "cast" / "cast.json"
-            build_cast_file(db, cast_path)
+        return _dump(await _to_thread_safe(_list_sync))
+
+    if act == "lock":
+        if not speaker_id:
+            raise ValueError("speaker_id is required for lock")
+
+        def _lock_sync() -> dict[str, Any]:
+            ws, _, db = _open(clean_slug)
+            try:
+                if ref_wav_path:
+                    res = lock_custom_ref_audio(ws, db, speaker_id, Path(ref_wav_path))
+                else:
+                    res = lock_speaker_candidate(ws, db, speaker_id, candidate_index)
+                return {"ok": True, **res, "data_rev": db.get_data_rev()}
+            finally:
+                db.close()
+
+        return _dump(await _to_thread_safe(_lock_sync))
+
+    if act == "generate":
+        st = await _to_thread_safe(load_cloud_state)
+        if not st:
+            raise ValueError("No active cloud TTS server. Call cloud_control(action='start', mode='cast') first.")
+
+        def _prep_cast() -> tuple[Path, Path]:
+            ws_p, _, db_p = _open(clean_slug)
+            try:
+                cp = ws_p / "cast" / "cast.json"
+                build_cast_file(db_p, cp)
+                return ws_p, cp
+            finally:
+                db_p.close()
+
+        ws, cast_path = await _to_thread_safe(_prep_cast)
+        with contextlib.redirect_stdout(sys.stderr):
             async with IrodoriTTSClient(st.url, st.api_key) as client:
                 res = await run_cast_generation(
                     client,
@@ -665,12 +745,17 @@ async def cast_manage(
                     auto_lock_first=auto_lock,
                     force=force,
                 )
-            sync_cast_file_to_db(db, cast_path)
-            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
 
-        return _dump({"error": f"Unknown action '{action}'. Expected list_candidates|generate|lock."})
-    finally:
-        db.close()
+        def _finish_cast() -> int:
+            with ProjectDB(ws / "project.db") as db_p:
+                db_p.init_schema()
+                sync_cast_file_to_db(db_p, cast_path)
+                return db_p.get_data_rev()
+
+        rev = await _to_thread_safe(_finish_cast)
+        return _dump({"ok": True, **res, "data_rev": rev})
+
+    raise ValueError(f"Unknown action '{action}'. Expected list_candidates|generate|lock.")
 
 
 @mcp.tool()
@@ -688,80 +773,98 @@ async def synth_run(
     """Run batch synthesis for prepared lines of enabled speakers (Stage 5) with try/finally Colab auto-stop.
     Read `rpgmaker-voice` skill first and confirm user approved cast/audition before full synthesis.
     """
-    st = None if dry_run else load_cloud_state()
+    clean_slug = _require_slug(slug, "synth_run")
+    st = None if dry_run else await _to_thread_safe(load_cloud_state)
     if not dry_run and not st:
-        return _dump({"error": "No active cloud server. Call cloud_control(action='start', mode='synth') or set dry_run=True."})
+        raise ValueError("No active cloud server. Call cloud_control(action='start', mode='synth') or set dry_run=True.")
 
-    ws, _, db = _open(slug)
+    def _sync_cast_before_synth() -> Path:
+        ws_p, _, db_p = _open(clean_slug)
+        try:
+            cast_path = ws_p / "cast" / "cast.json"
+            if cast_path.exists():
+                sync_cast_file_to_db(db_p, cast_path)
+            return ws_p
+        finally:
+            db_p.close()
+
+    ws = await _to_thread_safe(_sync_cast_before_synth)
+    db = ProjectDB(ws / "project.db")
+    db.init_schema()
     try:
-        if (ws / "cast" / "cast.json").exists():
-            sync_cast_file_to_db(db, ws / "cast" / "cast.json")
-        if dry_run:
-            res = await run_batch_synthesis(
-                db,
-                ws,
-                client=None,
-                dry_run=True,
-                concurrency=concurrency,
-                limit=limit if limit > 0 else None,
-                speaker_filter=speaker or None,
-                file_filter=file_filter or None,
-                also_m4a=m4a,
-            )
-            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
-        assert st is not None
-        async with IrodoriTTSClient(st.url, st.api_key) as client:
-            res = await run_batch_synthesis(
-                db,
-                ws,
-                client=client,
-                dry_run=False,
-                concurrency=concurrency,
-                response_format=response_format,
-                limit=limit if limit > 0 else None,
-                speaker_filter=speaker or None,
-                file_filter=file_filter or None,
-                also_m4a=m4a,
-                model_label=st.checkpoint or st.mode,
-                gpu_label=st.gpu,
-            )
-        return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
+        with contextlib.redirect_stdout(sys.stderr):
+            if dry_run:
+                res = await run_batch_synthesis(
+                    db,
+                    ws,
+                    client=None,
+                    dry_run=True,
+                    concurrency=concurrency,
+                    limit=limit if limit > 0 else None,
+                    speaker_filter=speaker or None,
+                    file_filter=file_filter or None,
+                    also_m4a=m4a,
+                )
+            else:
+                assert st is not None
+                async with IrodoriTTSClient(st.url, st.api_key) as client:
+                    res = await run_batch_synthesis(
+                        db,
+                        ws,
+                        client=client,
+                        dry_run=False,
+                        concurrency=concurrency,
+                        response_format=response_format,
+                        limit=limit if limit > 0 else None,
+                        speaker_filter=speaker or None,
+                        file_filter=file_filter or None,
+                        also_m4a=m4a,
+                        model_label=st.checkpoint or st.mode,
+                        gpu_label=st.gpu,
+                    )
+        rev = db.get_data_rev()
+        return _dump({"ok": True, **res, "data_rev": rev})
     finally:
         db.close()
         if not dry_run and auto_stop_cloud:
             try:
-                await asyncio.to_thread(stop_gpu_server)
+                await _to_thread_safe(stop_gpu_server)
             except Exception:
                 pass
 
 
 @mcp.tool()
-def game_inject(slug: str, action: str = "inject") -> str:
+async def game_inject(slug: str, action: str = "inject") -> str:
     """Non-destructively inject voice pack + player plugin into game dir, or cleanly uninstall and restore backups."""
-    ws, cfg, db = _open(slug)
-    try:
-        act = action.strip().lower()
-        if act == "inject":
-            if cfg.engine in ("mv", "mz"):
-                res = inject_mv_mz(cfg, db, ws, TEMPLATES_DIR)
-            elif cfg.engine == "vxace":
-                res = inject_vxace(cfg, db, ws, TEMPLATES_DIR)
-            else:
-                return _dump({"error": f"Injector not implemented for engine '{cfg.engine}'"})
-            db.bump_rev()
-            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
-        if act == "uninstall":
+    clean_slug = _require_slug(slug, "game_inject")
+    act = action.strip().lower()
+    if act not in ("inject", "uninstall"):
+        raise ValueError(f"Unknown action '{action}'. Expected inject|uninstall.")
+
+    def _inject_sync() -> dict[str, Any]:
+        ws, cfg, db = _open(clean_slug)
+        try:
+            if act == "inject":
+                if cfg.engine in ("mv", "mz"):
+                    res = inject_mv_mz(cfg, db, ws, TEMPLATES_DIR)
+                elif cfg.engine == "vxace":
+                    res = inject_vxace(cfg, db, ws, TEMPLATES_DIR)
+                else:
+                    raise ValueError(f"Injector not implemented for engine '{cfg.engine}'")
+                db.bump_rev()
+                return {"ok": True, **res, "data_rev": db.get_data_rev()}
             if cfg.engine in ("mv", "mz"):
                 res = uninstall_mv_mz(cfg)
             elif cfg.engine == "vxace":
                 res = uninstall_vxace(cfg)
             else:
-                return _dump({"error": f"Uninstaller not implemented for engine '{cfg.engine}'"})
+                raise ValueError(f"Uninstaller not implemented for engine '{cfg.engine}'")
             db.bump_rev()
-            return _dump({"ok": True, **res, "data_rev": db.get_data_rev()})
-        return _dump({"error": f"Unknown action '{action}'. Expected inject|uninstall."})
-    finally:
-        db.close()
+            return {"ok": True, **res, "data_rev": db.get_data_rev()}
+        finally:
+            db.close()
+
+    return _dump(await _to_thread_safe(_inject_sync))
 
 
 def run_mcp_server() -> None:

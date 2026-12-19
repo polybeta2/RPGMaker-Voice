@@ -13,6 +13,7 @@ Spawned via WMI Win32_Process.Create so it runs completely outside AGY's Windows
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -27,6 +28,18 @@ STOP_FILE = ROOT / ".keepalive.stop"
 SESSION_NAME = sys.argv[1] if len(sys.argv) > 1 else "rpgvoice-full-1"
 MAX_TTL_SEC = 3 * 3600
 INTERVAL_SEC = 45
+MAX_CONSECUTIVE_PROBE_FAILURES = 5
+
+# Match an actual rpgv synth-remote invocation, not an arbitrary shell command mentioning the substring.
+_RE_SYNTH_REMOTE_CMD = re.compile(
+    r"(?:^|[\s\"'/\\])(?:python(?:\d+(?:\.\d+)*)?(?:\.exe)?\s+(?:-\S+\s+)*-m\s+rpgv|rpgv(?:\.exe)?)\s+synth-remote(?:\s|$)",
+    re.IGNORECASE,
+)
+
+
+def is_synth_remote_cmdline(cmdline: str) -> bool:
+    """Return True only when cmdline looks like an actual `rpgv synth-remote` process."""
+    return bool(cmdline and _RE_SYNTH_REMOTE_CMD.search(cmdline))
 
 
 def log(msg: str) -> None:
@@ -54,13 +67,13 @@ def has_active_synth_remote() -> bool:
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                "(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*synth-remote*' }).Count",
+                "Get-CimInstance Win32_Process | ForEach-Object { if ($_.CommandLine) { $_.CommandLine } }",
             ],
             text=True,
             timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW,
-        ).strip()
-        return int(out or "0") > 0
+        )
+        return any(is_synth_remote_cmdline(line) for line in out.splitlines())
     except Exception:
         return False
 
@@ -81,8 +94,9 @@ def ensure_webui() -> None:
     )
 
 
-def check_and_heartbeat_colab() -> bool:
-    """Return True if session still exists, False if gone."""
+def check_and_heartbeat_colab(*, remaining_ttl_sec: float | None = None) -> str:
+    """Return one of: 'alive', 'gone', or 'probe_error'."""
+    ttl_tag = f" ttl_rem={max(0, int(remaining_ttl_sec))}s" if remaining_ttl_sec is not None else ""
     try:
         out = subprocess.check_output(
             ["colab", "sessions"],
@@ -93,16 +107,16 @@ def check_and_heartbeat_colab() -> bool:
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except Exception as exc:
-        log(f"colab sessions error: {type(exc).__name__}: {exc}")
-        return True  # transient network glitch; keep trying
+        log(f"colab sessions error ({type(exc).__name__}: {exc}){ttl_tag}")
+        return "probe_error"
 
     if f"[{SESSION_NAME}]" not in out:
-        log(f"Session [{SESSION_NAME}] no longer active in `colab sessions`. Exiting keepalive.")
-        return False
+        log(f"Session [{SESSION_NAME}] no longer active in `colab sessions`. Exiting keepalive.{ttl_tag}")
+        return "gone"
 
     if has_active_synth_remote():
-        log(f"Session [{SESSION_NAME}] active and synth-remote is running; skipping heartbeat.")
-        return True
+        log(f"Session [{SESSION_NAME}] active and synth-remote is running; skipping heartbeat.{ttl_tag}")
+        return "alive"
 
     # Lightweight heartbeat via temp file (`colab exec` requires `-f <file>`)
     hb_file = ROOT / ".keepalive_hb.py"
@@ -125,16 +139,18 @@ def check_and_heartbeat_colab() -> bool:
             timeout=35,
             creationflags=subprocess.CREATE_NO_WINDOW,
         ).strip()
-        log(f"Heartbeat OK [{SESSION_NAME}]: {res.splitlines()[-1] if res else 'ok'}")
+        log(f"Heartbeat OK [{SESSION_NAME}]{ttl_tag}: {res.splitlines()[-1] if res else 'ok'}")
     except Exception as exc:
-        log(f"Heartbeat warning [{SESSION_NAME}]: {type(exc).__name__}: {exc}")
-    return True
+        log(f"Heartbeat warning [{SESSION_NAME}]{ttl_tag}: {type(exc).__name__}: {exc}")
+    return "alive"
 
 
 def main() -> None:
     STOP_FILE.unlink(missing_ok=True)
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     t0 = time.monotonic()
+    consecutive_probe_failures = 0
+    exit_code = 0
     log(f"Keepalive started (pid={os.getpid()}, session={SESSION_NAME}, ttl={MAX_TTL_SEC}s)")
 
     try:
@@ -142,14 +158,30 @@ def main() -> None:
             if STOP_FILE.exists():
                 log("Stop file detected; exiting cleanly.")
                 break
-            if time.monotonic() - t0 > MAX_TTL_SEC:
+            remaining = MAX_TTL_SEC - (time.monotonic() - t0)
+            if remaining <= 0:
                 log("Max TTL reached; exiting cleanly.")
                 break
 
             ensure_webui()
-            still_alive = check_and_heartbeat_colab()
-            if not still_alive:
+            status = check_and_heartbeat_colab(remaining_ttl_sec=remaining)
+            if status == "gone":
                 break
+            if status == "probe_error":
+                consecutive_probe_failures += 1
+                log(
+                    f"Consecutive Colab probe failures: {consecutive_probe_failures}/{MAX_CONSECUTIVE_PROBE_FAILURES} "
+                    f"(ttl_rem={max(0, int(remaining))}s)"
+                )
+                if consecutive_probe_failures >= MAX_CONSECUTIVE_PROBE_FAILURES:
+                    log(
+                        f"ERROR: Exceeded {MAX_CONSECUTIVE_PROBE_FAILURES} consecutive Colab probe failures; "
+                        "exiting keepalive to prevent blind TTL burn."
+                    )
+                    exit_code = 1
+                    break
+            else:
+                consecutive_probe_failures = 0
 
             # Sleep in 5s slices so stop file reacts quickly
             for _ in range(INTERVAL_SEC // 5):
@@ -158,7 +190,9 @@ def main() -> None:
                 time.sleep(5)
     finally:
         PID_FILE.unlink(missing_ok=True)
-        log("Keepalive stopped.")
+        log(f"Keepalive stopped (exit_code={exit_code}).")
+    if exit_code:
+        raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

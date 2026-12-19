@@ -15,25 +15,45 @@ from rpgv.inject.vxace_inject import inject_vxace, uninstall_vxace
 
 
 def test_js_and_python_hash_parity():
+    import re
+
     samples = [
         "こんにちは！",
         r"\C[2]これはテストです。\.",
+        r"\C[2]\n<Alice>\N[1]さん、\V[3]個ありがとう！\.",
+        "　\u00a0テスト\u3000\u3000文字列\u202f\ufeff",
         "这是自由拥抱。\n和我拥抱吧……",
         'Slime\n"No! Stop! What are you doing!?"',
     ]
     js_path = (TEMPLATES_DIR / "RPGVoicePlayer.js").resolve()
+    rb_path = (TEMPLATES_DIR / "RPGVoicePlayer.rb").resolve()
     # Verify JS syntax first
     subprocess.run(["node", "--check", str(js_path)], check=True)
 
     probe = (
         f"const mod = require({json.dumps(str(js_path))});"
         f"const samples = {json.dumps(samples, ensure_ascii=False)};"
-        "console.log(JSON.stringify(samples.map(s => mod.fnv1aDjb2(s))));"
+        "console.log(JSON.stringify({norm: samples.map(s => mod.normalizeForHash(s)), hash: samples.map(s => mod.fnv1aDjb2(s))}));"
     )
     res = subprocess.run(["node", "-e", probe], capture_output=True, text=True, encoding="utf-8", check=True)
-    js_hashes = json.loads(res.stdout)
+    js_out = json.loads(res.stdout)
+    from rpgv.extract.common import normalize_for_hash
+
+    py_norms = [normalize_for_hash(s) for s in samples]
     py_hashes = [fnv1a_djb2_hash(s) for s in samples]
-    assert js_hashes == py_hashes
+    assert js_out["norm"] == py_norms
+    assert js_out["hash"] == py_hashes
+
+    # Verify Ruby template parity (explicit Unicode WS class + no @child_interpreter dependency in command_117)
+    rb_text = rb_path.read_text(encoding="utf-8")
+    assert r"[\s\u00A0\u3000\u2000-\u200A\u202F\u205F\u1680\u2028\u2029\uFEFF]+" in rb_text
+    assert "RE_WS_TRIM" in rb_text
+    assert "push_pending_common_event" in rb_text
+    assert "consume_pending_common_event" in rb_text
+    assert "ce.list.equal?(list)" in rb_text
+    m_cmd117 = re.search(r"def command_117\b(.*?)\n  end", rb_text, re.DOTALL)
+    assert m_cmd117 is not None
+    assert "@child_interpreter" not in m_cmd117.group(1)
 
 
 def _make_done_db(ws: Path) -> ProjectDB:
@@ -304,4 +324,309 @@ def test_sync_done_audio_incremental_and_robocopy_guard(tmp_path: Path, monkeypa
     assert res_rc == 1
     assert len(calls) == 1
     assert calls[0][2] == 2  # .ogg + .m4a
+    db.close()
+
+
+def test_manifest_includes_raw_clean_jp_and_alt_hashes(tmp_path: Path):
+    ws = tmp_path / "ws"
+    db = ProjectDB(ws / "project.db")
+    db.init_schema()
+    db.upsert_speaker("alice", "アリス", enabled=True)
+    raw = r"\C[2]\N[1]さん、こんにちは！"
+    clean = "ルカさん、こんにちは！"
+    patched_jp = "ルカさん、やっほー！"
+    stale_alt = "你好！"
+    db.insert_lines([
+        {
+            "loc_key": "map:001:ev:1:pg:0:idx:0",
+            "source_file": "Map001.json",
+            "map_id": 1, "event_id": 1, "page_index": 0, "cmd_index": 0,
+            "face_name": "Actor1", "face_index": 0, "raw_speaker": "アリス",
+            "raw_text": raw, "clean_text": clean,
+            "text_hash": fnv1a_djb2_hash(clean),  # simulate legacy actor-expanded hash
+            "alt_text_hash": fnv1a_djb2_hash(stale_alt),
+            "speaker_id": "alice", "jp_text": patched_jp, "jp_source": "manual",
+            "style_caption": "", "tts_text": patched_jp,
+            "dedup_key": "deadbeef11223344", "status": "done",
+            "audio_relpath": "alice/deadbeef11223344.ogg", "duration_ms": 500, "model_used": "mock",
+        }
+    ])
+    cfg = WorkspaceConfig(slug="hash_test", game_dir=str(tmp_path), engine="mv", data_dir=str(tmp_path))
+    manifest = build_manifest(db, cfg)
+    assert manifest["by_hash"][fnv1a_djb2_hash(raw)] == "alice/deadbeef11223344"
+    assert manifest["by_hash"][fnv1a_djb2_hash(clean)] == "alice/deadbeef11223344"
+    assert manifest["by_hash"][fnv1a_djb2_hash(patched_jp)] == "alice/deadbeef11223344"
+    assert manifest["by_hash"][fnv1a_djb2_hash(stale_alt)] == "alice/deadbeef11223344"
+    db.close()
+
+
+def test_mv_rpgv_managed_marker_and_load_prefs_before_xhr(tmp_path: Path):
+    game = tmp_path / "mv_managed"
+    (game / "www" / "data").mkdir(parents=True)
+    (game / "www" / "js" / "plugins").mkdir(parents=True)
+    (game / "www" / "audio").mkdir(parents=True)
+    plugins_js = game / "www" / "js" / "plugins.js"
+    plugins_js.write_text('var $plugins = [\n{"name":"A","status":true,"description":"","parameters":{}}\n];\n', encoding="utf-8")
+
+    ws = tmp_path / "ws"
+    db = _make_done_db(ws)
+    cfg = WorkspaceConfig(
+        slug="demo_mv_m", game_dir=str(game), engine="mv",
+        data_dir=str(game / "www" / "data"), audio_dir=str(game / "www" / "audio"),
+    )
+    inject_mv_mz(cfg, db, ws, TEMPLATES_DIR)
+    text = plugins_js.read_text(encoding="utf-8")
+    assert '"rpgv_managed": true' in text
+
+    js_tpl = (TEMPLATES_DIR / "RPGVoicePlayer.js").read_text(encoding="utf-8")
+    lm_idx = js_tpl.index("function loadManifest()")
+    lp_idx = js_tpl.index("loadPrefs();", lm_idx)
+    xhr_idx = js_tpl.index("xhr.open(", lm_idx)
+    assert lp_idx < xhr_idx
+    db.close()
+
+
+def test_uninstall_preserves_preexisting_voice_audio(tmp_path: Path):
+    # MV/MZ
+    mv_game = tmp_path / "mv_pre"
+    (mv_game / "www" / "data").mkdir(parents=True)
+    (mv_game / "www" / "js" / "plugins").mkdir(parents=True)
+    pre_mv = mv_game / "www" / "audio" / "voice" / "existing" / "keep.ogg"
+    pre_mv.parent.mkdir(parents=True)
+    pre_mv.write_bytes(b"KEEP_ME_MV")
+    (mv_game / "www" / "js" / "plugins.js").write_text("var $plugins = [];\n", encoding="utf-8")
+    ws = tmp_path / "ws_mv"
+    db = _make_done_db(ws)
+    mv_cfg = WorkspaceConfig(
+        slug="mv_pre", game_dir=str(mv_game), engine="mv",
+        data_dir=str(mv_game / "www" / "data"), audio_dir=str(mv_game / "www" / "audio"),
+    )
+    inject_mv_mz(mv_cfg, db, ws, TEMPLATES_DIR)
+    assert (mv_game / "www" / "audio" / "voice" / "alice" / "aabbccdd11223344.ogg").exists()
+    uninstall_mv_mz(mv_cfg)
+    assert not (mv_game / "www" / "audio" / "voice" / "alice" / "aabbccdd11223344.ogg").exists()
+    assert pre_mv.read_bytes() == b"KEEP_ME_MV"
+    db.close()
+
+    # VX Ace
+    from rpgv.inject.vxace_inject import marshal_dumps as safe_dumps
+    vx_game = tmp_path / "vx_pre"
+    (vx_game / "Data").mkdir(parents=True)
+    pre_vx = vx_game / "Audio" / "Voice" / "existing" / "keep.ogg"
+    pre_vx.parent.mkdir(parents=True)
+    pre_vx.write_bytes(b"KEEP_ME_VX")
+    (vx_game / "Data" / "Scripts.rvdata2").write_bytes(
+        safe_dumps([[1, RubyString("Main", {Symbol("E"): True}), zlib.compress(b"rgss_main { }")]])
+    )
+    ws2 = tmp_path / "ws_vx"
+    db2 = _make_done_db(ws2)
+    vx_cfg = WorkspaceConfig(
+        slug="vx_pre", game_dir=str(vx_game), engine="vxace",
+        data_dir=str(vx_game / "Data"), audio_dir=str(vx_game / "Audio"),
+    )
+    inject_vxace(vx_cfg, db2, ws2, TEMPLATES_DIR)
+    assert (vx_game / "Audio" / "Voice" / "alice" / "aabbccdd11223344.ogg").exists()
+    uninstall_vxace(vx_cfg)
+    assert not (vx_game / "Audio" / "Voice" / "alice" / "aabbccdd11223344.ogg").exists()
+    assert pre_vx.read_bytes() == b"KEEP_ME_VX"
+    db2.close()
+
+
+def test_uninstall_missing_or_corrupt_backup_cleans_in_place(tmp_path: Path):
+    # MV/MZ missing backup
+    mv_game = tmp_path / "mv_nobak"
+    (mv_game / "www" / "data").mkdir(parents=True)
+    (mv_game / "www" / "js" / "plugins").mkdir(parents=True)
+    (mv_game / "www" / "audio").mkdir(parents=True)
+    plugins_js = mv_game / "www" / "js" / "plugins.js"
+    plugins_js.write_text('var $plugins = [\n{"name":"Core","status":true,"description":"","parameters":{}}\n];\n', encoding="utf-8")
+    ws = tmp_path / "ws_mv"
+    db = _make_done_db(ws)
+    mv_cfg = WorkspaceConfig(
+        slug="mv_nb", game_dir=str(mv_game), engine="mv",
+        data_dir=str(mv_game / "www" / "data"), audio_dir=str(mv_game / "www" / "audio"),
+    )
+    inject_mv_mz(mv_cfg, db, ws, TEMPLATES_DIR)
+    plugins_js.with_suffix(".js.rpgv.bak").unlink()
+    res_mv = uninstall_mv_mz(mv_cfg)
+    assert res_mv["restored_plugins_js"] is False
+    assert res_mv["restored_from_backup"] is False
+    assert res_mv["cleaned_in_place"] is True
+    assert "RPGVoicePlayer" not in plugins_js.read_text(encoding="utf-8")
+    assert "Core" in plugins_js.read_text(encoding="utf-8")
+    assert not (mv_game / "www" / "js" / "plugins" / "RPGVoicePlayer.js").exists()
+    subprocess.run(["node", "--check", str(plugins_js)], check=True)
+    db.close()
+
+    # VX Ace corrupt backup
+    from rpgv.inject.vxace_inject import marshal_dumps as safe_dumps, marshal_loads as safe_loads
+    vx_game = tmp_path / "vx_corruptbak"
+    (vx_game / "Data").mkdir(parents=True)
+    (vx_game / "Audio").mkdir(parents=True)
+    scripts_path = vx_game / "Data" / "Scripts.rvdata2"
+    scripts_path.write_bytes(
+        safe_dumps([
+            [1, RubyString("Vocab", {Symbol("E"): True}), zlib.compress(b"module Vocab; end")],
+            [2, RubyString("Main", {Symbol("E"): True}), zlib.compress(b"rgss_main { }")],
+        ])
+    )
+    ws2 = tmp_path / "ws_vx"
+    db2 = _make_done_db(ws2)
+    vx_cfg = WorkspaceConfig(
+        slug="vx_cb", game_dir=str(vx_game), engine="vxace",
+        data_dir=str(vx_game / "Data"), audio_dir=str(vx_game / "Audio"),
+    )
+    inject_vxace(vx_cfg, db2, ws2, TEMPLATES_DIR)
+    scripts_path.with_suffix(".rvdata2.rpgv.bak").write_bytes(b"TRUNCATED")
+    res_vx = uninstall_vxace(vx_cfg)
+    assert res_vx["restored_scripts"] is False
+    assert res_vx["restored_from_backup"] is False
+    assert res_vx["cleaned_in_place"] is True
+    after = safe_loads(scripts_path.read_bytes())
+    names = [e[1].text if isinstance(e[1], RubyString) else e[1] for e in after]
+    assert names == ["Vocab", "Main"]
+    db2.close()
+
+
+def test_reinject_refreshes_backup_on_external_patch(tmp_path: Path):
+    # MV/MZ
+    mv_game = tmp_path / "mv_patch"
+    (mv_game / "www" / "data").mkdir(parents=True)
+    (mv_game / "www" / "js" / "plugins").mkdir(parents=True)
+    (mv_game / "www" / "audio").mkdir(parents=True)
+    plugins_js = mv_game / "www" / "js" / "plugins.js"
+    plugins_js.write_text('var $plugins = [\n{"name":"V1","status":true,"description":"","parameters":{}}\n];\n', encoding="utf-8")
+    ws = tmp_path / "ws_mv"
+    db = _make_done_db(ws)
+    mv_cfg = WorkspaceConfig(
+        slug="mv_patch", game_dir=str(mv_game), engine="mv",
+        data_dir=str(mv_game / "www" / "data"), audio_dir=str(mv_game / "www" / "audio"),
+    )
+    res1 = inject_mv_mz(mv_cfg, db, ws, TEMPLATES_DIR)
+    assert res1["backup_refreshed"] is True
+    # Simulate game patch updating plugins.js while RPGVoicePlayer entry is still present
+    patched_js = plugins_js.read_text(encoding="utf-8").replace('"V1"', '"V2"')
+    plugins_js.write_text(patched_js, encoding="utf-8")
+    res2 = inject_mv_mz(mv_cfg, db, ws, TEMPLATES_DIR)
+    assert res2["backup_refreshed"] is True
+    uninstall_mv_mz(mv_cfg)
+    final_js = plugins_js.read_text(encoding="utf-8")
+    assert '"V2"' in final_js
+    assert "RPGVoicePlayer" not in final_js
+    db.close()
+
+    # VX Ace
+    from rpgv.inject.vxace_inject import marshal_dumps as safe_dumps, marshal_loads as safe_loads
+    vx_game = tmp_path / "vx_patch"
+    (vx_game / "Data").mkdir(parents=True)
+    (vx_game / "Audio").mkdir(parents=True)
+    scripts_path = vx_game / "Data" / "Scripts.rvdata2"
+    scripts_path.write_bytes(safe_dumps([[1, RubyString("Main", {Symbol("E"): True}), zlib.compress(b"rgss_main { }")]]))
+    ws2 = tmp_path / "ws_vx"
+    db2 = _make_done_db(ws2)
+    vx_cfg = WorkspaceConfig(
+        slug="vx_patch", game_dir=str(vx_game), engine="vxace",
+        data_dir=str(vx_game / "Data"), audio_dir=str(vx_game / "Audio"),
+    )
+    inject_vxace(vx_cfg, db2, ws2, TEMPLATES_DIR)
+    # Simulate game patch adding a new script while RPGVoicePlayer is still present
+    cur = safe_loads(scripts_path.read_bytes())
+    cur.insert(0, [50, RubyString("PatchV2", {Symbol("E"): True}), zlib.compress(b"# v2")])
+    scripts_path.write_bytes(safe_dumps(cur))
+    res_vx2 = inject_vxace(vx_cfg, db2, ws2, TEMPLATES_DIR)
+    assert res_vx2["backup_refreshed"] is True
+    uninstall_vxace(vx_cfg)
+    final_scripts = safe_loads(scripts_path.read_bytes())
+    names = [e[1].text if isinstance(e[1], RubyString) else e[1] for e in final_scripts]
+    assert names == ["PatchV2", "Main"]
+    db2.close()
+
+
+def test_vxace_encrypted_game_fails_early_and_uses_cfg_data_dir(tmp_path: Path):
+    import pytest
+    from rpgv.inject.vxace_inject import marshal_dumps as safe_dumps, marshal_loads as safe_loads
+
+    # 1. Encrypted game with decrypted_dir set and no game_dir/Data/Scripts.rvdata2
+    enc_game = tmp_path / "vx_enc"
+    enc_game.mkdir()
+    dec_dir = tmp_path / "decrypted_data"
+    dec_dir.mkdir()
+    dec_scripts = dec_dir / "Scripts.rvdata2"
+    dec_scripts.write_bytes(safe_dumps([[1, RubyString("Main", {Symbol("E"): True}), zlib.compress(b"rgss_main { }")]]))
+    ws = tmp_path / "ws_enc"
+    db = _make_done_db(ws)
+    enc_cfg = WorkspaceConfig(
+        slug="vx_enc", game_dir=str(enc_game), engine="vxace",
+        data_dir=str(dec_dir), decrypted_dir=str(dec_dir), audio_dir=str(enc_game / "Audio"),
+    )
+    with pytest.raises(RuntimeError, match="Encrypted RGSS"):
+        inject_vxace(enc_cfg, db, ws, TEMPLATES_DIR)
+    assert not dec_scripts.with_suffix(".rvdata2.rpgv.bak").exists()
+    assert not (enc_game / "Data").exists()
+
+    # 2. Custom cfg.data_dir (no decrypted_dir) resolves Scripts.rvdata2 from cfg.data_dir
+    custom_game = tmp_path / "vx_custom_data"
+    custom_data = tmp_path / "alt_data"
+    custom_data.mkdir()
+    (custom_game / "Audio").mkdir(parents=True)
+    alt_scripts = custom_data / "Scripts.rvdata2"
+    orig_bytes = safe_dumps([[1, RubyString("Main", {Symbol("E"): True}), zlib.compress(b"rgss_main { }")]])
+    alt_scripts.write_bytes(orig_bytes)
+    custom_cfg = WorkspaceConfig(
+        slug="vx_alt", game_dir=str(custom_game), engine="vxace",
+        data_dir=str(custom_data), audio_dir=str(custom_game / "Audio"),
+    )
+    inject_vxace(custom_cfg, db, ws, TEMPLATES_DIR)
+    patched = safe_loads(alt_scripts.read_bytes())
+    assert len(patched) == 2
+    uninstall_vxace(custom_cfg)
+    assert alt_scripts.read_bytes() == orig_bytes
+    db.close()
+
+
+def test_audio_sync_recursive_scan_and_no_stdout_leak(tmp_path: Path, monkeypatch, capsys):
+    import rpgv.inject.audio_sync as audio_sync
+
+    ws = tmp_path / "ws"
+    db = ProjectDB(ws / "project.db")
+    db.init_schema()
+    db.upsert_speaker("alice", "アリス", enabled=True)
+    rows = []
+    for i in range(65):
+        rel = f"alice/sub/line_{i:03d}.ogg"
+        p = ws / "audio" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"OggS" + str(i).encode())
+        rows.append({
+            "loc_key": f"map:001:ev:1:pg:0:idx:{i}",
+            "source_file": "Map001.json",
+            "map_id": 1, "event_id": 1, "page_index": 0, "cmd_index": i,
+            "face_name": "Actor1", "face_index": 0, "raw_speaker": "アリス",
+            "raw_text": f"line {i}", "clean_text": f"line {i}",
+            "text_hash": fnv1a_djb2_hash(f"line {i}"), "alt_text_hash": "",
+            "speaker_id": "alice", "jp_text": f"line {i}", "jp_source": "native",
+            "style_caption": "", "tts_text": f"line {i}",
+            "dedup_key": f"k{i:015d}", "status": "done",
+            "audio_relpath": rel, "duration_ms": 100, "model_used": "mock",
+        })
+    db.insert_lines(rows)
+
+    # 3-level nested untracked file must be seen by recursive scan and block robocopy
+    nested_extra = ws / "audio" / "alice" / "sub" / "untracked.ogg"
+    nested_extra.write_bytes(b"draft")
+    scanned = audio_sync.scan_audio_tree(ws / "audio")
+    assert "alice/sub/untracked.ogg" in scanned
+
+    calls: list[int] = []
+    monkeypatch.setattr(audio_sync.os, "name", "nt")
+    monkeypatch.setattr(audio_sync, "_try_robocopy_fast_path", lambda *a, **kw: (calls.append(1) or True))
+    target = tmp_path / "voice"
+    audio_sync.sync_done_audio(db, ws, target, robocopy_threshold=10)
+    assert calls == []
+    assert not (target / "alice" / "sub" / "untracked.ogg").exists()
+
+    # Progress output goes ONLY to stderr, never stdout
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[inject] synced" in captured.err
     db.close()

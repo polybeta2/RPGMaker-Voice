@@ -12,10 +12,12 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import urlparse
 
 import httpx
 
@@ -146,8 +148,31 @@ def _read_dotenv_hf_token() -> str:
     return ""
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
 def _save_state(state: CloudState, path: Path = DEFAULT_CLOUD_STATE_PATH) -> None:
-    path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = state.model_dump_json(indent=2).encode("utf-8")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.replace(tmp_path, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _load_state(path: Path = DEFAULT_CLOUD_STATE_PATH) -> CloudState | None:
@@ -181,8 +206,66 @@ def is_local_process_alive(pid: int) -> bool:
         return False
 
 
-def _terminate_pid(pid: int) -> bool:
+def _read_process_cmdline(pid: int) -> str | None:
+    """Return best-effort command line for `pid`, or None if unavailable."""
     if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                [
+                    "pwsh",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-CimInstance Win32_Process -Filter \"ProcessId = $env:RPGV_CHECK_PID\" "
+                    "-ErrorAction SilentlyContinue).CommandLine",
+                ],
+                env={**os.environ, "RPGV_CHECK_PID": str(int(pid))},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                check=False,
+            )
+            if res.returncode == 0:
+                txt = (res.stdout or "").strip()
+                return txt if txt else None
+        except Exception:
+            return None
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip() or None
+    except Exception:
+        return None
+
+
+_TTS_CMDLINE_HINTS = ("irodori", "fast_runtime_patch", "irodori_openai_tts")
+
+
+def _pid_matches_tts_server(pid: int, *, expected_port: int | None = None) -> bool:
+    """Verify `pid` is alive and appears to belong to our managed Irodori-TTS-Server."""
+    if not is_local_process_alive(pid):
+        return False
+    cmdline = _read_process_cmdline(pid)
+    if cmdline is None:
+        # Process exited or cmdline inaccessible; refuse blind kill on unrelated PID.
+        return False
+    low = cmdline.lower()
+    if any(h in low for h in _TTS_CMDLINE_HINTS):
+        return True
+    if expected_port and f"--port {int(expected_port)}" in low:
+        return True
+    return False
+
+
+def _terminate_pid(pid: int, *, verify_identity: bool = True, expected_port: int | None = None, wait_timeout: float = 5.0) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if not is_local_process_alive(pid):
+        return False
+    if verify_identity and not _pid_matches_tts_server(pid, expected_port=expected_port):
         return False
     if os.name == "nt":
         res = subprocess.run(
@@ -192,14 +275,34 @@ def _terminate_pid(pid: int) -> bool:
             check=False,
         )
         return res.returncode == 0
+    pgid: int | None = None
     try:
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
-    except Exception:
-        try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        pgid = None
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
             os.kill(pid, signal.SIGTERM)
-        except OSError:
-            return False
-    return True
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + max(0.5, float(wait_timeout))
+    while time.monotonic() < deadline:
+        if not is_local_process_alive(pid):
+            return True
+        time.sleep(0.1)
+
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    time.sleep(0.1)
+    return not is_local_process_alive(pid)
 
 
 def install_local_tts_server(
@@ -221,7 +324,7 @@ def install_local_tts_server(
         if log_fn:
             log_fn(msg)
         else:
-            print(msg, flush=True)
+            print(msg, file=sys.stderr, flush=True)
 
     sdir.parent.mkdir(parents=True, exist_ok=True)
     if not sdir.exists():
@@ -240,15 +343,25 @@ def install_local_tts_server(
 def check_tts_health(url: str, *, api_key: str = "", timeout: float = 5.0) -> dict[str, Any] | None:
     """Return JSON payload from GET /health if reachable, else None."""
     base = url.rstrip("/")
-    is_local = "127.0.0.1" in base or "localhost" in base
+    is_local = _is_loopback_url(base)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        resp = httpx.get(
-            f"{base}/health",
-            headers=headers,
-            timeout=timeout,
-            trust_env=not is_local,
-        )
+        try:
+            resp = httpx.get(
+                f"{base}/health",
+                headers=headers,
+                timeout=timeout,
+                trust_env=not is_local,
+            )
+        except httpx.InvalidURL:
+            if is_local:
+                return None
+            resp = httpx.get(
+                f"{base}/health",
+                headers=headers,
+                timeout=timeout,
+                trust_env=False,
+            )
         if resp.status_code == 200:
             try:
                 return resp.json()
@@ -321,7 +434,7 @@ def start_local_tts_server(
         if log_fn:
             log_fn(msg)
         else:
-            print(msg, flush=True)
+            print(msg, file=sys.stderr, flush=True)
 
     # Stop any previous managed local server cleanly
     stop_local_tts_server(state_path=state_path, only_if_local=True)
@@ -411,32 +524,37 @@ def start_local_tts_server(
     else:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
-    LOCAL_TTS_PID_PATH.write_text(str(proc.pid), encoding="utf-8")
-
-    url = f"http://{host}:{port}"
-    deadline = time.monotonic() + max(15, startup_timeout)
+    proc: subprocess.Popen[Any] | None = None
     ready = False
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            log_f.close()
-            tail = LOCAL_TTS_LOG_PATH.read_text(encoding="utf-8", errors="replace")[-1500:]
-            raise RuntimeError(
-                f"Local Irodori-TTS-Server exited early with code {proc.returncode}.\nLog tail:\n{tail}"
-            )
-        if check_tts_health(url, api_key=api_key, timeout=2.5) is not None:
-            ready = True
-            break
-        time.sleep(2.0)
+    url = f"http://{host}:{port}"
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        LOCAL_TTS_PID_PATH.write_text(str(proc.pid), encoding="utf-8")
 
-    log_f.close()
-    if not ready:
-        _terminate_pid(proc.pid)
-        LOCAL_TTS_PID_PATH.unlink(missing_ok=True)
-        tail = LOCAL_TTS_LOG_PATH.read_text(encoding="utf-8", errors="replace")[-1500:]
-        raise TimeoutError(
-            f"Local Irodori-TTS-Server did not become healthy within {startup_timeout}s.\nLog tail:\n{tail}"
-        )
+        deadline = time.monotonic() + max(15, startup_timeout)
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                log_f.flush()
+                tail = LOCAL_TTS_LOG_PATH.read_text(encoding="utf-8", errors="replace")[-1500:]
+                raise RuntimeError(
+                    f"Local Irodori-TTS-Server exited early with code {proc.returncode}.\nLog tail:\n{tail}"
+                )
+            if check_tts_health(url, api_key=api_key, timeout=2.5) is not None:
+                ready = True
+                break
+            time.sleep(2.0)
+
+        if not ready:
+            tail = LOCAL_TTS_LOG_PATH.read_text(encoding="utf-8", errors="replace")[-1500:]
+            raise TimeoutError(
+                f"Local Irodori-TTS-Server did not become healthy within {startup_timeout}s.\nLog tail:\n{tail}"
+            )
+    finally:
+        log_f.close()
+        if not ready:
+            if proc is not None and proc.poll() is None:
+                _terminate_pid(proc.pid, verify_identity=False, expected_port=port)
+            LOCAL_TTS_PID_PATH.unlink(missing_ok=True)
 
     state = CloudState(
         session="local-gpu",
@@ -472,8 +590,15 @@ def stop_local_tts_server(
         if txt.isdigit() and int(txt) not in pid_candidates:
             pid_candidates.append(int(txt))
 
+    expected_port: int | None = None
+    if st and st.url:
+        try:
+            expected_port = urlparse(st.url).port
+        except Exception:
+            expected_port = None
+
     for pid in pid_candidates:
-        if _terminate_pid(pid):
+        if _terminate_pid(pid, verify_identity=True, expected_port=expected_port):
             killed_pid = pid
 
     LOCAL_TTS_PID_PATH.unlink(missing_ok=True)

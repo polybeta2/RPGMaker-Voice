@@ -11,7 +11,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, mediaUrl } from "../api";
 import type { MergeCandidate, RoleTier, SampleLine, Speaker } from "../types";
 
@@ -32,7 +32,37 @@ const TIER_STYLES: Record<string, string> = {
   unknown: "bg-violet-500/15 text-violet-300 border-violet-500/30",
 };
 
-export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, onNextStage }: CastRosterViewProps) {
+type EditableSpeakerField =
+  | "display_name"
+  | "role_tier"
+  | "persona_summary"
+  | "voice_caption"
+  | "sample_text"
+  | "portrait_path";
+
+type SpeakerDraft = Pick<Speaker, EditableSpeakerField>;
+
+const EDITABLE_FIELDS: EditableSpeakerField[] = [
+  "display_name",
+  "role_tier",
+  "persona_summary",
+  "voice_caption",
+  "sample_text",
+  "portrait_path",
+];
+
+function extractDraft(sp: Speaker): SpeakerDraft {
+  return {
+    display_name: sp.display_name,
+    role_tier: sp.role_tier,
+    persona_summary: sp.persona_summary,
+    voice_caption: sp.voice_caption,
+    sample_text: sp.sample_text,
+    portrait_path: sp.portrait_path,
+  };
+}
+
+export function CastRosterView({ slug, speakers, dataRev, onSpeakerUpdated, onRefresh, onNextStage }: CastRosterViewProps) {
   const [tierFilter, setTierFilter] = useState<string>("all");
   const [enabledFilter, setEnabledFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
@@ -41,6 +71,8 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
   const [threshold, setThreshold] = useState(10);
   const [selectedId, setSelectedId] = useState<string>("");
   const [detailSamples, setDetailSamples] = useState<SampleLine[]>([]);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState("");
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeQuery, setMergeQuery] = useState("");
   const [mergeCandidates, setMergeCandidates] = useState<MergeCandidate[]>([]);
@@ -51,10 +83,23 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
   const [tierSaving, setTierSaving] = useState(false);
   const [tierSavedTick, setTierSavedTick] = useState(false);
   const [portraitSaving, setPortraitSaving] = useState(false);
-  const [draft, setDraft] = useState<Partial<Speaker>>({});
+  const [draft, setDraft] = useState<Partial<SpeakerDraft>>({});
+  const [baseSnapshot, setBaseSnapshot] = useState<SpeakerDraft | null>(null);
+  const [conflictFields, setConflictFields] = useState<EditableSpeakerField[]>([]);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+  const slugRef = useRef(slug);
+  slugRef.current = slug;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const speakerReqSeqRef = useRef(0);
+  const speakerAbortRef = useRef<AbortController | null>(null);
+  const lastSelectedKeyRef = useRef<string>("");
+  const draftRef = useRef<Partial<SpeakerDraft>>(draft);
+  draftRef.current = draft;
+  const baseSnapshotRef = useRef<SpeakerDraft | null>(baseSnapshot);
+  baseSnapshotRef.current = baseSnapshot;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -82,24 +127,53 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
     [speakers, selectedId]
   );
 
-  // Only reset draft & merge state when the selected speaker itself changes — NEVER on background dataRev ticks!
+  // Reset filters/selection when workspace slug changes (defense-in-depth alongside key={activeSlug}).
   useEffect(() => {
+    setTierFilter("all");
+    setEnabledFilter("all");
+    setSearch("");
+    setPage(1);
+    setSelectedId("");
+    setDetailSamples([]);
+    setDetailError("");
+    setNotice("");
+    setErrorMsg("");
+    setConflictFields([]);
+    setDraft({});
+    setBaseSnapshot(null);
+    lastSelectedKeyRef.current = "";
+  }, [slug]);
+
+  // Reset draft, samples & per-selection state when selected speaker changes;
+  // guard async sample fetch against stale/out-of-order responses.
+  useEffect(() => {
+    speakerAbortRef.current?.abort();
+
     if (!selected) {
+      speakerReqSeqRef.current += 1;
+      lastSelectedKeyRef.current = "";
       setDetailSamples([]);
+      setDetailLoading(false);
+      setDetailError("");
+      setDraft({});
+      setBaseSnapshot(null);
+      setConflictFields([]);
       setMergeOpen(false);
       setMergeCandidates([]);
       setMergeTarget("");
       setMergeQuery("");
       return;
     }
-    setDraft({
-      display_name: selected.display_name,
-      role_tier: selected.role_tier,
-      persona_summary: selected.persona_summary,
-      voice_caption: selected.voice_caption,
-      sample_text: selected.sample_text,
-      portrait_path: selected.portrait_path,
-    });
+
+    const targetSlug = slug;
+    const targetSpeakerId = selected.speaker_id;
+    const selKey = `${targetSlug}::${targetSpeakerId}`;
+    lastSelectedKeyRef.current = selKey;
+
+    const snap = extractDraft(selected);
+    setDraft(snap);
+    setBaseSnapshot(snap);
+    setConflictFields([]);
     setTierSaving(false);
     setTierSavedTick(false);
     setPortraitSaving(false);
@@ -107,155 +181,292 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
     setMergeCandidates([]);
     setMergeTarget("");
     setMergeQuery("");
+    setNotice("");
     setErrorMsg("");
+    setDetailSamples([]);
+    setDetailError("");
+    setDetailLoading(true);
+
+    const controller = new AbortController();
+    speakerAbortRef.current = controller;
+    const seq = ++speakerReqSeqRef.current;
+
     api
-      .getSpeaker(slug, selected.speaker_id)
-      .then((res) => setDetailSamples(res.sample_lines))
-      .catch(() => setDetailSamples([]));
+      .getSpeaker(targetSlug, targetSpeakerId, controller.signal)
+      .then((res) => {
+        if (
+          controller.signal.aborted ||
+          seq !== speakerReqSeqRef.current ||
+          slugRef.current !== targetSlug ||
+          selectedIdRef.current !== targetSpeakerId ||
+          res.speaker.speaker_id !== targetSpeakerId
+        ) {
+          return;
+        }
+        setDetailSamples(res.sample_lines);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || seq !== speakerReqSeqRef.current) return;
+        setDetailSamples([]);
+        setDetailError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && seq === speakerReqSeqRef.current) {
+          setDetailLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
   }, [slug, selected?.speaker_id]);
+
+  // Reconcile refreshed server speaker fields into non-dirty draft fields
+  // and flag conflicts when both server and local draft changed the same field.
+  useEffect(() => {
+    if (!selected) return;
+    const selKey = `${slug}::${selected.speaker_id}`;
+    if (lastSelectedKeyRef.current !== selKey) return;
+    const base = baseSnapshotRef.current;
+    if (!base) return;
+
+    const curDraft = draftRef.current;
+    const nextDraft: Partial<SpeakerDraft> = { ...curDraft };
+    const nextBase: SpeakerDraft = { ...base };
+    const conflicts: EditableSpeakerField[] = [];
+    let draftChanged = false;
+    let baseChanged = false;
+
+    for (const field of EDITABLE_FIELDS) {
+      const serverVal = selected[field];
+      const baseVal = base[field];
+      const draftVal = curDraft[field] ?? baseVal;
+      const isDirty = draftVal !== baseVal;
+      const serverChanged = serverVal !== baseVal;
+
+      if (serverChanged) {
+        if (!isDirty || draftVal === serverVal) {
+          (nextDraft as Record<string, unknown>)[field] = serverVal;
+          (nextBase as Record<string, unknown>)[field] = serverVal;
+          draftChanged = true;
+          baseChanged = true;
+        } else {
+          conflicts.push(field);
+        }
+      }
+    }
+
+    if (baseChanged) setBaseSnapshot(nextBase);
+    if (draftChanged) setDraft(nextDraft);
+    setConflictFields((prev) => {
+      const same = prev.length === conflicts.length && prev.every((f, i) => f === conflicts[i]);
+      return same ? prev : conflicts;
+    });
+  }, [selected, slug, dataRev]);
+
+  const reloadServerSpeaker = useCallback(() => {
+    if (!selected) return;
+    const snap = extractDraft(selected);
+    setDraft(snap);
+    setBaseSnapshot(snap);
+    setConflictFields([]);
+    setNotice("已加载服务器最新角色设定");
+  }, [selected]);
 
   // Lazy-fetch smart merge candidates ONLY when merge panel is open (debounced 200ms on search query)
   useEffect(() => {
     if (!mergeOpen || !selected) return;
+    const controller = new AbortController();
     let cancelled = false;
+    const targetSlug = slug;
+    const targetSpeakerId = selected.speaker_id;
     setMergeLoading(true);
     const timer = window.setTimeout(() => {
       api
-        .getMergeCandidates(slug, selected.speaker_id, mergeQuery, 25)
+        .getMergeCandidates(targetSlug, targetSpeakerId, mergeQuery, 25, controller.signal)
         .then((res) => {
-          if (!cancelled) setMergeCandidates(res.candidates);
+          if (!cancelled && !controller.signal.aborted && slugRef.current === targetSlug && selectedIdRef.current === targetSpeakerId) {
+            setMergeCandidates(res.candidates);
+          }
         })
         .catch(() => {
-          if (!cancelled) setMergeCandidates([]);
+          if (!cancelled && !controller.signal.aborted) setMergeCandidates([]);
         })
         .finally(() => {
-          if (!cancelled) setMergeLoading(false);
+          if (!cancelled && !controller.signal.aborted) setMergeLoading(false);
         });
     }, mergeQuery ? 200 : 0);
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
   }, [slug, selected?.speaker_id, mergeOpen, mergeQuery]);
 
   const toggleEnabled = async (sp: Speaker) => {
+    const targetSlug = slug;
     setErrorMsg("");
     setTogglingId(sp.speaker_id);
     try {
-      const res = await api.patchSpeaker(slug, sp.speaker_id, { enabled: !sp.enabled });
+      const res = await api.patchSpeaker(targetSlug, sp.speaker_id, { enabled: !sp.enabled });
+      if (slugRef.current !== targetSlug) return;
       onSpeakerUpdated?.(res.speaker);
       onRefresh();
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setTogglingId("");
+      if (slugRef.current === targetSlug) setTogglingId("");
     }
   };
 
   const handleQuickTierChange = async (nextTier: RoleTier) => {
     if (!selected) return;
-    const prevTier = selected.role_tier;
+    const targetSlug = slug;
+    const targetSpeakerId = selected.speaker_id;
+    const prevTier = baseSnapshotRef.current?.role_tier ?? selected.role_tier;
     setDraft((d) => ({ ...d, role_tier: nextTier }));
     if (nextTier === prevTier) return;
     setTierSaving(true);
     setTierSavedTick(false);
     setErrorMsg("");
     try {
-      const res = await api.patchSpeaker(slug, selected.speaker_id, { role_tier: nextTier });
+      const res = await api.patchSpeaker(targetSlug, targetSpeakerId, { role_tier: nextTier });
+      if (slugRef.current !== targetSlug) return;
+      if (selectedIdRef.current === targetSpeakerId) {
+        setBaseSnapshot((b) => (b ? { ...b, role_tier: res.speaker.role_tier } : extractDraft(res.speaker)));
+        setDraft((d) => ({ ...d, role_tier: res.speaker.role_tier }));
+        setConflictFields((prev) => prev.filter((f) => f !== "role_tier"));
+        setTierSavedTick(true);
+      }
       onSpeakerUpdated?.(res.speaker);
-      setTierSavedTick(true);
       setNotice(`已将「${selected.display_name}」层级修改为 ${nextTier}`);
     } catch (err) {
-      setDraft((d) => ({ ...d, role_tier: prevTier }));
+      if (slugRef.current !== targetSlug) return;
+      if (selectedIdRef.current === targetSpeakerId) {
+        setDraft((d) => ({ ...d, role_tier: prevTier }));
+      }
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setTierSaving(false);
+      if (slugRef.current === targetSlug) setTierSaving(false);
     }
   };
 
   const handleQuickPortraitChange = async (rel: string) => {
     if (!selected) return;
-    const prevPortrait = draft.portrait_path || selected.portrait_path;
+    const targetSlug = slug;
+    const targetSpeakerId = selected.speaker_id;
+    const prevPortrait = baseSnapshotRef.current?.portrait_path ?? selected.portrait_path;
     setDraft((d) => ({ ...d, portrait_path: rel }));
-    if (rel === selected.portrait_path) return;
+    if (rel === prevPortrait) return;
     setPortraitSaving(true);
     setErrorMsg("");
     try {
-      const res = await api.patchSpeaker(slug, selected.speaker_id, { portrait_path: rel });
+      const res = await api.patchSpeaker(targetSlug, targetSpeakerId, { portrait_path: rel });
+      if (slugRef.current !== targetSlug) return;
+      if (selectedIdRef.current === targetSpeakerId) {
+        setBaseSnapshot((b) => (b ? { ...b, portrait_path: res.speaker.portrait_path } : extractDraft(res.speaker)));
+        setDraft((d) => ({ ...d, portrait_path: res.speaker.portrait_path }));
+        setConflictFields((prev) => prev.filter((f) => f !== "portrait_path"));
+      }
       onSpeakerUpdated?.(res.speaker);
       setNotice(`已更新「${selected.display_name}」主展示立绘`);
     } catch (err) {
-      setDraft((d) => ({ ...d, portrait_path: prevPortrait }));
+      if (slugRef.current !== targetSlug) return;
+      if (selectedIdRef.current === targetSpeakerId) {
+        setDraft((d) => ({ ...d, portrait_path: prevPortrait }));
+      }
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setPortraitSaving(false);
+      if (slugRef.current === targetSlug) setPortraitSaving(false);
     }
   };
 
   const runBulk = async (payload: Record<string, unknown>, label: string) => {
+    const targetSlug = slug;
     setNotice("");
     setErrorMsg("");
     try {
-      await api.bulkSpeakers(slug, payload);
+      await api.bulkSpeakers(targetSlug, payload);
+      if (slugRef.current !== targetSlug) return;
       setNotice(`已执行：${label}`);
       onRefresh();
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
+  const dirtyFields = useMemo<EditableSpeakerField[]>(() => {
+    if (!selected) return [];
+    const base = baseSnapshot ?? extractDraft(selected);
+    return EDITABLE_FIELDS.filter((field) => (draft[field] ?? base[field]) !== base[field]);
+  }, [selected, baseSnapshot, draft]);
+
+  const hasUnsavedChanges = dirtyFields.length > 0;
+
   const saveDetail = async () => {
-    if (!selected) return;
+    if (!selected || saving) return;
+    const targetSlug = slug;
+    const targetSpeakerId = selected.speaker_id;
+    const base = baseSnapshot ?? extractDraft(selected);
+    const payload: Partial<Speaker> = {};
+    for (const field of EDITABLE_FIELDS) {
+      const nextVal = draft[field] ?? base[field];
+      if (nextVal !== base[field]) {
+        (payload as Record<string, unknown>)[field] = nextVal;
+      }
+    }
+    if (Object.keys(payload).length === 0) {
+      setNotice("当前没有未保存的修改");
+      return;
+    }
+
     setSaving(true);
     setErrorMsg("");
     try {
-      const payload: Partial<Speaker> = {
-        display_name: draft.display_name,
-        role_tier: draft.role_tier,
-        persona_summary: draft.persona_summary,
-        voice_caption: draft.voice_caption,
-        sample_text: draft.sample_text,
-        portrait_path: draft.portrait_path,
-      };
-      const res = await api.patchSpeaker(slug, selected.speaker_id, payload);
+      const res = await api.patchSpeaker(targetSlug, targetSpeakerId, payload);
+      if (slugRef.current !== targetSlug) return;
+      if (selectedIdRef.current === targetSpeakerId) {
+        const snap = extractDraft(res.speaker);
+        setBaseSnapshot(snap);
+        setDraft(snap);
+        setConflictFields([]);
+      }
       onSpeakerUpdated?.(res.speaker);
       setNotice(`已保存角色「${res.speaker.display_name || selected.display_name}」设定`);
       onRefresh();
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
+      if (slugRef.current === targetSlug) setSaving(false);
     }
   };
 
-  const hasUnsavedText = Boolean(
-    selected &&
-      ((draft.display_name ?? selected.display_name) !== selected.display_name ||
-        (draft.persona_summary ?? selected.persona_summary) !== selected.persona_summary ||
-        (draft.voice_caption ?? selected.voice_caption) !== selected.voice_caption ||
-        (draft.sample_text ?? selected.sample_text) !== selected.sample_text),
-  );
-
   const handleMerge = async () => {
     if (!selected || !mergeTarget || mergeTarget === selected.speaker_id || merging) return;
+    const targetSlug = slug;
     setMerging(true);
     setErrorMsg("");
     try {
       const tgt = mergeCandidates.find((c) => c.speaker_id === mergeTarget) || speakers.find((s) => s.speaker_id === mergeTarget);
-      await api.bulkSpeakers(slug, {
+      await api.bulkSpeakers(targetSlug, {
         action: "merge",
         source_ids: [selected.speaker_id],
         target_id: mergeTarget,
       });
+      if (slugRef.current !== targetSlug) return;
       setSelectedId(mergeTarget);
       setMergeOpen(false);
       setMergeTarget("");
       setNotice(`已将「${selected.display_name}」合并至「${tgt?.display_name || mergeTarget}」`);
       onRefresh();
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setMerging(false);
+      if (slugRef.current === targetSlug) setMerging(false);
     }
   };
 
@@ -464,6 +675,7 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
                         className={`relative h-5 w-9 shrink-0 rounded-full transition disabled:opacity-50 ${
                           sp.enabled ? "bg-emerald-500" : "bg-zinc-700"
                         }`}
+                        aria-label={sp.enabled ? `关闭 ${sp.display_name} 配音` : `启用 ${sp.display_name} 配音`}
                         title={sp.enabled ? "点击关闭配音" : "点击启用配音"}
                       >
                         <span
@@ -521,11 +733,27 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
                 <button
                   type="button"
                   onClick={() => setSelectedId("")}
+                  aria-label="关闭角色详情面板"
                   className="rounded p-1 text-zinc-400 hover:bg-zinc-800"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
+
+              {conflictFields.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  <span>
+                    检测到外部更新冲突（字段：{conflictFields.join(", ")}），已保留你的草稿未覆盖。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={reloadServerSpeaker}
+                    className="shrink-0 rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30"
+                  >
+                    加载服务器最新版本
+                  </button>
+                </div>
+              )}
 
               {/* Candidate portrait switcher */}
               {selected.portraits.length > 0 && (
@@ -623,16 +851,20 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
 
               <button
                 type="button"
-                disabled={saving}
+                disabled={saving || !hasUnsavedChanges}
                 onClick={() => void saveDetail()}
                 className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition disabled:opacity-50 ${
-                  hasUnsavedText
+                  hasUnsavedChanges
                     ? "bg-amber-400 text-zinc-950 ring-2 ring-amber-400/50 hover:bg-amber-300"
                     : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
                 }`}
               >
                 <Save className="h-3.5 w-3.5" />{" "}
-                {saving ? "保存中..." : hasUnsavedText ? "保存角色设定（有未保存修改）" : "保存角色设定"}
+                {saving
+                  ? "保存中..."
+                  : hasUnsavedChanges
+                    ? `保存角色设定（${dirtyFields.length} 项未保存修改）`
+                    : "保存角色设定"}
               </button>
 
               {/* Smart Lazy Merge duplicate speaker (supports ALL tiers including main & supporting) */}
@@ -746,7 +978,14 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
 
               {/* Representative dialogue samples */}
               <div>
-                <div className="mb-1.5 text-[11px] font-medium text-zinc-400">代表台词抽样（{detailSamples.length} 句）</div>
+                <div className="mb-1.5 text-[11px] font-medium text-zinc-400">
+                  代表台词抽样（{detailLoading ? "加载中..." : `${detailSamples.length} 句`}）
+                </div>
+                {detailError && (
+                  <div className="mb-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+                    加载台词失败：{detailError}
+                  </div>
+                )}
                 <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
                   {detailSamples.map((ln) => (
                     <div key={ln.line_id} className="rounded-md border border-zinc-800/70 bg-zinc-950/80 p-2 text-[11px]">
@@ -756,6 +995,9 @@ export function CastRosterView({ slug, speakers, onSpeakerUpdated, onRefresh, on
                       )}
                     </div>
                   ))}
+                  {!detailLoading && !detailError && detailSamples.length === 0 && (
+                    <div className="py-3 text-center text-[11px] text-zinc-500">暂无抽样台词</div>
+                  )}
                 </div>
               </div>
             </div>

@@ -16,6 +16,8 @@ Guarantees:
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import re
 import time
@@ -24,9 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from rpgv.ai.r18 import r18_events_cte_sql, r18_predicate_sql
 from rpgv.ai.scripter import validate_annotated_line
 from rpgv.db import ProjectDB
 from rpgv.script.chunks import compute_dedup_key
+
+logger = logging.getLogger(__name__)
 
 AutoSceneFilter = Literal["all", "r18", "non_r18"]
 
@@ -144,13 +149,48 @@ _BEAT_MOOD_PRIORS: dict[str, dict[str, float]] = {
 _WARM_SCENE_MOODS = frozenset({"affectionate", "playful", "gentle", "comedic", "intimate"})
 
 
-def _normalize_probs(raw: dict[str, float]) -> dict[str, float]:
-    out = {c: max(0.0, float(raw.get(c, 0.0))) for c in EMOTION_CLASSES}
+_EMOTION_CLASS_SET = frozenset(EMOTION_CLASSES)
+
+
+def _validate_and_normalize_probs(raw: dict[str, float]) -> tuple[dict[str, float], bool, list[str]]:
+    """Validate emotion probability mapping, returning `(normalized, used_fallback, issues)`."""
+    issues: list[str] = []
+    if not isinstance(raw, dict):
+        issues.append("non_dict_probs")
+        out = {c: 0.0 for c in EMOTION_CLASSES}
+        out["Neutral"] = 1.0
+        return out, True, issues
+
+    unknown_keys = [str(k) for k in raw.keys() if k not in _EMOTION_CLASS_SET]
+    if unknown_keys:
+        issues.append(f"unknown_keys:{','.join(sorted(unknown_keys)[:5])}")
+
+    out: dict[str, float] = {}
+    for c in EMOTION_CLASSES:
+        v_raw = raw.get(c, 0.0)
+        try:
+            v = float(v_raw)
+        except (TypeError, ValueError):
+            issues.append(f"invalid_value:{c}")
+            v = 0.0
+        if not math.isfinite(v):
+            issues.append(f"non_finite:{c}")
+            v = 0.0
+        out[c] = max(0.0, v)
+
     tot = sum(out.values())
     if tot <= 1e-9:
+        issues.append("zero_sum")
         out["Neutral"] = 1.0
-        return out
-    return {c: v / tot for c, v in out.items()}
+        return out, True, issues
+    return {c: v / tot for c, v in out.items()}, bool(issues), issues
+
+
+def _normalize_probs(raw: dict[str, float]) -> dict[str, float]:
+    out, had_issue, issues = _validate_and_normalize_probs(raw)
+    if had_issue:
+        logger.warning("Emotion probability normalization issue (%s); falling back/clamping.", "; ".join(issues))
+    return out
 
 
 def _infer_bgm_prior(bgm_name: str) -> dict[str, float] | None:
@@ -342,7 +382,13 @@ def smooth_scene_emotions(
         is_r18 = bool(r.get("is_r18"))
 
         if lid in raw_map and raw_map[lid]:
-            p = _normalize_probs(raw_map[lid])
+            p, had_issue, issues = _validate_and_normalize_probs(raw_map[lid])
+            if had_issue:
+                logger.warning(
+                    "Line %s emotion probability issue (%s); normalized/clamped.",
+                    lid,
+                    "; ".join(issues),
+                )
         else:
             p = _synthesize_rule_probs(text, is_narrator=is_narr, is_r18=is_r18)
 
@@ -667,16 +713,23 @@ class OnnxEmotionModel:
         )
 
     @classmethod
-    def try_load(cls, model_dir: Path | None) -> "OnnxEmotionModel | None":
+    def try_load_with_error(cls, model_dir: Path | None) -> tuple["OnnxEmotionModel | None", str | None]:
         if not model_dir:
-            return None
+            return None, None
         p = Path(model_dir)
         if not (p / "model_int8.onnx").exists():
-            return None
+            return None, f"FileNotFoundError: model_int8.onnx not found in {p}"
         try:
-            return cls(p)
-        except Exception:
-            return None
+            return cls(p), None
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            logger.warning("Failed to load ONNX emotion model from %s: %s", p, err)
+            return None, err
+
+    @classmethod
+    def try_load(cls, model_dir: Path | None) -> "OnnxEmotionModel | None":
+        model, _ = cls.try_load_with_error(model_dir)
+        return model
 
     def _encode_ids(self, texts: list[str]) -> list[list[int]]:
         encs = self.tokenizer.encode_batch(texts)
@@ -758,13 +811,11 @@ class OnnxEmotionModel:
 
 
 class LocalStyleModel:
-    """Optional compact (<10 MB) CPU-only scikit-learn char-ngram booster trained from workspace LLM annotations."""
+    """Optional compact (<10 MB) CPU-only scikit-learn char-ngram booster trained from workspace R18 annotations."""
 
     def __init__(self, bundle: dict[str, Any]) -> None:
         self.vectorizer = bundle["vectorizer"]
         self.arch_clf = bundle["arch_clf"]
-        self.xml_clf = bundle.get("xml_clf")
-        self.br_clf = bundle.get("br_clf")
 
     @classmethod
     def load(cls, path: Path) -> "LocalStyleModel":
@@ -792,7 +843,7 @@ class LocalStyleModel:
         return preds, confs
 
 
-def _map_freeform_style_to_r18_archetype(style: str) -> str:
+def _map_freeform_style_to_r18_archetype(style: str) -> str | None:
     checks: list[tuple[str, tuple[str, ...]]] = [
         ("r18_scream_panic", ("悲鳴", "叫", "裏返", "絶叫", "甲高")),
         ("r18_pant_sweet", ("喘", "絶頂", "快楽", "蕩", "恍惚", "悶")),
@@ -809,7 +860,7 @@ def _map_freeform_style_to_r18_archetype(style: str) -> str:
     for code, kws in checks:
         if any(k in style for k in kws):
             return code
-    return "r18_whisper_sweet"
+    return None
 
 
 def train_local_style_model(
@@ -818,8 +869,9 @@ def train_local_style_model(
     *,
     max_features: int = 20000,
     test_ratio: float = 0.12,
+    max_dominant_class_ratio: float = 0.90,
 ) -> dict[str, Any]:
-    """Distill a compact (<10 MB) CPU-only char-ngram style classifier from existing DB annotations."""
+    """Distill a compact (<10 MB) CPU-only char-ngram R18 style classifier from true R18 DB annotations."""
     import joblib
     import numpy as np
     from scipy.sparse import csr_matrix, hstack
@@ -829,23 +881,58 @@ def train_local_style_model(
     from sklearn.model_selection import train_test_split
 
     t0 = time.monotonic()
+    cte_sql = r18_events_cte_sql()
+    is_r18_expr = f"(re.event_id IS NOT NULL OR {r18_predicate_sql('l')})"
     rows = db.conn.execute(
-        """
+        f"""
+        {cte_sql}
         SELECT l.jp_text, l.style_caption, COALESCE(s.persona_summary, '') AS persona
         FROM lines l
         LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
-        WHERE l.status != 'skipped' AND l.style_caption != '' AND l.jp_text IS NOT NULL AND l.jp_text != ''
+        LEFT JOIN r18_events re ON re.source_file = l.source_file AND re.event_id = l.event_id
+        WHERE l.status != 'skipped'
+          AND l.style_caption != ''
+          AND l.jp_text IS NOT NULL
+          AND l.jp_text != ''
+          AND {is_r18_expr}
         """
     ).fetchall()
-    if len(rows) < 200:
-        raise ValueError(f"Need at least 200 annotated rows to train a local model (found {len(rows)}).")
 
-    texts = [r["jp_text"] for r in rows]
-    personas = [r["persona"] for r in rows]
-    y_arch = [_map_freeform_style_to_r18_archetype(r["style_caption"]) for r in rows]
+    texts: list[str] = []
+    personas: list[str] = []
+    y_arch: list[str] = []
+    dropped_unmapped = 0
+    for r in rows:
+        mapped = _map_freeform_style_to_r18_archetype(r["style_caption"])
+        if mapped is None:
+            dropped_unmapped += 1
+            continue
+        texts.append(r["jp_text"])
+        personas.append(r["persona"])
+        y_arch.append(mapped)
+
+    if len(texts) < 200:
+        raise ValueError(
+            f"Need at least 200 mapped R18 annotated rows to train a local model "
+            f"(found {len(texts)} mapped out of {len(rows)} R18 rows, dropped {dropped_unmapped} unmapped)."
+        )
+
+    class_counts = Counter(y_arch)
+    if len(class_counts) < 2:
+        raise ValueError(
+            f"Need at least 2 distinct R18 archetype classes to train a local model (found {dict(class_counts)})."
+        )
+    dominant_cls, dominant_cnt = class_counts.most_common(1)[0]
+    dominant_ratio = dominant_cnt / float(len(y_arch))
+    if dominant_ratio > max_dominant_class_ratio:
+        raise ValueError(
+            f"Degenerate R18 class balance: '{dominant_cls}' accounts for {dominant_ratio * 100:.1f}% "
+            f"(max allowed {max_dominant_class_ratio * 100:.1f}%)."
+        )
 
     idx = np.arange(len(texts))
-    tr_idx, te_idx = train_test_split(idx, test_size=test_ratio, random_state=42)
+    stratify = y_arch if min(class_counts.values()) >= 2 else None
+    tr_idx, te_idx = train_test_split(idx, test_size=test_ratio, random_state=42, stratify=stratify)
 
     vec = TfidfVectorizer(
         analyzer="char_wb",
@@ -882,7 +969,9 @@ def train_local_style_model(
     joblib.dump({"vectorizer": vec, "arch_clf": clf}, out_path, compress=3)
     size_mb = out_path.stat().st_size / (1024 * 1024)
     return {
-        "samples": len(rows),
+        "samples": len(texts),
+        "dropped_unmapped": dropped_unmapped,
+        "class_distribution": dict(class_counts.most_common()),
         "vocab": len(vec.vocabulary_),
         "val_accuracy": round(acc, 4),
         "val_weighted_f1": round(f1_w, 4),
@@ -925,6 +1014,15 @@ def _wrap_clause(text: str, tag: str, *, mode: Literal["full", "last_line", "fir
     return f"<{tag}>{text}</{tag}>"
 
 
+_R18_AMBIGUOUS_BASELINES: frozenset[str] = frozenset({
+    "r18_whisper_sweet",
+    "r18_flustered",
+    "r18_shy_tremble",
+    "r18_tremble_breath",
+    "r18_weak_sigh",
+})
+
+
 def generate_line_style(
     jp_text: str,
     *,
@@ -939,16 +1037,22 @@ def generate_line_style(
     speaker_beat_mood: str = "",
     scene_cues: str = "",
     bgm_name: str = "",
+    on_fallback: Callable[[list[str], list[str]], None] | None = None,
 ) -> tuple[str, str]:
     """Generate (style_caption, tts_text) locally with zero API calls and 100% Aratako Tier-1 tags.
 
     Supports scene-level continuity (`scene_mood`, `speaker_beat_mood`, `scene_cues`, `bgm_name`)
     so lexical register (e.g. archaic pronouns `余`/`のじゃ`) never causes tonal whiplash inside
-    affectionate/playful scenes. Strictly preserves every character of `jp_text`.
+    affectionate/playful scenes. Strictly preserves every character and boundary whitespace of `jp_text`.
     """
-    raw = (jp_text or "").strip()
+    orig = jp_text or ""
+    raw = orig.strip()
     if not raw:
         return ("落ち着いた自然な口調で", "")
+    lead_ws_len = len(orig) - len(orig.lstrip())
+    lead_ws = orig[:lead_ws_len]
+    trail_ws_len = len(orig) - len(orig.rstrip())
+    trail_ws = orig[len(orig) - trail_ws_len :] if trail_ws_len > 0 else ""
 
     prof = persona or PersonaProfile()
     norm_scene_mood = (scene_mood or "").strip().lower()
@@ -1389,12 +1493,13 @@ def generate_line_style(
                     event_prefix = "[breathy sigh]"
                 scoped_tag = "soft"
 
-        # Blend optional per-game distilled ML prediction when confident and structural cues were ambiguous
+        # Blend optional per-game distilled R18 ML prediction when confident and structural cues were ambiguous
         if (
             ml_archetype
+            and ml_archetype.startswith("r18_")
             and ml_archetype in ARCHETYPE_MAP
             and ml_confidence >= 0.45
-            and arch in ("r18_whisper_sweet", "r18_flustered", "r18_shy_tremble", "r18_tremble_breath")
+            and arch in _R18_AMBIGUOUS_BASELINES
         ):
             arch = ml_archetype
             if arch == "r18_tease_seductive" and not event_prefix:
@@ -1406,6 +1511,23 @@ def generate_line_style(
             elif arch == "r18_scream_panic":
                 event_prefix = "[sharp gasp]"
                 scoped_tag = "forceful"
+            elif arch == "r18_shy_tremble" and not event_prefix:
+                event_prefix = "[trembling breath]"
+                scoped_tag = "soft"
+            elif arch == "r18_desperate_plead" and not event_prefix:
+                event_prefix = "[trembling breath]"
+            elif arch == "r18_weak_sigh" and not event_prefix:
+                event_prefix = "[breathy sigh]"
+                scoped_tag = "soft"
+            elif arch == "r18_tremble_breath" and not event_prefix:
+                event_prefix = "[trembling breath]"
+                scoped_tag = "soft"
+            elif arch == "r18_flustered" and not event_prefix:
+                event_prefix = "[breathy gasp]"
+            elif arch == "r18_dignified_cold":
+                scoped_tag = "slow"
+            elif arch == "r18_whisper_sweet":
+                scoped_tag = "soft"
 
     style_caption, delivery_tag = ARCHETYPE_MAP[arch]
     if speaker_beat_mood:
@@ -1441,11 +1563,21 @@ def generate_line_style(
     prefix = f"[{delivery_tag}]"
     if event_prefix and event_prefix != prefix:
         prefix = f"{prefix}{event_prefix}"
-    tts_text = f"{prefix}{body}"
+    tts_text = f"{prefix}{lead_ws}{body}{trail_ws}"
 
-    # Self-verify zero character drift & valid tags
-    if validate_annotated_line(raw, style_caption, tts_text):
-        tts_text = f"[{delivery_tag}]{raw.replace('[', '［').replace(']', '］')}"
+    # Self-verify zero character drift & valid tags; log and revalidate on fallback
+    val_issues = validate_annotated_line(raw, style_caption, tts_text)
+    if val_issues:
+        safe_body = raw.replace("[", "［").replace("]", "］")
+        tts_text = f"[{delivery_tag}]{lead_ws}{safe_body}{trail_ws}"
+        fallback_issues = validate_annotated_line(raw, style_caption, tts_text)
+        logger.warning(
+            "generate_line_style fallback triggered (initial=%s, after_fallback=%s)",
+            val_issues,
+            fallback_issues,
+        )
+        if on_fallback is not None:
+            on_fallback(val_issues, fallback_issues)
 
     return style_caption, tts_text
 
@@ -1456,7 +1588,10 @@ def _match_beat_for_line(
     speaker_id: str,
     display_name: str = "",
 ) -> tuple[str, str]:
-    """Return (mood_tag, speaker_beat_mood) from a persisted scene_beats record for `line_id`."""
+    """Return (mood_tag, speaker_beat_mood) from a persisted scene_beats record for `line_id`.
+
+    Returns `("", "")` for uncovered out-of-range lines instead of inheriting an unrelated beat's mood.
+    """
     if not beat_record:
         return "", ""
     beats = beat_record.get("beats") or []
@@ -1472,24 +1607,9 @@ def _match_beat_for_line(
         if s_id <= line_id <= e_id:
             matched = b
             break
-    if matched is None and beats:
-        # Nearest beat fallback within the same scene
-        best_dist = 10**9
-        for b in beats:
-            if not isinstance(b, dict):
-                continue
-            try:
-                s_id = int(b.get("start_line_id") or 0)
-                e_id = int(b.get("end_line_id") or 0)
-            except (TypeError, ValueError):
-                continue
-            dist = min(abs(line_id - s_id), abs(line_id - e_id))
-            if dist < best_dist:
-                best_dist = dist
-                matched = b
 
     if matched is None:
-        return "", str(beat_record.get("scene_mood") or "").strip()
+        return "", ""
 
     mood_tag = str(matched.get("mood_tag") or "").strip().lower()
     spk_map = matched.get("speaker_moods") or {}
@@ -1553,33 +1673,8 @@ def annotate_lines_locally(
         clauses.append("s.role_tier = ?")
         params.append(tier_filter)
 
-    cte_sql = """
-    WITH r18_events AS (
-        SELECT DISTINCT source_file, event_id
-        FROM lines
-        WHERE event_id IS NOT NULL
-          AND source_file NOT LIKE 'Scripts.%'
-          AND (
-              LOWER(COALESCE(picture_name, '')) LIKE 'ev_%'
-              OR LOWER(COALESCE(picture_name, '')) LIKE 'cg_%'
-              OR LOWER(COALESCE(picture_name, '')) LIKE '%_h%'
-              OR COALESCE(clean_text, '') LIKE '%♡%'
-              OR COALESCE(clean_text, '') LIKE '%♥%'
-              OR COALESCE(jp_text, '') LIKE '%♡%'
-              OR COALESCE(jp_text, '') LIKE '%♥%'
-          )
-    )
-    """
-    is_r18_expr = (
-        "(re.event_id IS NOT NULL "
-        "OR LOWER(COALESCE(l.picture_name, '')) LIKE 'ev_%' "
-        "OR LOWER(COALESCE(l.picture_name, '')) LIKE 'cg_%' "
-        "OR LOWER(COALESCE(l.picture_name, '')) LIKE '%_h%' "
-        "OR COALESCE(l.clean_text, '') LIKE '%♡%' "
-        "OR COALESCE(l.clean_text, '') LIKE '%♥%' "
-        "OR COALESCE(l.jp_text, '') LIKE '%♡%' "
-        "OR COALESCE(l.jp_text, '') LIKE '%♥%')"
-    )
+    cte_sql = r18_events_cte_sql()
+    is_r18_expr = f"(re.event_id IS NOT NULL OR {r18_predicate_sql('l')})"
     if scene_filter == "r18":
         clauses.append(is_r18_expr)
     elif scene_filter == "non_r18":
@@ -1616,10 +1711,18 @@ def annotate_lines_locally(
             "sfw": 0,
             "r18": 0,
             "elapsed_sec": 0.0,
-            "model_used": bool(model_path),
-            "neural_model_used": bool(onnx_model_dir),
+            "lines_per_sec": 0.0,
+            "model_used": False,
+            "neural_model_used": False,
+            "onnx_load_error": None,
+            "ml_load_error": None,
+            "validation_fallbacks": 0,
+            "validation_failures": 0,
             "scene_smoothing": scene_smoothing,
             "scene_beats_applied": 0,
+            "neural_emotion_dist": {},
+            "dry_run": dry_run,
+            "top_styles": [],
         }
 
     # Precompute speaker persona profiles & per-scene stage progression
@@ -1680,8 +1783,9 @@ def annotate_lines_locally(
     else:
         missing_onnx_rows = list(rows)
 
-    if missing_onnx_rows:
-        onnx_model = OnnxEmotionModel.try_load(onnx_model_dir)
+    onnx_load_error: str | None = None
+    if missing_onnx_rows and onnx_model_dir:
+        onnx_model, onnx_load_error = OnnxEmotionModel.try_load_with_error(onnx_model_dir)
         if onnx_model is not None:
             all_texts = [r["jp_text"] for r in missing_onnx_rows]
             n_labels, n_confs, n_prob_dicts = onnx_model.predict_batch(all_texts, batch_size=64)
@@ -1736,22 +1840,40 @@ def annotate_lines_locally(
 
     # Optional distilled ML batch prediction for R18 lines
     ml_preds: dict[int, tuple[str, float]] = {}
-    if model_path and Path(model_path).exists():
-        model = LocalStyleModel.load(Path(model_path))
-        r18_rows = [r for r in rows if r["is_r18"]]
-        if r18_rows:
-            preds, confs = model.predict_batch(
-                [r["jp_text"] for r in r18_rows],
-                [r["persona_summary"] for r in r18_rows],
-            )
-            for r, p, c in zip(r18_rows, preds, confs):
-                ml_preds[int(r["line_id"])] = (p, c)
+    ml_load_error: str | None = None
+    if model_path:
+        mp = Path(model_path)
+        if not mp.exists():
+            ml_load_error = f"FileNotFoundError: {mp}"
+            logger.warning("Local style model not found: %s", mp)
+        else:
+            try:
+                model = LocalStyleModel.load(mp)
+                r18_rows = [r for r in rows if r["is_r18"]]
+                if r18_rows:
+                    preds, confs = model.predict_batch(
+                        [r["jp_text"] for r in r18_rows],
+                        [r["persona_summary"] for r in r18_rows],
+                    )
+                    for r, p, c in zip(r18_rows, preds, confs):
+                        ml_preds[int(r["line_id"])] = (p, c)
+            except Exception as exc:
+                ml_load_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Failed to load local style model from %s: %s", mp, ml_load_error)
 
     updates: list[tuple[str, str, str, str, int]] = []
     sfw_cnt = 0
     r18_cnt = 0
     beat_hits = 0
+    validation_fallbacks = 0
+    validation_failures = 0
     style_dist: Counter[str] = Counter()
+
+    def _record_fallback(_initial: list[str], after: list[str]) -> None:
+        nonlocal validation_fallbacks, validation_failures
+        validation_fallbacks += 1
+        if after:
+            validation_failures += 1
 
     for idx, r in enumerate(rows, start=1):
         lid = int(r["line_id"])
@@ -1788,6 +1910,7 @@ def annotate_lines_locally(
             speaker_beat_mood=spk_beat,
             scene_cues=str(r["scene_cues"] or ""),
             bgm_name=str(r["bgm_name"] or ""),
+            on_fallback=_record_fallback,
         )
         if is_r18:
             r18_cnt += 1
@@ -1828,6 +1951,10 @@ def annotate_lines_locally(
         "lines_per_sec": round(total / elapsed, 1),
         "model_used": bool(ml_preds),
         "neural_model_used": bool(neural_preds),
+        "onnx_load_error": onnx_load_error,
+        "ml_load_error": ml_load_error,
+        "validation_fallbacks": validation_fallbacks,
+        "validation_failures": validation_failures,
         "scene_smoothing": scene_smoothing,
         "scene_beats_applied": beat_hits,
         "neural_emotion_dist": dict(neural_dist.most_common()) if neural_dist else {},

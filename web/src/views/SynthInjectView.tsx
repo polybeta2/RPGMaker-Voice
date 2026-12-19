@@ -11,11 +11,13 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
   Zap,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, mediaUrl } from "../api";
 import { AudioPlayer } from "../components/AudioPlayer";
+import { Modal } from "../components/Modal";
 import type {
   AutoDLProbeResponse,
   AutoDLStatusResponse,
@@ -40,6 +42,32 @@ interface SynthInjectViewProps {
   onRefresh: () => void;
 }
 
+const SYNTH_JOB_KINDS = new Set(["synth", "autodl_synth"]);
+const WORKER_STATUS_JOB_KINDS = new Set([
+  "synth",
+  "autodl_synth",
+  "kaggle_submit",
+  "kaggle_synth",
+  "kaggle_pull",
+  "kaggle_director_submit",
+  "kaggle_director_run",
+  "kaggle_director_pull",
+]);
+
+function isJobActive(status: JobRecord["status"]): boolean {
+  return status === "running" || status === "cancelling";
+}
+
+function hasUsableSshCredentials(sshCmd: string, password: string): boolean {
+  const trimmed = sshCmd.trim();
+  if (!trimmed || !password) return false;
+  // Require at least a host-like token (not just "ssh" or bare flags).
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  return tokens.some((tok) => !tok.startsWith("-") && tok !== "ssh" && (tok.includes("@") || tok.includes(".") || /^\w+$/.test(tok)));
+}
+
+const MAX_AUTODL_POLLS = 180; // bounded safety cap (~15 min at 5s interval)
+
 export function SynthInjectView({
   slug,
   overview,
@@ -50,6 +78,7 @@ export function SynthInjectView({
   onJobStarted,
   onRefresh,
 }: SynthInjectViewProps) {
+  const lineEditorTitleId = useId();
   const [concurrency, setConcurrency] = useState(24);
   const [responseFormat, setResponseFormat] = useState<"flac" | "wav" | "opus">("flac");
   const [autoStopCloud, setAutoStopCloud] = useState(true);
@@ -66,24 +95,27 @@ export function SynthInjectView({
   // Kaggle T4x2 free cloud worker state
   const [kaggleStatus, setKaggleStatus] = useState<KaggleStatusResponse | null>(null);
   const [kaggleDirStatus, setKaggleDirStatus] = useState<KaggleDirectorStatusResponse | null>(null);
+  const [kaggleStatusError, setKaggleStatusError] = useState("");
   const [kaggleShardSize, setKaggleShardSize] = useState(4000);
   const [kaggleOrder, setKaggleOrder] = useState<"asc" | "desc">("desc");
 
   // AutoDL / SSH cloud GPU worker state
   const [autodlStatus, setAutodlStatus] = useState<AutoDLStatusResponse | null>(null);
+  const [autodlStatusError, setAutodlStatusError] = useState("");
   const [autodlProbe, setAutodlProbe] = useState<AutoDLProbeResponse | null>(null);
   const [autodlSshCmd, setAutodlSshCmd] = useState("");
   const [autodlPassword, setAutodlPassword] = useState("");
   const [autodlShardSize, setAutodlShardSize] = useState(0);
   const [autodlOrder, setAutodlOrder] = useState<"asc" | "desc">("asc");
 
-  // Protagonist mute config for Stage 5C injection
+  // Protagonist mute config for Stage 5C injection (preserved across overview refreshes when dirty)
   const [protagonistId, setProtagonistId] = useState<string>(
     (overview.config.protagonist_speakers && overview.config.protagonist_speakers[0]) || ""
   );
   const [muteProtagonistDefault, setMuteProtagonistDefault] = useState<boolean>(
     Boolean(overview.config.mute_protagonist_default)
   );
+  const protagonistDirtyRef = useRef(false);
 
   // Line inspector state
   const [lines, setLines] = useState<DialogueLine[]>([]);
@@ -92,68 +124,233 @@ export function SynthInjectView({
   const [lineSpeaker, setLineSpeaker] = useState("");
   const [lineStatus, setLineStatus] = useState("");
   const [lineSearch, setLineSearch] = useState("");
-  const [editingLine, setEditingLine] = useState<DialogueLine | null>(null);
+  const [linesLoading, setLinesLoading] = useState(false);
+  const [linesFetchError, setLinesFetchError] = useState("");
+  const [editingLine, setEditingLine] = useState<{ slug: string; line: DialogueLine } | null>(null);
+  const [savingLine, setSavingLine] = useState(false);
   const [lineError, setLineError] = useState("");
 
-  const activeSynthJob = jobs.find((j) => j.kind === "synth" && j.slug === slug && j.status === "running") || null;
-  const lastSynthJob = jobs.find((j) => j.kind === "synth" && j.slug === slug) || null;
+  const slugRef = useRef(slug);
+  slugRef.current = slug;
+  const linesReqSeqRef = useRef(0);
+  const linesAbortRef = useRef<AbortController | null>(null);
+  const workerStatusSeqRef = useRef(0);
+  const workerStatusAbortRef = useRef<AbortController | null>(null);
+  const autodlPollCountRef = useRef(0);
+
+  const activeSynthJob =
+    jobs.find((j) => SYNTH_JOB_KINDS.has(j.kind) && j.slug === slug && isJobActive(j.status)) || null;
+  const lastSynthJob = jobs.find((j) => SYNTH_JOB_KINDS.has(j.kind) && j.slug === slug) || null;
+  const activeAutoDLJob =
+    jobs.find((j) => j.kind === "autodl_synth" && j.slug === slug && isJobActive(j.status)) || null;
+  const lastAutoDLJob = jobs.find((j) => j.kind === "autodl_synth" && j.slug === slug) || null;
+  const canStopAutoDL = hasUsableSshCredentials(autodlSshCmd, autodlPassword);
   const s = overview.summary;
 
-  const fetchLines = async () => {
-    try {
-      const res = await api.queryLines(slug, {
-        speaker_id: lineSpeaker || undefined,
-        status: lineStatus || undefined,
-        search: lineSearch || undefined,
-        enabled_only: true,
-        offset: lineOffset,
-        limit: 25,
-      });
-      setLines(res.items);
-      setLinesTotal(res.total);
-    } catch {
-      // ignore
-    }
-  };
+  // Compact signature of relevant jobs so status refreshes immediately on job transitions/progress.
+  const workerJobsSig = useMemo(
+    () =>
+      jobs
+        .filter((j) => j.slug === slug && WORKER_STATUS_JOB_KINDS.has(j.kind))
+        .slice(0, 6)
+        .map((j) => `${j.job_id}:${j.status}:${j.done}:${j.current_label}`)
+        .join("|"),
+    [jobs, slug]
+  );
 
+  // Reset all project-scoped state on slug change (defense-in-depth alongside key={activeSlug}).
   useEffect(() => {
-    void fetchLines();
-  }, [slug, lineSpeaker, lineStatus, lineSearch, lineOffset, dataRev]);
-
-  useEffect(() => {
+    linesAbortRef.current?.abort();
+    workerStatusAbortRef.current?.abort();
+    setBusy("");
+    setMsg(null);
+    setExtKey("");
+    setKaggleStatus(null);
+    setKaggleDirStatus(null);
+    setKaggleStatusError("");
+    setAutodlStatus(null);
+    setAutodlStatusError("");
+    setAutodlProbe(null);
+    setAutodlSshCmd("");
+    setAutodlPassword("");
+    autodlPollCountRef.current = 0;
+    protagonistDirtyRef.current = false;
     setProtagonistId((overview.config.protagonist_speakers && overview.config.protagonist_speakers[0]) || "");
     setMuteProtagonistDefault(Boolean(overview.config.mute_protagonist_default));
-  }, [slug, overview.config.protagonist_speakers, overview.config.mute_protagonist_default]);
+    setLines([]);
+    setLinesTotal(0);
+    setLineOffset(0);
+    setLineSpeaker("");
+    setLineStatus("");
+    setLineSearch("");
+    setLinesFetchError("");
+    setEditingLine(null);
+    setSavingLine(false);
+    setLineError("");
+  }, [slug]);
+
+  // Only sync 5C protagonist/mute config from overview refreshes if user hasn't modified them locally.
+  useEffect(() => {
+    if (protagonistDirtyRef.current) return;
+    setProtagonistId((overview.config.protagonist_speakers && overview.config.protagonist_speakers[0]) || "");
+    setMuteProtagonistDefault(Boolean(overview.config.mute_protagonist_default));
+  }, [overview.config.protagonist_speakers, overview.config.mute_protagonist_default]);
+
+  const fetchLines = useCallback(async () => {
+    linesAbortRef.current?.abort();
+    const controller = new AbortController();
+    linesAbortRef.current = controller;
+    const seq = ++linesReqSeqRef.current;
+    const targetSlug = slug;
+
+    setLinesLoading(true);
+    setLinesFetchError("");
+    try {
+      const res = await api.queryLines(
+        targetSlug,
+        {
+          speaker_id: lineSpeaker || undefined,
+          status: lineStatus || undefined,
+          search: lineSearch || undefined,
+          enabled_only: true,
+          offset: lineOffset,
+          limit: 25,
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted || seq !== linesReqSeqRef.current || slugRef.current !== targetSlug) {
+        return;
+      }
+      setLines(res.items);
+      setLinesTotal(res.total);
+    } catch (err) {
+      if (controller.signal.aborted || seq !== linesReqSeqRef.current || slugRef.current !== targetSlug) {
+        return;
+      }
+      setLinesFetchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!controller.signal.aborted && seq === linesReqSeqRef.current && slugRef.current === targetSlug) {
+        setLinesLoading(false);
+      }
+    }
+  }, [slug, lineSpeaker, lineStatus, lineSearch, lineOffset]);
+
+  // Debounce search query changes while firing immediately for filter/page/slug/dataRev changes.
+  const prevSearchRef = useRef(lineSearch);
+  useEffect(() => {
+    const searchChanged = prevSearchRef.current !== lineSearch;
+    prevSearchRef.current = lineSearch;
+    const delay = searchChanged ? 250 : 0;
+    const timer = window.setTimeout(() => {
+      void fetchLines();
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+      linesAbortRef.current?.abort();
+    };
+  }, [fetchLines, dataRev, lineSearch]);
 
   useEffect(() => {
+    let cancelled = false;
     api
       .detectLocalTts()
-      .then((res) => setLocalHw(res.hardware))
+      .then((res) => {
+        if (!cancelled) setLocalHw(res.hardware);
+      })
       .catch(() => {});
     api
       .getLocalStyleStatus()
-      .then((res) => setLocalStyleLabel(res.engine_label || "本地内置小模型"))
+      .then((res) => {
+        if (!cancelled) setLocalStyleLabel(res.engine_label || "本地内置小模型");
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const refreshKaggleStatus = () => {
+  const refreshWorkerStatuses = useCallback(() => {
+    workerStatusAbortRef.current?.abort();
+    const controller = new AbortController();
+    workerStatusAbortRef.current = controller;
+    const seq = ++workerStatusSeqRef.current;
+    const targetSlug = slug;
+
+    const isCurrent = () =>
+      !controller.signal.aborted && seq === workerStatusSeqRef.current && slugRef.current === targetSlug;
+
     api
-      .getKaggleStatus(slug)
-      .then((res) => setKaggleStatus(res))
-      .catch(() => {});
+      .getKaggleStatus(targetSlug, controller.signal)
+      .then((res) => {
+        if (!isCurrent()) return;
+        setKaggleStatus(res);
+        setKaggleStatusError("");
+      })
+      .catch((err) => {
+        if (!isCurrent()) return;
+        setKaggleStatusError(`Kaggle 状态刷新失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+
     api
-      .getKaggleDirectorStatus(slug)
-      .then((res) => setKaggleDirStatus(res))
-      .catch(() => {});
+      .getKaggleDirectorStatus(targetSlug, controller.signal)
+      .then((res) => {
+        if (!isCurrent()) return;
+        setKaggleDirStatus(res);
+      })
+      .catch((err) => {
+        if (!isCurrent()) return;
+        setKaggleStatusError((prev) =>
+          prev || `Kaggle 导演状态刷新失败：${err instanceof Error ? err.message : String(err)}`
+        );
+      });
+
     api
-      .getAutoDLStatus(slug)
-      .then((res) => setAutodlStatus(res))
-      .catch(() => {});
-  };
+      .getAutoDLStatus(targetSlug, controller.signal)
+      .then((res) => {
+        if (!isCurrent()) return;
+        setAutodlStatus(res);
+        setAutodlStatusError("");
+      })
+      .catch((err) => {
+        if (!isCurrent()) return;
+        setAutodlStatusError(`AutoDL 状态刷新失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+  }, [slug]);
 
   useEffect(() => {
-    refreshKaggleStatus();
-  }, [slug, dataRev]);
+    refreshWorkerStatuses();
+    return () => {
+      workerStatusAbortRef.current?.abort();
+    };
+  }, [refreshWorkerStatuses, dataRev, workerJobsSig]);
+
+  // Bounded polling fallback while AutoDL worker or autodl_synth job is active.
+  const isAutoDLActive = Boolean(autodlStatus?.job?.active || activeAutoDLJob);
+  useEffect(() => {
+    if (!isAutoDLActive) {
+      autodlPollCountRef.current = 0;
+      return;
+    }
+    const id = window.setInterval(() => {
+      if (autodlPollCountRef.current >= MAX_AUTODL_POLLS) {
+        window.clearInterval(id);
+        return;
+      }
+      autodlPollCountRef.current += 1;
+      api
+        .getAutoDLStatus(slugRef.current)
+        .then((res) => {
+          if (slugRef.current !== slug) return;
+          setAutodlStatus(res);
+          setAutodlStatusError("");
+        })
+        .catch((err) => {
+          if (slugRef.current !== slug) return;
+          setAutodlStatusError(`AutoDL 轮询失败：${err instanceof Error ? err.message : String(err)}`);
+        });
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [isAutoDLActive, slug]);
 
   const markReadyFromJp = async () => {
     setBusy("ready");
@@ -263,7 +460,7 @@ export function SynthInjectView({
         const res = await api.cleanupKaggle(slug, false);
         setMsg({ ok: true, text: `已释放 Kaggle 分片租约：${JSON.stringify(res)}` });
         onRefresh();
-        refreshKaggleStatus();
+        refreshWorkerStatuses();
       }
     } catch (err) {
       setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
@@ -279,7 +476,7 @@ export function SynthInjectView({
       if (action === "cleanup") {
         await api.kaggleDirectorCleanup(slug);
         setMsg({ ok: true, text: "已清理云端免费导演临时数据集与内核。" });
-        refreshKaggleStatus();
+        refreshWorkerStatuses();
         return;
       }
       const res =
@@ -297,26 +494,48 @@ export function SynthInjectView({
   };
 
   const runAutoDLAction = async (kind: "probe" | "synth" | "resume" | "stop") => {
+    const targetSlug = slug;
+    if (kind === "stop" && !hasUsableSshCredentials(autodlSshCmd, autodlPassword)) {
+      setMsg({
+        ok: false,
+        text: "无法停止远端进程：请先填写完整的 AutoDL SSH 登录指令（含主机地址）与密码，否则无法确认远端是否仍在运行计费！",
+      });
+      return;
+    }
     setBusy(`autodl_${kind}`);
     setMsg(null);
     try {
       if (kind === "probe") {
         const res = await api.probeAutoDL({ ssh_command: autodlSshCmd, password: autodlPassword });
+        if (slugRef.current !== targetSlug) return;
         setAutodlProbe(res);
         setMsg({
           ok: true,
           text: `连接成功：${res.primary_gpu} (${res.vram_gb} GB) · 推荐 ${res.recommended.instances_per_gpu}×${res.recommended.max_batch} (~${res.recommended.est_rtf}× RTF) · 远端已缓存 ${res.cached_voices} 个音色`,
         });
       } else if (kind === "stop") {
-        const res = await api.stopAutoDL(slug, { ssh_command: autodlSshCmd, password: autodlPassword });
-        setMsg({
-          ok: true,
-          text: String(res.billing_reminder || "已停止远端 AutoDL 进程并释放租约，请前往控制台关机！"),
-        });
+        const res = await api.stopAutoDL(targetSlug, { ssh_command: autodlSshCmd, password: autodlPassword });
+        if (slugRef.current !== targetSlug) return;
+        const killed = res.ok === true && res.remote_killed === true;
+        if (killed) {
+          setMsg({
+            ok: true,
+            text: `${String(res.billing_reminder || "已确认终止远端 AutoDL 进程并释放租约，请前往 AutoDL 控制台关机停计费！")}${
+              res.leases_released !== undefined ? `（释放租约：${String(res.leases_released)}）` : ""
+            }`,
+          });
+        } else {
+          setMsg({
+            ok: false,
+            text: `⚠️ 远端停止未完全确认（ok=${String(res.ok)}, remote_killed=${String(res.remote_killed)}, leases_released=${String(res.leases_released ?? 0)}）：${
+              res.error || "远端进程可能仍在运行并持续按时计费，请立即登录 AutoDL 网页控制台检查并关机！"
+            }`,
+          });
+        }
         onRefresh();
-        refreshKaggleStatus();
+        refreshWorkerStatuses();
       } else {
-        const res = await api.runAutoDLSynth(slug, {
+        const res = await api.runAutoDLSynth(targetSlug, {
           ssh_command: autodlSshCmd,
           password: autodlPassword,
           shard_size: autodlShardSize,
@@ -325,12 +544,39 @@ export function SynthInjectView({
           audio_quality: "balanced",
           resume: kind === "resume",
         });
+        if (slugRef.current !== targetSlug) return;
         onJobStarted(res.job);
+        refreshWorkerStatuses();
       }
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      if (kind === "stop") {
+        refreshWorkerStatuses();
+      }
     } finally {
-      setBusy("");
+      if (slugRef.current === targetSlug) setBusy("");
+    }
+  };
+
+  const handleCancelActiveSynth = async () => {
+    if (!activeSynthJob || busy === "cancel_synth") return;
+    const targetSlug = slug;
+    setBusy("cancel_synth");
+    setMsg(null);
+    try {
+      await api.cancelJob(activeSynthJob.job_id);
+      if (slugRef.current !== targetSlug) return;
+      setMsg({ ok: true, text: `已请求中止任务 #${activeSynthJob.job_id}（正在等待当前分片收尾并保留断点）。` });
+      refreshWorkerStatuses();
+    } catch (err) {
+      if (slugRef.current !== targetSlug) return;
+      setMsg({
+        ok: false,
+        text: `中止任务 #${activeSynthJob.job_id} 失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      if (slugRef.current === targetSlug) setBusy("");
     }
   };
 
@@ -378,20 +624,31 @@ export function SynthInjectView({
   };
 
   const saveEditedLine = async () => {
-    if (!editingLine) return;
+    if (!editingLine || savingLine) return;
+    if (editingLine.slug !== slug) {
+      setLineError("当前项目已切换，已阻止将旧项目的台词编辑写入新项目。");
+      return;
+    }
+    const targetSlug = editingLine.slug;
+    const targetLine = editingLine.line;
+    setSavingLine(true);
     setLineError("");
     try {
-      await api.patchLine(slug, editingLine.line_id, {
-        jp_text: editingLine.jp_text || "",
-        style_caption: editingLine.style_caption || "",
-        tts_text: editingLine.tts_text || "",
+      await api.patchLine(targetSlug, targetLine.line_id, {
+        jp_text: targetLine.jp_text || "",
+        style_caption: targetLine.style_caption || "",
+        tts_text: targetLine.tts_text || "",
         status: "prepared",
       });
+      if (slugRef.current !== targetSlug) return;
       setEditingLine(null);
       void fetchLines();
       onRefresh();
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setLineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (slugRef.current === targetSlug) setSavingLine(false);
     }
   };
 
@@ -712,10 +969,14 @@ export function SynthInjectView({
           {activeSynthJob && (
             <button
               type="button"
-              onClick={() => void api.cancelJob(activeSynthJob.job_id)}
-              className="flex items-center gap-1.5 rounded-lg bg-rose-500/20 px-3.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/30"
+              disabled={busy === "cancel_synth" || activeSynthJob.status === "cancelling"}
+              onClick={() => void handleCancelActiveSynth()}
+              className="flex items-center gap-1.5 rounded-lg bg-rose-500/20 px-3.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/30 disabled:opacity-50"
             >
-              <Ban className="h-3.5 w-3.5" /> 中止合成（保留断点）
+              <Ban className="h-3.5 w-3.5" />
+              {busy === "cancel_synth" || activeSynthJob.status === "cancelling"
+                ? "正在中止..."
+                : `中止合成（#${activeSynthJob.job_id} · 保留断点）`}
             </button>
           )}
         </div>
@@ -745,12 +1006,18 @@ export function SynthInjectView({
             </div>
             <button
               type="button"
-              onClick={refreshKaggleStatus}
+              onClick={refreshWorkerStatuses}
               className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
             >
               <RotateCcw className="h-3 w-3" /> 刷新状态
             </button>
           </div>
+
+          {kaggleStatusError && (
+            <div className="rounded bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+              {kaggleStatusError}
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-2.5">
             <label className="flex items-center gap-1.5 text-zinc-300">
@@ -911,9 +1178,9 @@ export function SynthInjectView({
               type="button"
               disabled={
                 busy !== "" ||
+                Boolean(activeSynthJob) ||
                 !autodlStatus?.ssh.available ||
-                !autodlSshCmd.trim() ||
-                !autodlPassword ||
+                !canStopAutoDL ||
                 overview.estimate.unique_pending_synth === 0
               }
               onClick={() => void runAutoDLAction("synth")}
@@ -923,24 +1190,38 @@ export function SynthInjectView({
             </button>
             <button
               type="button"
-              disabled={busy !== "" || !autodlStatus?.ssh.available || !autodlSshCmd.trim() || !autodlPassword}
+              disabled={busy !== "" || Boolean(activeSynthJob) || !autodlStatus?.ssh.available || !canStopAutoDL}
               onClick={() => void runAutoDLAction("resume")}
               className="rounded-lg border border-zinc-700 bg-zinc-800/80 px-2.5 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
               title="断线后重新挂载已在远端运行的 worker 继续拉取分片"
             >
               断点续传
             </button>
-            {(autodlStatus?.job?.active || (autodlStatus?.job?.active_leases?.length || 0) > 0) && (
+            {(autodlStatus?.job?.active || activeAutoDLJob || (autodlStatus?.job?.active_leases?.length || 0) > 0) && (
               <button
                 type="button"
-                disabled={busy !== ""}
+                disabled={busy !== "" || !canStopAutoDL}
                 onClick={() => void runAutoDLAction("stop")}
+                title={canStopAutoDL ? "向远端发送终止命令并释放租约" : "需先填入 SSH 指令与密码后才能确认终止远端进程"}
                 className="rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
               >
-                停止并释放租约
+                {busy === "autodl_stop" ? "正在停止..." : "停止并释放租约"}
               </button>
             )}
           </div>
+
+          {autodlStatusError && (
+            <div className="rounded bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+              {autodlStatusError}
+            </div>
+          )}
+
+          {(autodlStatus?.job?.active || activeAutoDLJob || (autodlStatus?.job?.active_leases?.length || 0) > 0) &&
+            !canStopAutoDL && (
+              <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                页面刷新后内存中的 SSH 密码已清空；如需停止远端 AutoDL 进程并释放租约，请先重新填入 SSH 指令与密码（避免误报已停止导致持续计费）。
+              </div>
+            )}
 
           {autodlProbe && (
             <div className="rounded bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-orange-200">
@@ -951,17 +1232,46 @@ export function SynthInjectView({
             </div>
           )}
 
-          {autodlStatus?.job?.state?.shard_id && (
+          {(autodlStatus?.job?.state?.shard_id || lastAutoDLJob) && (
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
+              {autodlStatus?.job?.state?.shard_id && (
+                <span>
+                  最近批次：<code className="text-zinc-200">{autodlStatus.job.state.shard_id}</code>
+                </span>
+              )}
               <span>
-                最近批次：<code className="text-zinc-200">{autodlStatus.job.state.shard_id}</code>
+                运行状态：
+                <strong
+                  className={`uppercase ${
+                    isAutoDLActive
+                      ? "text-orange-300"
+                      : lastAutoDLJob?.status === "completed" || autodlStatus?.job?.state?.phase === "done"
+                        ? "text-emerald-300"
+                        : lastAutoDLJob?.status === "failed"
+                          ? "text-rose-300"
+                          : "text-zinc-300"
+                  }`}
+                >
+                  {isAutoDLActive
+                    ? autodlStatus?.job?.state?.phase || activeAutoDLJob?.status || "running"
+                    : lastAutoDLJob?.status || autodlStatus?.job?.state?.phase || "stopped"}
+                </strong>
               </span>
-              <span>
-                状态：<strong className="uppercase text-orange-300">{autodlStatus.job.state.phase}</strong>
-              </span>
-              <span>
-                已入库：{autodlStatus.job.state.imported_ok?.toLocaleString() ?? 0}/{autodlStatus.job.state.shard_size?.toLocaleString() ?? 0}
-              </span>
+              {autodlStatus?.job?.state?.shard_id && (
+                <span>
+                  已入库：{autodlStatus.job.state.imported_ok?.toLocaleString() ?? 0}/
+                  {autodlStatus.job.state.shard_size?.toLocaleString() ?? 0}
+                  {(autodlStatus.job.state.imported_fail ?? 0) > 0
+                    ? `（失败 ${autodlStatus.job.state.imported_fail}）`
+                    : ""}
+                </span>
+              )}
+              {(autodlStatus?.job?.active_leases?.length || 0) > 0 && (
+                <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                  活跃租约：
+                  {(autodlStatus?.job?.active_leases || []).reduce((acc, l) => acc + l.leased_count, 0).toLocaleString()} 句
+                </span>
+              )}
             </div>
           )}
 
@@ -975,7 +1285,7 @@ export function SynthInjectView({
           <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-medium text-zinc-200">
-                任务 #{lastSynthJob.job_id} ·{" "}
+                任务 #{lastSynthJob.job_id} ({lastSynthJob.kind}) ·{" "}
                 <span className="font-mono text-amber-300 uppercase">{lastSynthJob.status}</span>
               </span>
               <span className="font-mono text-zinc-400">
@@ -1055,7 +1365,10 @@ export function SynthInjectView({
             主角语音独立开关（F5 / 游戏内音量菜单）
             <select
               value={protagonistId}
-              onChange={(e) => setProtagonistId(e.target.value)}
+              onChange={(e) => {
+                protagonistDirtyRef.current = true;
+                setProtagonistId(e.target.value);
+              }}
               className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
             >
               <option value="">不单独指定主角</option>
@@ -1074,7 +1387,10 @@ export function SynthInjectView({
               <input
                 type="checkbox"
                 checked={muteProtagonistDefault}
-                onChange={(e) => setMuteProtagonistDefault(e.target.checked)}
+                onChange={(e) => {
+                  protagonistDirtyRef.current = true;
+                  setMuteProtagonistDefault(e.target.checked);
+                }}
                 className="accent-amber-500"
               />
               默认静音主角（增强代入感）
@@ -1134,6 +1450,19 @@ export function SynthInjectView({
           </div>
         </div>
 
+        {linesFetchError && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <span>加载台词失败：{linesFetchError}</span>
+            <button
+              type="button"
+              onClick={() => void fetchLines()}
+              className="shrink-0 rounded border border-rose-400/40 bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-500/25"
+            >
+              重试
+            </button>
+          </div>
+        )}
+
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-zinc-800 text-[11px] text-zinc-500 uppercase">
@@ -1184,7 +1513,7 @@ export function SynthInjectView({
                         type="button"
                         onClick={() => {
                           setLineError("");
-                          setEditingLine({ ...ln });
+                          setEditingLine({ slug, line: { ...ln } });
                         }}
                         className="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
                       >
@@ -1200,7 +1529,11 @@ export function SynthInjectView({
 
         <div className="flex items-center justify-between pt-2 text-xs text-zinc-400">
           <span>
-            第 {lineOffset + 1} - {Math.min(lineOffset + 25, linesTotal)} 条 / 共 {linesTotal} 条
+            {linesLoading
+              ? "加载中..."
+              : linesTotal === 0
+                ? "共 0 条"
+                : `第 ${lineOffset + 1} - ${Math.min(lineOffset + 25, linesTotal)} 条 / 共 ${linesTotal} 条`}
           </span>
           <div className="flex gap-2">
             <button
@@ -1224,60 +1557,99 @@ export function SynthInjectView({
       </div>
 
       {/* Inline Line Editor Modal */}
-      {editingLine && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-lg rounded-xl border border-zinc-800 bg-[#141720] p-5 shadow-2xl space-y-3">
-            <div className="flex items-center justify-between">
-              <h4 className="text-sm font-semibold text-zinc-100">编辑台词 #{editingLine.line_id}</h4>
-              <span className="font-mono text-[11px] text-zinc-500">{editingLine.loc_key}</span>
+      <Modal
+        open={editingLine !== null}
+        onClose={() => {
+          if (!savingLine) setEditingLine(null);
+        }}
+        titleId={lineEditorTitleId}
+        panelClassName="w-full max-w-lg rounded-xl border border-zinc-800 bg-[#141720] p-5 shadow-2xl space-y-3"
+      >
+        {editingLine && (
+          <>
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h4 id={lineEditorTitleId} className="text-sm font-semibold text-zinc-100">
+                  编辑台词 #{editingLine.line.line_id}
+                </h4>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  {editingLine.slug} · {editingLine.line.loc_key}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={savingLine}
+                onClick={() => setEditingLine(null)}
+                aria-label="关闭台词编辑窗口"
+                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-            <div className="rounded-lg bg-zinc-950 p-2.5 text-xs text-zinc-400">原文：{editingLine.clean_text}</div>
+            <div className="rounded-lg bg-zinc-950 p-2.5 text-xs text-zinc-400">原文：{editingLine.line.clean_text}</div>
             {lineError && <div className="rounded-lg bg-rose-500/10 p-2.5 text-xs text-rose-300">{lineError}</div>}
             <div className="text-xs">
               <label className="mb-1 block text-zinc-400">日文文本 jp_text</label>
               <textarea
                 rows={2}
-                value={editingLine.jp_text || ""}
-                onChange={(e) => setEditingLine({ ...editingLine, jp_text: e.target.value })}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-2 text-zinc-100"
+                disabled={savingLine}
+                value={editingLine.line.jp_text || ""}
+                onChange={(e) =>
+                  setEditingLine((prev) =>
+                    prev ? { ...prev, line: { ...prev.line, jp_text: e.target.value } } : prev
+                  )
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-2 text-zinc-100 disabled:opacity-60"
               />
             </div>
             <div className="text-xs">
               <label className="mb-1 block text-zinc-400">TTS 合成文本（支持 &lt;whisper&gt; / &lt;soft&gt; / [gasp]）</label>
               <textarea
                 rows={2}
-                value={editingLine.tts_text || ""}
-                onChange={(e) => setEditingLine({ ...editingLine, tts_text: e.target.value })}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-2 text-zinc-100"
+                disabled={savingLine}
+                value={editingLine.line.tts_text || ""}
+                onChange={(e) =>
+                  setEditingLine((prev) =>
+                    prev ? { ...prev, line: { ...prev.line, tts_text: e.target.value } } : prev
+                  )
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-2 text-zinc-100 disabled:opacity-60"
               />
             </div>
             <div className="text-xs">
               <label className="mb-1 block text-zinc-400">语气描述 style_caption</label>
               <input
-                value={editingLine.style_caption || ""}
-                onChange={(e) => setEditingLine({ ...editingLine, style_caption: e.target.value })}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+                disabled={savingLine}
+                value={editingLine.line.style_caption || ""}
+                onChange={(e) =>
+                  setEditingLine((prev) =>
+                    prev ? { ...prev, line: { ...prev.line, style_caption: e.target.value } } : prev
+                  )
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 disabled:opacity-60"
               />
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
+                disabled={savingLine}
                 onClick={() => setEditingLine(null)}
-                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
               >
                 取消
               </button>
               <button
                 type="button"
+                disabled={savingLine}
                 onClick={() => void saveEditedLine()}
-                className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+                className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
               >
-                <Save className="h-3.5 w-3.5" /> 保存并标为待重合成
+                <Save className="h-3.5 w-3.5" /> {savingLine ? "保存中..." : "保存并标为待重合成"}
               </button>
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Modal>
     </div>
   );
 }

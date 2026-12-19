@@ -182,7 +182,7 @@ def masked_llm_config(env_path: Path = DEFAULT_ENV_PATH) -> dict[str, Any]:
 
 
 def extract_json_object(text: str) -> Any:
-    """Robustly parse JSON from raw response text or fenced ```json blocks."""
+    """Robustly parse JSON from raw response text, fenced ```json blocks, or embedded JSON objects/arrays."""
     raw = (text or "").strip()
     if not raw:
         raise ValueError("Empty LLM response.")
@@ -191,20 +191,50 @@ def extract_json_object(text: str) -> Any:
     except json.JSONDecodeError:
         pass
 
-    m = _RE_JSON_FENCE.search(raw)
-    if m:
-        return json.loads(m.group(1).strip())
+    for m in _RE_JSON_FENCE.finditer(raw):
+        fenced = m.group(1).strip()
+        if not fenced:
+            continue
+        try:
+            return json.loads(fenced)
+        except json.JSONDecodeError:
+            continue
 
-    # Fallback: locate outermost {...} or [...]
-    for open_ch, close_ch in (("{", "}"), ("[", "]")):
-        i = raw.find(open_ch)
-        j = raw.rfind(close_ch)
-        if i != -1 and j > i:
-            try:
-                return json.loads(raw[i : j + 1])
-            except json.JSONDecodeError:
-                continue
-    raise ValueError(f"Could not parse JSON from LLM output: {raw[:240]}")
+    # Scan candidate '{' and '[' positions using JSONDecoder.raw_decode so prose braces don't break parsing
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch not in ("{", "["):
+            continue
+        try:
+            obj, _ = decoder.raw_decode(raw, idx)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, (dict, list)):
+            return obj
+
+    raise ValueError(f"Could not parse JSON from LLM output (len={len(raw)}).")
+
+
+def _sanitize_http_error(exc: httpx.HTTPStatusError) -> httpx.HTTPStatusError:
+    """Strip URL query strings/credentials from HTTPStatusError while preserving status code & headers."""
+    req = exc.request
+    safe_url = httpx.URL(scheme=req.url.scheme, host=req.url.host, port=req.url.port, path=req.url.path)
+    safe_req = httpx.Request(req.method, safe_url)
+    return httpx.HTTPStatusError(
+        f"HTTPStatusError({exc.response.status_code})",
+        request=safe_req,
+        response=exc.response,
+    )
+
+
+_GEMINI_BLOCKED_FINISH_REASONS = frozenset({
+    "SAFETY",
+    "RECITATION",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+    "MALFORMED_FUNCTION_CALL",
+})
 
 
 class LLMClient:
@@ -325,7 +355,10 @@ class LLMClient:
         if self.cfg.json_mode:
             payload["response_format"] = {"type": "json_object"}
         resp = await self._client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise _sanitize_http_error(exc) from None
         data = resp.json()
         usage = data.get("usage")
         if isinstance(usage, dict):
@@ -341,7 +374,7 @@ class LLMClient:
             self._record_usage(pt, ct, tt, cached)
         choices = data.get("choices") or []
         if not choices:
-            raise RuntimeError(f"LLM returned no choices: {data}")
+            raise RuntimeError("LLM returned no choices")
         msg = choices[0].get("message") or {}
         content = msg.get("content")
         if isinstance(content, list):
@@ -358,7 +391,9 @@ class LLMClient:
         base = self.cfg.base_url.rstrip("/") or "https://generativelanguage.googleapis.com/v1beta"
         model = self.cfg.model.strip() or "gemini-2.5-flash"
         url = f"{base}/models/{model}:generateContent"
-        params = {"key": self.cfg.api_key} if self.cfg.api_key else {}
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.cfg.api_key:
+            headers["x-goog-api-key"] = self.cfg.api_key
 
         parts: list[dict[str, Any]] = [{"text": user_prompt}]
         for p in image_paths[:2]:
@@ -375,8 +410,11 @@ class LLMClient:
                 "responseMimeType": "application/json",
             },
         }
-        resp = await self._client.post(url, params=params, json=payload)
-        resp.raise_for_status()
+        resp = await self._client.post(url, headers=headers, json=payload)
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise _sanitize_http_error(exc) from None
         data = resp.json()
         umeta = data.get("usageMetadata")
         if isinstance(umeta, dict):
@@ -385,11 +423,21 @@ class LLMClient:
             tt = int(umeta.get("totalTokenCount") or (pt + ct))
             cached = int(umeta.get("cachedContentTokenCount") or 0)
             self._record_usage(pt, ct, tt, cached)
+        prompt_fb = data.get("promptFeedback")
+        if isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+            raise RuntimeError(f"Gemini prompt blocked: {prompt_fb['blockReason']}")
         cands = data.get("candidates") or []
         if not cands:
-            raise RuntimeError(f"Gemini returned no candidates: {data}")
-        out_parts = (cands[0].get("content") or {}).get("parts") or []
-        return "\n".join(str(pt.get("text", "")) for pt in out_parts if isinstance(pt, dict))
+            raise RuntimeError("Gemini returned no candidates")
+        cand0 = cands[0] if isinstance(cands[0], dict) else {}
+        finish_reason = str(cand0.get("finishReason") or "").upper()
+        out_parts = (cand0.get("content") or {}).get("parts") or []
+        if finish_reason in _GEMINI_BLOCKED_FINISH_REASONS and not out_parts:
+            raise RuntimeError(f"Gemini candidate blocked: {finish_reason}")
+        text = "\n".join(str(pt.get("text", "")) for pt in out_parts if isinstance(pt, dict))
+        if finish_reason in _GEMINI_BLOCKED_FINISH_REASONS and not text.strip():
+            raise RuntimeError(f"Gemini candidate blocked: {finish_reason}")
+        return text
 
     async def test_connection(self) -> dict[str, Any]:
         """Lightweight connectivity test verifying credentials and JSON output."""

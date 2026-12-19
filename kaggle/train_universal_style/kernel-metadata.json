@@ -1,5 +1,5 @@
 {
-  "id": "your-kaggle-username/rpgv-universal-jp-style-modernbert30m",
+  "id": "REPLACE_WITH_KAGGLE_USERNAME/rpgv-universal-jp-style-modernbert30m",
   "title": "rpgv-universal-jp-style-modernbert30m",
   "code_file": "train.py",
   "language": "python",
@@ -11,5 +11,6 @@
   "dataset_sources": [],
   "competition_sources": [],
   "kernel_sources": [],
-  "model_sources": []
+  "model_sources": [],
+  "_note": "Before running `kaggle kernels push`, substitute REPLACE_WITH_KAGGLE_USERNAME (e.g. from $KAGGLE_USERNAME) with your real Kaggle username."
 }

@@ -48,13 +48,16 @@
         return bytes;
     }
 
+    var RE_WS_RUN = /[\s\u00a0\u3000\u2000-\u200a\u202f\u205f\u1680\u2028\u2029\ufeff]+/g;
+    var RE_WS_TRIM = /^[\s\u00a0\u3000\u2000-\u200a\u202f\u205f\u1680\u2028\u2029\ufeff]+|[\s\u00a0\u3000\u2000-\u200a\u202f\u205f\u1680\u2028\u2029\ufeff]+$/g;
+
     function normalizeForHash(text) {
         if (!text) return "";
         var s = String(text);
         s = s.replace(/\\n<[^>]+>/gi, "");
         s = s.replace(/\\(?:C|I|V|P|G|PX|PY|FS|FN|OC|OW|S)\[[^\]]*\]/gi, "");
         s = s.replace(/\\[\.\|\!\^\{\}\$\>\<\\]/g, "");
-        s = s.replace(/\s+/g, " ").trim();
+        s = s.replace(RE_WS_RUN, " ").replace(RE_WS_TRIM, "");
         return s;
     }
 
@@ -129,6 +132,7 @@
     }
 
     function loadManifest() {
+        loadPrefs();
         var xhr = new XMLHttpRequest();
         xhr.open("GET", "data/voice_manifest.json");
         xhr.overrideMimeType("application/json");

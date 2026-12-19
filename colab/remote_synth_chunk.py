@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import array
 import http.client
+import inspect
 import io
 import json
 import math
@@ -23,15 +24,17 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 try:
@@ -423,33 +426,126 @@ class _PortKeepAliveClient:
         raise RuntimeError("unreachable")
 
 
-def _upload_voice_local(api_key: str, voice_id: str, wav_path: Path, ports: list[int]) -> None:
-    """Register a voice WAV across ALL active loopback server instances."""
+def _curl_escape(val: str) -> str:
+    """Escape a value for curl `-K -` double-quoted config entries."""
+    return (
+        val.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+
+
+def _curl_http_code(res: subprocess.CompletedProcess[str]) -> int:
+    raw = (res.stdout or "").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 0
+
+
+def _upload_voice_local(api_key: str, voice_id: str, wav_path: Path, ports: list[int]) -> bool:
+    """Register a voice WAV across ALL active loopback server instances.
+
+    Uses curl `-K -` stdin config so API keys never appear on argv, checks HTTP
+    status on both POST and PUT retry attempts, and returns True only if every
+    port succeeded with 2xx/409.
+    """
+    auth_cfg = f'header = "Authorization: Bearer {_curl_escape(api_key)}"\n'
+    vid_cfg = f'form-string = "voice_id={_curl_escape(voice_id)}"\n'
+    file_esc = _curl_escape(str(wav_path))
+    file_cfg = f'form = "file=@\\"{file_esc}\\";type=audio/wav"\n'
+    post_cfg = auth_cfg + vid_cfg + file_cfg
+    put_cfg = auth_cfg + file_cfg
+    safe_vid = urllib.parse.quote(voice_id, safe="")
+
+    all_ok = True
     for port in ports:
         base = f"http://127.0.0.1:{port}"
-        res = subprocess.run(
-            [
-                "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
-                "-H", f"Authorization: Bearer {api_key}",
-                "-F", f"voice_id={voice_id}",
-                "-F", f"file=@{wav_path};type=audio/wav",
-                f"{base}/v1/audio/voices",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        code = (res.stdout or "").strip()
-        if code == "409":
-            subprocess.run(
+        try:
+            res = subprocess.run(
                 [
-                    "curl", "-sS", "-o", "/dev/null", "-X", "PUT",
-                    "-H", f"Authorization: Bearer {api_key}",
-                    "-F", f"file=@{wav_path};type=audio/wav",
-                    f"{base}/v1/audio/voices/{voice_id}",
+                    "curl", "-sS", "--max-time", "30",
+                    "-o", "/dev/null", "-w", "%{http_code}",
+                    "-K", "-",
+                    f"{base}/v1/audio/voices",
                 ],
+                input=post_cfg,
+                capture_output=True,
+                text=True,
+                timeout=40,
                 check=False,
             )
+        except subprocess.TimeoutExpired:
+            print(f"[voices] POST timeout for voice '{voice_id}' on port {port}", file=sys.stderr, flush=True)
+            all_ok = False
+            continue
+        code = _curl_http_code(res)
+        if res.returncode == 0 and 200 <= code < 300:
+            continue
+        if code == 409:
+            try:
+                put_res = subprocess.run(
+                    [
+                        "curl", "-sS", "--max-time", "30",
+                        "-o", "/dev/null", "-w", "%{http_code}",
+                        "-X", "PUT",
+                        "-K", "-",
+                        f"{base}/v1/audio/voices/{safe_vid}",
+                    ],
+                    input=put_cfg,
+                    capture_output=True,
+                    text=True,
+                    timeout=40,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"[voices] PUT timeout for voice '{voice_id}' on port {port}", file=sys.stderr, flush=True)
+                all_ok = False
+                continue
+            put_code = _curl_http_code(put_res)
+            if put_res.returncode == 0 and (200 <= put_code < 300 or put_code == 409):
+                continue
+            print(
+                f"[voices] PUT failed for voice '{voice_id}' on port {port} "
+                f"(rc={put_res.returncode}, http={put_code})",
+                file=sys.stderr,
+                flush=True,
+            )
+            all_ok = False
+            continue
+        print(
+            f"[voices] POST failed for voice '{voice_id}' on port {port} "
+            f"(rc={res.returncode}, http={code})",
+            file=sys.stderr,
+            flush=True,
+        )
+        all_ok = False
+    return all_ok
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    """Safely extract a tar archive, preventing path traversal and special files."""
+    if "filter" in inspect.signature(tf.extractall).parameters:
+        tf.extractall(path=dest, filter="data")
+        return
+    dest_resolved = dest.resolve()
+    safe_members: list[tarfile.TarInfo] = []
+    for m in tf.getmembers():
+        if m.issym() or m.islnk() or m.isdev() or m.isfifo() or not (m.isfile() or m.isdir()):
+            raise ValueError(f"Unsafe archive member type: {m.name}")
+        if m.linkname:
+            raise ValueError(f"Unsafe archive link target on member: {m.name}")
+        mp = Path(m.name)
+        pp = PurePosixPath(m.name)
+        if mp.is_absolute() or pp.is_absolute() or ".." in mp.parts or ".." in pp.parts:
+            raise ValueError(f"Unsafe archive member path: {m.name}")
+        target = (dest_resolved / m.name).resolve()
+        if not target.is_relative_to(dest_resolved):
+            raise ValueError(f"Archive member escapes destination: {m.name}")
+        safe_members.append(m)
+    tf.extractall(path=dest, members=safe_members)
 
 
 def _register_new_voices(api_key: str, ports: list[int]) -> int:
@@ -463,24 +559,33 @@ def _register_new_voices(api_key: str, ports: list[int]) -> int:
     if VOICES_TAR.exists():
         VOICES_STAGING.mkdir(parents=True, exist_ok=True)
         with tarfile.open(VOICES_TAR, "r") as tf:
-            try:
-                tf.extractall(VOICES_STAGING, filter="data")
-            except TypeError:
-                tf.extractall(VOICES_STAGING)
+            _safe_extract_tar(tf, VOICES_STAGING)
         VOICES_TAR.unlink(missing_ok=True)
 
     added = 0
+    failed = 0
     if VOICES_STAGING.exists():
         wavs = sorted(VOICES_STAGING.glob("*.wav"))
         to_reg = [wp for wp in wavs if wp.stem not in registered]
+        already_reg = [wp for wp in wavs if wp.stem in registered]
         if to_reg:
             with ThreadPoolExecutor(max_workers=min(8, len(to_reg))) as ex:
-                list(ex.map(lambda wp: _upload_voice_local(api_key, wp.stem, wp, ports), to_reg))
-            for wp in to_reg:
-                registered.add(wp.stem)
-                added += 1
-        for wp in wavs:
+                results = list(ex.map(lambda wp: _upload_voice_local(api_key, wp.stem, wp, ports), to_reg))
+            for wp, ok in zip(to_reg, results):
+                if ok:
+                    registered.add(wp.stem)
+                    added += 1
+                    wp.unlink(missing_ok=True)
+                else:
+                    failed += 1
+        for wp in already_reg:
             wp.unlink(missing_ok=True)
+        if failed:
+            print(
+                f"[voices] {failed} voice upload(s) failed; kept WAVs in {VOICES_STAGING} for retry",
+                file=sys.stderr,
+                flush=True,
+            )
     REGISTERED_JSON.write_text(json.dumps(sorted(registered)), encoding="utf-8")
     return added
 
@@ -557,23 +662,33 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
             pass
 
     def _flush_micro_batch(batch_res: list[dict[str, Any]], seq_num: int) -> tuple[str, int]:
-        """Atomically pack a self-contained ~120-line mini-tar so local PC can download while GPU keeps running."""
+        """Atomically pack a self-contained ~120-line mini-tar so local PC can download while GPU keeps running.
+
+        Writes to `.tmp` and calls `os.replace` BEFORE unlinking any source OGG files.
+        """
         mname = f"stream_{job_id}_m{seq_num:03d}.tar"
         mpath = WORK_DIR / mname
         mtmp = WORK_DIR / f"{mname}.tmp"
         rj_bytes = json.dumps(batch_res, ensure_ascii=False).encode("utf-8")
-        with tarfile.open(mtmp, "w") as tf:
-            ti = tarfile.TarInfo(name="results.json")
-            ti.size = len(rj_bytes)
-            tf.addfile(ti, io.BytesIO(rj_bytes))
-            for r in batch_res:
-                if r.get("ok"):
-                    fp = OUT_OGG_DIR / r["relpath"]
-                    if fp.exists():
-                        tf.add(fp, arcname=r["relpath"])
-                        fp.unlink(missing_ok=True)
-        sz = mtmp.stat().st_size if mtmp.exists() else 0
-        mtmp.replace(mpath)
+        files_to_unlink: list[Path] = []
+        try:
+            with tarfile.open(mtmp, "w") as tf:
+                ti = tarfile.TarInfo(name="results.json")
+                ti.size = len(rj_bytes)
+                tf.addfile(ti, io.BytesIO(rj_bytes))
+                for r in batch_res:
+                    if r.get("ok"):
+                        fp = OUT_OGG_DIR / r["relpath"]
+                        if fp.exists():
+                            tf.add(fp, arcname=r["relpath"])
+                            files_to_unlink.append(fp)
+            sz = mtmp.stat().st_size if mtmp.exists() else 0
+            os.replace(mtmp, mpath)
+        except Exception:
+            mtmp.unlink(missing_ok=True)
+            raise
+        for fp in files_to_unlink:
+            fp.unlink(missing_ok=True)
         return mname, sz
 
     _write_progress(0, 0, 0, 0.0, [])
@@ -597,6 +712,26 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
     # Producer-Consumer queues: GPU threads NEVER wait for ffmpeg!
     work_q: queue.Queue[tuple[dict[str, Any], int] | None] = queue.Queue()
     post_q: queue.Queue[tuple[dict[str, Any], int, bytes] | None] = queue.Queue(maxsize=max(16, concurrency * 2))
+    stop_workers = threading.Event()
+    sentinels_emitted = False
+    worker_errors: list[str] = []
+
+    def _emit_sentinels() -> None:
+        nonlocal sentinels_emitted
+        with state_lock:
+            if sentinels_emitted:
+                return
+            sentinels_emitted = True
+        for _ in range(concurrency):
+            try:
+                work_q.put(None, timeout=1.0)
+            except queue.Full:
+                pass
+        for _ in range(ffmpeg_workers):
+            try:
+                post_q.put(None, timeout=1.0)
+            except queue.Full:
+                pass
 
     # H1: Length-bucketed LPT + speaker-clustered scheduling minimizes dynamic-batch padding waste
     ordered_items = _sort_items_for_batching(items) if bool(cfg.get("length_bucket_sort", True)) else items
@@ -624,150 +759,207 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
                     seq_to_flush = micro_seq
                     micro_seq += 1
 
-        if batch_to_flush is not None:
-            mname, sz = _flush_micro_batch(batch_to_flush, seq_to_flush)
+        flush_failed = False
+        try:
+            if batch_to_flush is not None:
+                mname, sz = _flush_micro_batch(batch_to_flush, seq_to_flush)
+                with state_lock:
+                    ready_micros.append(mname)
+                    total_tar_bytes += sz
+                    d, ok_c, fl_c = prog["done"], prog["ok"], prog["fail"]
+                    m_snap = list(ready_micros)
+                _write_progress(d, ok_c, fl_c, max(0.1, time.monotonic() - t0), m_snap)
+        except Exception as exc:
+            flush_failed = True
             with state_lock:
-                ready_micros.append(mname)
-                total_tar_bytes += sz
-                d, ok_c, fl_c = prog["done"], prog["ok"], prog["fail"]
-                m_snap = list(ready_micros)
-            _write_progress(d, ok_c, fl_c, max(0.1, time.monotonic() - t0), m_snap)
-
-        if remaining == 0:
-            # Signal clean shutdown to all producers & consumers
-            for _ in range(concurrency):
-                work_q.put(None)
-            for _ in range(ffmpeg_workers):
-                post_q.put(None)
+                worker_errors.append(f"flush_m{seq_to_flush:03d}:{type(exc).__name__}:{exc}")
+            print(
+                f"[worker] ERROR flushing micro-batch m{seq_to_flush:03d}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            stop_workers.set()
+        finally:
+            if remaining <= 0 or flush_failed:
+                # Always emit shutdown sentinels even if micro-batch flush raised
+                _emit_sentinels()
 
     def _gpu_producer() -> None:
-        while True:
-            task = work_q.get()
-            if task is None:
-                return
-            it, attempt = task
-            dk = it["dedup_key"]
-            sid = it["speaker_id"] or "narrator"
-            tts_text = it["tts_text"]
-            style_caption = it.get("style_caption") or ""
-            voice = it.get("voice") or sid
-            voice_caption = it.get("voice_caption") or ""
-            relpath = f"{sid}/{dk}.ogg"
+        try:
+            while not stop_workers.is_set():
+                try:
+                    task = work_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if task is None:
+                    return
+                it, attempt = task
+                dk = it["dedup_key"]
+                sid = it["speaker_id"] or "narrator"
+                tts_text = it["tts_text"]
+                style_caption = it.get("style_caption") or ""
+                voice = it.get("voice") or sid
+                voice_caption = it.get("voice_caption") or ""
+                relpath = f"{sid}/{dk}.ogg"
 
-            irodori: dict[str, Any] = {"seed": random.randint(1000, 9_999_999)}
-            if use_dynamic_max_sec:
-                irodori["max_seconds"] = _compute_max_seconds(tts_text)
-            if style_caption:
-                irodori["style_caption"] = style_caption
-            if voice == "none" and voice_caption:
-                irodori["voice_caption"] = voice_caption
-            payload = json.dumps(
-                {
-                    "model": "irodori-tts",
-                    "input": tts_text,
-                    "voice": voice,
-                    "response_format": "wav",
-                    "irodori": irodori,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
+                irodori: dict[str, Any] = {"seed": random.randint(1000, 9_999_999)}
+                if use_dynamic_max_sec:
+                    irodori["max_seconds"] = _compute_max_seconds(tts_text)
+                if style_caption:
+                    irodori["style_caption"] = style_caption
+                if voice == "none" and voice_caption:
+                    irodori["voice_caption"] = voice_caption
+                payload = json.dumps(
+                    {
+                        "model": "irodori-tts",
+                        "input": tts_text,
+                        "voice": voice,
+                        "response_format": "wav",
+                        "irodori": irodori,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
 
-            t_req = time.monotonic()
-            try:
-                wav_bytes = http_pool.post_speech(payload)
-            except Exception as exc:
-                if attempt < max_retries:
-                    with state_lock:
-                        prog["retries"] += 1
-                    time.sleep(0.25 * (attempt + 1))
-                    work_q.put((it, attempt + 1))
-                else:
-                    _record_final_result({
-                        "dedup_key": dk, "ok": False, "relpath": relpath, "duration_ms": 0,
-                        "error": f"http:{type(exc).__name__}",
-                    })
-                continue
-            lat_ms = (time.monotonic() - t_req) * 1000.0
+                t_req = time.monotonic()
+                try:
+                    wav_bytes = http_pool.post_speech(payload)
+                except Exception as exc:
+                    if attempt < max_retries and not stop_workers.is_set():
+                        with state_lock:
+                            prog["retries"] += 1
+                        time.sleep(0.25 * (attempt + 1))
+                        work_q.put((it, attempt + 1))
+                    else:
+                        _record_final_result({
+                            "dedup_key": dk, "ok": False, "relpath": relpath, "duration_ms": 0,
+                            "error": f"http:{type(exc).__name__}",
+                        })
+                    continue
+                lat_ms = (time.monotonic() - t_req) * 1000.0
+                with state_lock:
+                    http_latencies_ms.append(lat_ms)
+
+                if not wav_bytes or len(wav_bytes) < 256:
+                    if attempt < max_retries and not stop_workers.is_set():
+                        with state_lock:
+                            prog["retries"] += 1
+                        work_q.put((it, attempt + 1))
+                    else:
+                        _record_final_result({
+                            "dedup_key": dk, "ok": False, "relpath": relpath, "duration_ms": 0,
+                            "error": "empty_response",
+                        })
+                    continue
+
+                # Hand off immediately to async CPU encoder & return straight to GPU!
+                while not stop_workers.is_set():
+                    try:
+                        post_q.put((it, attempt, wav_bytes), timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:
             with state_lock:
-                http_latencies_ms.append(lat_ms)
-
-            if not wav_bytes or len(wav_bytes) < 256:
-                if attempt < max_retries:
-                    with state_lock:
-                        prog["retries"] += 1
-                    work_q.put((it, attempt + 1))
-                else:
-                    _record_final_result({
-                        "dedup_key": dk, "ok": False, "relpath": relpath, "duration_ms": 0,
-                        "error": "empty_response",
-                    })
-                continue
-
-            # Hand off immediately to async CPU encoder & return straight to GPU!
-            post_q.put((it, attempt, wav_bytes))
+                worker_errors.append(f"producer:{type(exc).__name__}:{exc}")
+            stop_workers.set()
+            _emit_sentinels()
 
     def _cpu_consumer() -> None:
-        while True:
-            job = post_q.get()
-            if job is None:
-                return
-            it, attempt, wav_bytes = job
-            dk = it["dedup_key"]
-            sid = it["speaker_id"] or "narrator"
-            tts_text = it["tts_text"]
-            relpath = f"{sid}/{dk}.ogg"
-            out_ogg = OUT_OGG_DIR / relpath
+        try:
+            while not stop_workers.is_set():
+                try:
+                    job = post_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if job is None:
+                    return
+                it, attempt, wav_bytes = job
+                dk = it["dedup_key"]
+                sid = it["speaker_id"] or "narrator"
+                tts_text = it["tts_text"]
+                relpath = f"{sid}/{dk}.ogg"
+                out_ogg = OUT_OGG_DIR / relpath
 
-            try:
-                dur_ms, max_db = _encode_wav_bytes_to_ogg(wav_bytes, out_ogg, audio_quality=audio_quality)
-            except Exception as exc:
-                out_ogg.unlink(missing_ok=True)
-                if attempt < max_retries:
-                    with state_lock:
-                        prog["retries"] += 1
-                    work_q.put((it, attempt + 1))
-                else:
-                    _record_final_result({
-                        "dedup_key": dk, "ok": False, "relpath": relpath, "duration_ms": 0,
-                        "error": f"ffmpeg:{type(exc).__name__}",
-                    })
-                continue
+                try:
+                    dur_ms, max_db = _encode_wav_bytes_to_ogg(wav_bytes, out_ogg, audio_quality=audio_quality)
+                except Exception as exc:
+                    out_ogg.unlink(missing_ok=True)
+                    if attempt < max_retries and not stop_workers.is_set():
+                        with state_lock:
+                            prog["retries"] += 1
+                        work_q.put((it, attempt + 1))
+                    else:
+                        _record_final_result({
+                            "dedup_key": dk, "ok": False, "relpath": relpath, "duration_ms": 0,
+                            "error": f"ffmpeg:{type(exc).__name__}",
+                        })
+                    continue
 
-            qg_err = _check_audio_quality(tts_text, dur_ms, max_db)
-            if qg_err is None:
-                _record_final_result({
-                    "dedup_key": dk, "ok": True, "relpath": relpath, "duration_ms": dur_ms, "error": "",
-                })
-            else:
-                out_ogg.unlink(missing_ok=True)
-                if attempt < max_retries:
-                    with state_lock:
-                        prog["retries"] += 1
-                    work_q.put((it, attempt + 1))
-                else:
+                qg_err = _check_audio_quality(tts_text, dur_ms, max_db)
+                if qg_err is None:
                     _record_final_result({
-                        "dedup_key": dk, "ok": False, "relpath": relpath, "duration_ms": 0,
-                        "error": f"quality_gate:{qg_err}(dur={dur_ms}ms,db={max_db:.1f})",
+                        "dedup_key": dk, "ok": True, "relpath": relpath, "duration_ms": dur_ms, "error": "",
                     })
+                else:
+                    out_ogg.unlink(missing_ok=True)
+                    if attempt < max_retries and not stop_workers.is_set():
+                        with state_lock:
+                            prog["retries"] += 1
+                        work_q.put((it, attempt + 1))
+                    else:
+                        _record_final_result({
+                            "dedup_key": dk, "ok": False, "relpath": relpath, "duration_ms": 0,
+                            "error": f"quality_gate:{qg_err}(dur={dur_ms}ms,db={max_db:.1f})",
+                        })
+        except Exception as exc:
+            with state_lock:
+                worker_errors.append(f"consumer:{type(exc).__name__}:{exc}")
+            stop_workers.set()
+            _emit_sentinels()
 
     if items:
         prod_threads = [threading.Thread(target=_gpu_producer, daemon=True) for _ in range(concurrency)]
         cons_threads = [threading.Thread(target=_cpu_consumer, daemon=True) for _ in range(ffmpeg_workers)]
+        join_timeout_s = max(5.0, float(cfg.get("shutdown_join_timeout_s", 30.0)))
         try:
             for t in cons_threads:
                 t.start()
             for t in prod_threads:
                 t.start()
+            shutdown_deadline: float | None = None
+            all_threads = prod_threads + cons_threads
+            while any(t.is_alive() for t in all_threads):
+                with state_lock:
+                    in_shutdown = (prog["inflight"] <= 0) or bool(worker_errors) or stop_workers.is_set()
+                if in_shutdown:
+                    _emit_sentinels()
+                    if shutdown_deadline is None:
+                        shutdown_deadline = time.monotonic() + join_timeout_s
+                    if time.monotonic() >= shutdown_deadline:
+                        alive_cnt = sum(1 for t in all_threads if t.is_alive())
+                        with state_lock:
+                            worker_errors.append(
+                                f"shutdown_timeout:{alive_cnt}_thread(s)_still_alive_after_{join_timeout_s:.0f}s"
+                            )
+                        break
+                time.sleep(0.1)
             for t in prod_threads:
-                t.join()
+                if t.is_alive():
+                    t.join(timeout=0.5)
             for t in cons_threads:
-                t.join()
+                if t.is_alive():
+                    t.join(timeout=0.5)
         finally:
+            stop_workers.set()
+            _emit_sentinels()
             stop_hb.set()
             hb_thread.join(timeout=2.0)
     else:
         stop_hb.set()
         hb_thread.join(timeout=2.0)
+
+    if worker_errors:
+        raise RuntimeError(f"Chunk '{job_id}' aborted with worker error(s): {'; '.join(worker_errors[:4])}")
 
     ok_cnt = sum(1 for r in all_results if r["ok"])
     fail_cnt = len(all_results) - ok_cnt
@@ -782,13 +974,19 @@ def _run_one_chunk(job_id: str = "oneshot") -> dict[str, Any]:
             CHUNK_OUT_TAR.unlink(missing_ok=True)
         for old_part in list(WORK_DIR.glob("chunk_out.part*")):
             old_part.unlink(missing_ok=True)
-        with tarfile.open(CHUNK_OUT_TAR, "w") as tf:
-            tf.add(res_json_path, arcname="results.json")
-            for r in all_results:
-                if r["ok"]:
-                    fp = OUT_OGG_DIR / r["relpath"]
-                    if fp.exists():
-                        tf.add(fp, arcname=r["relpath"])
+        tar_tmp = CHUNK_OUT_TAR.with_suffix(".tar.tmp")
+        try:
+            with tarfile.open(tar_tmp, "w") as tf:
+                tf.add(res_json_path, arcname="results.json")
+                for r in all_results:
+                    if r["ok"]:
+                        fp = OUT_OGG_DIR / r["relpath"]
+                        if fp.exists():
+                            tf.add(fp, arcname=r["relpath"])
+            os.replace(tar_tmp, CHUNK_OUT_TAR)
+        except Exception:
+            tar_tmp.unlink(missing_ok=True)
+            raise
         total_tar_bytes = CHUNK_OUT_TAR.stat().st_size if CHUNK_OUT_TAR.exists() else 0
         if CHUNK_OUT_TAR.exists() and total_tar_bytes > 0:
             part_prefix = f"chunk_{job_id}" if job_id != "oneshot" else "chunk_out"

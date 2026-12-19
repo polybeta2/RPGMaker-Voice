@@ -305,13 +305,15 @@ def test_mcp_and_server_api_kaggle_status(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("rpgv.mcp_server.detect_kaggle_cli", lambda: fake_cli)
     monkeypatch.setattr("rpgv.server.routes.detect_kaggle_cli", lambda: fake_cli)
 
-    mcp_res = json.loads(mcp_server.cloud_control(action="kaggle_detect"))
+    import asyncio
+
+    mcp_res = json.loads(asyncio.run(mcp_server.cloud_control(action="kaggle_detect")))
     assert mcp_res["ok"] is True
     assert mcp_res["kaggle"]["username"] == "u_api"
 
     app = create_app(workspaces_root=tmp_path)
     with TestClient(app) as client:
-        resp = client.get("/api/kaggle/status?slug=demo_game")
+        resp = client.get("/api/kaggle/status?slug=demo_game", headers={"X-RPGV-Token": app.state.auth_token})
         assert resp.status_code == 200
         body = resp.json()
         assert body["cli"]["ready"] is True
@@ -449,13 +451,15 @@ def test_kaggle_director_api_and_mcp_status(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("rpgv.server.routes.detect_kaggle_cli", lambda: fake_cli)
     monkeypatch.setattr("rpgv.mcp_server.WORKSPACES_DIR", tmp_path)
 
-    mcp_res = json.loads(mcp_server.cloud_control(action="kaggle_direct_status", slug="demo_game"))
+    import asyncio
+
+    mcp_res = json.loads(asyncio.run(mcp_server.cloud_control(action="kaggle_direct_status", slug="demo_game")))
     assert mcp_res["ok"] is True
     assert mcp_res["director"]["remote_status"] == "idle"
 
     app = create_app(workspaces_root=tmp_path)
     with TestClient(app) as client:
-        resp = client.get("/api/kaggle/director/status?slug=demo_game")
+        resp = client.get("/api/kaggle/director/status?slug=demo_game", headers={"X-RPGV-Token": app.state.auth_token})
         assert resp.status_code == 200
         body = resp.json()
         assert body["cli"]["username"] == "u_dir"
@@ -526,6 +530,31 @@ def test_download_director_lora_and_release_url_fallback(tmp_path: Path, monkeyp
     base1, ref1 = kaggle_ctl.resolve_default_director_model()
     assert base1 == "Qwen/Qwen3.5-4B"
     assert Path(ref1) == tmp_path / "scene_director_lora"
+
+
+def test_kaggle_transient_error_and_lease_prefix_filter(tmp_path: Path, monkeypatch):
+    ws, db = _seed_workspace(tmp_path)
+    try:
+        db.claim_synth_leases(["dk_00"], "kaggle:demo:1", ttl_minutes=60)
+        db.claim_synth_leases(["dk_01"], "autodl:demo:1", ttl_minutes=60)
+        kaggle_ctl.save_kaggle_state(
+            ws,
+            {"kernel_ref": "testuser/rpgv-synth-demo-game", "remote_status": "running", "dedup_keys": ["dk_00"]},
+        )
+
+        def _timeout_kaggle(args, **_kw):
+            raise subprocess.TimeoutExpired(args, 30)
+
+        monkeypatch.setattr(kaggle_ctl, "_run_kaggle", _timeout_kaggle)
+        st = kaggle_ctl.get_kaggle_job_status(ws, db=db)
+        assert st["remote_status"] == "transient_error"
+        assert st["is_transient"] is True
+        # Stored state must NOT be clobbered to terminal "error"
+        assert kaggle_ctl.load_kaggle_state(ws)["remote_status"] == "running"
+        # K7: lease list filtered to kaggle: prefix only
+        assert [row["worker_id"] for row in st["active_leases"]] == ["kaggle:demo:1"]
+    finally:
+        db.close()
 
 
 

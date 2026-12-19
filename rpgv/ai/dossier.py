@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from rpgv.ai.r18 import is_r18_line, r18_predicate_sql
 from rpgv.db import VALID_ROLE_TIERS, ProjectDB
 from rpgv.extract.common import strip_control_codes
 from rpgv.script.speaker import build_cast_file
@@ -28,17 +29,7 @@ _RE_EXPRESSIVE = re.compile(r"[!！?？…♪っッ]")
 
 
 def _is_line_r18(row: dict[str, Any], r18_events: set[tuple[str, int]]) -> bool:
-    pic = (row.get("picture_name") or "").lower()
-    if pic.startswith("ev_") or pic.startswith("cg_") or "_h" in pic:
-        return True
-    txt = (row.get("clean_text") or "") + (row.get("jp_text") or "")
-    if "♡" in txt or "♥" in txt:
-        return True
-    sf = row.get("source_file") or ""
-    eid = row.get("event_id")
-    if eid is not None and not sf.startswith("Scripts.") and (sf, int(eid)) in r18_events:
-        return True
-    return False
+    return is_r18_line(row, r18_events)
 
 
 def _find_r18_events_for_rows(db: ProjectDB, rows: list[dict[str, Any]]) -> set[tuple[str, int]]:
@@ -57,6 +48,7 @@ def _find_r18_events_for_rows(db: ProjectDB, rows: list[dict[str, Any]]) -> set[
     for sf, eid in ev_pairs:
         by_file.setdefault(sf, []).append(eid)
 
+    pred_sql = r18_predicate_sql()
     for sf, eids in by_file.items():
         for i in range(0, len(eids), 200):
             chunk = eids[i : i + 200]
@@ -66,15 +58,7 @@ def _find_r18_events_for_rows(db: ProjectDB, rows: list[dict[str, Any]]) -> set[
                 SELECT DISTINCT event_id
                 FROM lines
                 WHERE source_file = ? AND event_id IN ({ph})
-                  AND (
-                      LOWER(COALESCE(picture_name, '')) LIKE 'ev_%'
-                      OR LOWER(COALESCE(picture_name, '')) LIKE 'cg_%'
-                      OR LOWER(COALESCE(picture_name, '')) LIKE '%_h%'
-                      OR COALESCE(clean_text, '') LIKE '%♡%'
-                      OR COALESCE(clean_text, '') LIKE '%♥%'
-                      OR COALESCE(jp_text, '') LIKE '%♡%'
-                      OR COALESCE(jp_text, '') LIKE '%♥%'
-                  )
+                  AND {pred_sql}
                 """,
                 [sf, *chunk],
             ).fetchall()

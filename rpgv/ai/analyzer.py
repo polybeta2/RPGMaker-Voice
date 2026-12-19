@@ -38,10 +38,21 @@ role_tier, recommended_enabled, persona_summary, ai_reason, voice_caption, sampl
 
 
 _RE_NSFW_LINE = re.compile(
-    r"(?:おちん|ちんぽ|ちんちん|まんこ|おまん|フェラ|パイズリ|精液|射精|イく|イク|絶頂|中出し|"
+    r"(?:おちん|ちんぽ|ちんちん|まんこ|おまん|フェラ|パイズリ|精液|射精|(?<![ァ-ヴーA-Za-z])(?:イく|イク)|絶頂|中出し|"
     r"喘ぎ|おっぱい|陰茎|阴茎|肉棒|射了|高潮|舔|榨精|榨干|爱液|淫水|插进|抽插|交尾|交配|♡|♥)",
     re.IGNORECASE,
 )
+
+
+def _safe_error_label(exc: BaseException) -> str:
+    """Return a URL/key/text-free error label (class + HTTP status code only)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTPStatusError({exc.response.status_code})"
+    return type(exc).__name__
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError, ValueError, json.JSONDecodeError))
 
 
 def _build_user_prompt(entry: dict[str, Any], sample_lines: list[dict[str, Any]], has_images: bool) -> str:
@@ -101,6 +112,7 @@ async def analyze_speakers_with_llm(
             "analyzed": 0,
             "failed": 0,
             "pre_screened": pre_count,
+            "degraded_count": 0,
             "cancelled": False,
             "errors": [],
         }
@@ -118,6 +130,7 @@ async def analyze_speakers_with_llm(
     rate_limit_until = 0.0
     analyzed = 0
     failed = 0
+    degraded_count = 0
     done = 0
     cancelled = False
     errors: list[str] = []
@@ -136,30 +149,57 @@ async def analyze_speakers_with_llm(
         *,
         is_primary: bool,
     ) -> dict[str, Any]:
-        nonlocal rate_limit_until
-        # Auxiliary endpoints (e.g. stricter R18 filters) get 1 fast shot before failing over to primary
-        if not is_primary:
-            raw = await cl.complete_json(
-                system_prompt=_SYSTEM_PROMPT,
-                user_prompt=_build_user_prompt(entry, full_samples, bool(images)),
-                image_paths=images,
-                temperature=0.25,
-            )
-            if not isinstance(raw, dict):
-                raise ValueError("Expected JSON object from LLM.")
-            return raw
+        nonlocal rate_limit_until, degraded_count
+        sid = entry["speaker_id"]
 
-        attempts: list[tuple[list[Path], list[dict[str, Any]]]] = []
+        # Auxiliary endpoints get brief retry on transient errors before failing over to primary
+        if not is_primary:
+            aux_last_exc: Exception | None = None
+            for aux_try in range(2):
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError()
+                try:
+                    raw = await cl.complete_json(
+                        system_prompt=_SYSTEM_PROMPT,
+                        user_prompt=_build_user_prompt(entry, full_samples, bool(images)),
+                        image_paths=images,
+                        temperature=0.25,
+                    )
+                    if not isinstance(raw, dict):
+                        raise ValueError("Expected JSON object from LLM.")
+                    return raw
+                except httpx.HTTPStatusError as exc:
+                    aux_last_exc = exc
+                    if exc.response.status_code in (429, 502, 503, 529) and aux_try == 0:
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
+                except Exception as exc:
+                    aux_last_exc = exc
+                    if _is_transient_error(exc) and aux_try == 0:
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
+            raise aux_last_exc or ValueError("Expected JSON object from LLM.")
+
+        attempts: list[tuple[str, list[Path], list[dict[str, Any]]]] = []
         if images:
-            attempts.append((images, full_samples))
-            attempts.append(([], full_samples))
-            attempts.append(([], sfw_samples))
+            attempts.append(("full_with_images", images, full_samples))
+            attempts.append(("full_no_images", [], full_samples))
+            attempts.append(("sfw_no_images", [], sfw_samples))
         else:
-            attempts.append(([], full_samples))
-            attempts.append(([], sfw_samples))
+            attempts.append(("full_no_images", [], full_samples))
+            attempts.append(("sfw_no_images", [], sfw_samples))
 
         last_exc: Exception | None = None
-        for idx_try, (try_images, try_samples) in enumerate(attempts):
+        max_same_retries = 2
+        for idx_try, (cond_label, try_images, try_samples) in enumerate(attempts):
+            if idx_try > 0 and last_exc is not None:
+                degraded_count += 1
+                errors.append(
+                    f"{sid}: degraded_to={cond_label} after {_safe_error_label(last_exc)}"
+                )
+            transient_try = 0
             for rl_try in range(6):
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError()
@@ -190,6 +230,11 @@ async def analyze_speakers_with_llm(
                     break
                 except Exception as exc:
                     last_exc = exc
+                    if _is_transient_error(exc) and transient_try < max_same_retries:
+                        wait_s = min(5.0, 0.25 * (2 ** transient_try))
+                        transient_try += 1
+                        await asyncio.sleep(wait_s)
+                        continue
                     break
             if idx_try < len(attempts) - 1:
                 await asyncio.sleep(0.5)
@@ -262,7 +307,7 @@ async def analyze_speakers_with_llm(
             except Exception as exc:
                 failed += 1
                 done += 1
-                err_msg = f"{type(exc).__name__}: {str(exc)[:100]}"
+                err_msg = _safe_error_label(exc)
                 errors.append(f"{sid}: {err_msg}")
                 if on_progress:
                     on_progress(done, total, f"{sid} (failed: {err_msg})", None)
@@ -279,6 +324,7 @@ async def analyze_speakers_with_llm(
         "analyzed": analyzed,
         "failed": failed,
         "pre_screened": pre_count,
+        "degraded_count": degraded_count,
         "cancelled": cancelled,
         "errors": errors[:20],
     }

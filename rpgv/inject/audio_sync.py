@@ -2,37 +2,138 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import os
 import shutil
 import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from rpgv.db import ProjectDB
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write bytes via sibling temp file + flush/fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.rpgv.{os.getpid()}.tmp")
+    try:
+        with tmp.open("wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    atomic_write_bytes(path, text.encode(encoding))
+
+
+def load_inject_meta(meta_path: Path) -> dict[str, Any] | None:
+    if not meta_path.exists():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_inject_meta(meta_path: Path, meta: dict[str, Any]) -> None:
+    atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def cleanup_tracked_voice_files(voice_dir: Path, meta: dict[str, Any] | None) -> int:
+    """Remove ONLY voice files/dirs tracked in injection metadata; never destroy pre-existing audio."""
+    if not meta:
+        return 0
+    if not voice_dir.exists():
+        return 0
+    removed = 0
+    voice_root = voice_dir.resolve()
+    for rel in meta.get("created_files") or []:
+        rel_norm = str(rel).replace("\\", "/").lstrip("/")
+        if not rel_norm:
+            continue
+        candidate = (voice_dir / rel_norm).resolve()
+        try:
+            if not candidate.is_relative_to(voice_root):
+                continue
+        except ValueError:
+            continue
+        if candidate.is_file():
+            try:
+                candidate.unlink()
+                removed += 1
+            except OSError:
+                pass
+    # Remove tracked subdirectories deepest-first ONLY when empty
+    tracked_dirs = sorted(
+        {str(d).replace("\\", "/").strip("/") for d in (meta.get("created_dirs") or []) if str(d).strip("/")},
+        key=lambda s: s.count("/"),
+        reverse=True,
+    )
+    for drel in tracked_dirs:
+        candidate = (voice_dir / drel).resolve()
+        try:
+            if not candidate.is_relative_to(voice_root) or candidate == voice_root:
+                continue
+        except ValueError:
+            continue
+        if candidate.is_dir():
+            try:
+                candidate.rmdir()
+            except OSError:
+                pass
+    # Only remove voice_dir itself when the injector created it and it is now empty
+    if not meta.get("voice_dir_existed_before", True) and voice_dir.is_dir():
+        try:
+            voice_dir.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
 def scan_audio_tree(root: Path) -> dict[str, int]:
-    """Fast 2-level os.scandir returning ``{rel_posix: file_size}`` with zero extra stat syscalls on Windows."""
+    """Recursive os.scandir returning ``{rel_posix: file_size}`` with zero extra stat syscalls on Windows."""
     sizes: dict[str, int] = {}
     if not root.exists():
         return sizes
-    try:
-        with os.scandir(root) as top_it:
-            for entry in top_it:
-                if entry.is_dir(follow_symlinks=False):
-                    dname = entry.name
-                    try:
-                        with os.scandir(entry.path) as sub_it:
-                            for f in sub_it:
-                                if f.is_file(follow_symlinks=False):
-                                    sizes[f"{dname}/{f.name}"] = f.stat(follow_symlinks=False).st_size
-                    except OSError:
-                        continue
-                elif entry.is_file(follow_symlinks=False):
-                    sizes[entry.name] = entry.stat(follow_symlinks=False).st_size
-    except OSError:
-        pass
+    stack: list[tuple[str, Path]] = [("", root)]
+    while stack:
+        prefix, cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    rel = f"{prefix}/{entry.name}" if prefix else entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((rel, Path(entry.path)))
+                    elif entry.is_file(follow_symlinks=False):
+                        sizes[rel] = entry.stat(follow_symlinks=False).st_size
+        except OSError:
+            continue
     return sizes
 
 
@@ -67,6 +168,7 @@ def _try_robocopy_fast_path(
     ]
     print(
         f"  [inject] Windows robocopy /MT:{mt} fast-path syncing {expected_count} audio files...",
+        file=sys.stderr,
         flush=True,
     )
     t0 = time.monotonic()
@@ -88,15 +190,30 @@ def _try_robocopy_fast_path(
         print(
             f"  [inject] robocopy completed {expected_count} files in {elapsed:.1f}s "
             f"({expected_count / elapsed:.0f} files/s, rc={proc.returncode})",
+            file=sys.stderr,
             flush=True,
         )
         return True
 
     print(
         f"  [inject] robocopy returned error rc={proc.returncode}; falling back to Python incremental sync",
+        file=sys.stderr,
         flush=True,
     )
     return False
+
+
+def _record_missing_dirs(target_voice_dir: Path, rel_dir: str, created_dirs: set[str] | None) -> None:
+    if created_dirs is None or not rel_dir:
+        return
+    parts = rel_dir.split("/")
+    cur = target_voice_dir
+    acc: list[str] = []
+    for part in parts:
+        acc.append(part)
+        cur = cur / part
+        if not cur.exists():
+            created_dirs.add("/".join(acc))
 
 
 def sync_done_audio(
@@ -108,6 +225,8 @@ def sync_done_audio(
     include_m4a_siblings: bool = False,
     robocopy_threshold: int = 512,
     robocopy_threads: int = 16,
+    created_files: set[str] | None = None,
+    created_dirs: set[str] | None = None,
 ) -> int:
     """Incrementally sync locally-present ``done`` audio files to ``target_voice_dir``.
 
@@ -158,14 +277,18 @@ def sync_done_audio(
     if not by_dir:
         return 0
 
-    # Fast-path: Windows native robocopy when every file in audio_src is wanted (exact-set guarantee)
-    if (
-        os.name == "nt"
-        and local_total_files >= robocopy_threshold
-        and len(src_sizes) == local_total_files
-        and _try_robocopy_fast_path(audio_src, target_voice_dir, local_total_files, threads=robocopy_threads)
-    ):
-        return local_primary
+    # Fast-path: Windows native robocopy when audio_src matches seen_rels as an exact set (zero leakage)
+    if os.name == "nt" and local_total_files >= robocopy_threshold and set(src_sizes.keys()) == seen_rels:
+        preexisting_dst: set[str] = set()
+        if created_files is not None and target_voice_dir.exists():
+            preexisting_dst = set(scan_audio_tree(target_voice_dir).keys())
+        if created_dirs is not None:
+            for parent in by_dir:
+                _record_missing_dirs(target_voice_dir, parent, created_dirs)
+        if _try_robocopy_fast_path(audio_src, target_voice_dir, local_total_files, threads=robocopy_threads):
+            if created_files is not None:
+                created_files.update(seen_rels - preexisting_dst)
+            return local_primary
 
     target_voice_dir.mkdir(parents=True, exist_ok=True)
 
@@ -201,6 +324,7 @@ def sync_done_audio(
                 f"  [inject] synced {synced_files}/{local_total_files} "
                 f"({synced_files * 100.0 / local_total_files:.1f}%) "
                 f"| new={copied_new} cached={skipped_same} | {rate:.0f} files/s ({mb_s:.1f} MB/s) | ETA {eta_s}s",
+                file=sys.stderr,
                 flush=True,
             )
             last_log = now
@@ -210,6 +334,7 @@ def sync_done_audio(
         for parent in sorted(by_dir):
             items = by_dir[parent]
             dst_dir = target_voice_dir / parent if parent else target_voice_dir
+            _record_missing_dirs(target_voice_dir, parent, created_dirs)
             dst_dir.mkdir(parents=True, exist_ok=True)
 
             dst_sizes: dict[str, int] = {}
@@ -228,6 +353,8 @@ def sync_done_audio(
                     skipped_same += 1
                 else:
                     pending.append((audio_src / rel, dst_dir / fname, sz))
+                    if created_files is not None and fname not in dst_sizes:
+                        created_files.add(rel)
 
             for start in range(0, len(pending), 512):
                 sub = pending[start : start + 512]

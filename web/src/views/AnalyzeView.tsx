@@ -1,5 +1,5 @@
 import { ArrowRight, Bot, CheckCircle2, Eye, FileJson, Filter, Settings, Sparkles } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { JobRecord, Speaker, WorkspaceOverview } from "../types";
 
@@ -27,49 +27,63 @@ export function AnalyzeView({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [dossierInfo, setDossierInfo] = useState<{ path: string; count: number; pre: number } | null>(null);
+  const slugRef = useRef(slug);
+  slugRef.current = slug;
+
+  useEffect(() => {
+    setBusy("");
+    setError("");
+    setDossierInfo(null);
+  }, [slug]);
 
   const analyzed = overview.summary.analyzed_speakers;
   const total = overview.summary.speaker_count;
   const recentAnalyzed = speakers.filter((s) => s.analysis_status === "done").slice(0, 8);
 
   const runApiAnalysis = async () => {
+    const targetSlug = slug;
     setBusy("api");
     setError("");
     try {
-      const res = await api.analyzeSpeakers(slug, {
+      const res = await api.analyzeSpeakers(targetSlug, {
         mode: "api",
         min_lines: minLines,
         only_unanalyzed: onlyUnanalyzed,
         with_images: withImages,
         pre_screen_minor: preScreen,
       });
+      if (slugRef.current !== targetSlug) return;
       if (res.job) onJobStarted(res.job as JobRecord);
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy("");
+      if (slugRef.current === targetSlug) setBusy("");
     }
   };
 
   const runDossierExport = async () => {
+    const targetSlug = slug;
     setBusy("dossier");
     setError("");
     try {
-      const res = await api.analyzeSpeakers(slug, {
+      const res = await api.analyzeSpeakers(targetSlug, {
         mode: "dossier",
         min_lines: minLines,
         only_unanalyzed: onlyUnanalyzed,
         pre_screen_minor: preScreen,
       });
+      if (slugRef.current !== targetSlug) return;
       setDossierInfo({
         path: String(res.dossier_path || ""),
         count: Number(res.count || 0),
         pre: Number(res.pre_screened || 0),
       });
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy("");
+      if (slugRef.current === targetSlug) setBusy("");
     }
   };
 

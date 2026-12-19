@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from rpgv.ai.r18 import r18_events_cte_sql
 from rpgv.ai.scene_director import (
     VALID_MOOD_TAGS,
     _SCENE_DIRECTOR_SYSTEM,
@@ -146,9 +147,8 @@ def validate_and_canonicalize_teacher_json(
             continue
 
         why = _clean_jp_phrase(b.get("why"), max_len=28)
-        if not why:
-            issues.append("missing_why")
-        elif _has_cn_leak(why):
+        # TS-11: `why` is optional because runtime sanitizer discards it; still check CN leak when present.
+        if why and _has_cn_leak(why):
             issues.append("cn_leak_why")
 
         mood_ja = _clean_jp_phrase(b.get("mood_ja"), max_len=34)
@@ -185,14 +185,16 @@ def validate_and_canonicalize_teacher_json(
         if beat_has_speaker and valid_aliases and not sm_clean:
             issues.append("empty_speaker_moods")
 
-        clean_beats.append({
+        beat_obj: dict[str, Any] = {
             "start_line_id": s_id,
             "end_line_id": e_id,
-            "why": why,
             "mood_tag": mtag,
             "mood_ja": mood_ja,
             "speaker_moods": sm_clean,
-        })
+        }
+        if why:
+            beat_obj["why"] = why
+        clean_beats.append(beat_obj)
 
     if not clean_beats:
         issues.append("no_valid_beats")
@@ -240,21 +242,10 @@ def _load_workspace_scenes(db_path: Path, game_slug: str) -> list[dict[str, Any]
         bgm_expr = "COALESCE(l.bgm_name, '')" if "bgm_name" in cols else "''"
         cue_expr = "COALESCE(l.scene_cues, '')" if "scene_cues" in cols else "''"
 
+        r18_cte = r18_events_cte_sql()
         cand = conn.execute(
-            """
-            WITH r18_events AS (
-                SELECT DISTINCT source_file, event_id
-                FROM lines
-                WHERE event_id IS NOT NULL
-                  AND source_file NOT LIKE 'Scripts.%'
-                  AND (
-                      LOWER(COALESCE(picture_name, '')) LIKE 'ev_%'
-                      OR LOWER(COALESCE(picture_name, '')) LIKE 'cg_%'
-                      OR LOWER(COALESCE(picture_name, '')) LIKE '%_h%'
-                      OR COALESCE(jp_text, '') LIKE '%♡%'
-                      OR COALESCE(jp_text, '') LIKE '%♥%'
-                  )
-            )
+            f"""
+            {r18_cte}
             SELECT l.source_file, l.event_id, l.page_index,
                    COUNT(*) AS enabled_cnt,
                    MAX(CASE WHEN re.event_id IS NOT NULL THEN 1 ELSE 0 END) AS is_r18
@@ -338,41 +329,140 @@ def _load_workspace_scenes(db_path: Path, game_slug: str) -> list[dict[str, Any]
         conn.close()
 
 
-def _dedup_scenes(scenes: list[dict[str, Any]], forced_keep_uids: set[str]) -> list[dict[str, Any]]:
-    """Deduplicate identical and >=80% subset scenes (keeping forced eval scenes intact)."""
+def _scene_shingles(sc: dict[str, Any]) -> set[str]:
+    sh = sc.get("shingles")
+    if isinstance(sh, set):
+        return sh
+    rows = sc.get("rows") or []
+    return {_norm_line_sig(x) for x in rows if str(x.get("jp_text") or "").strip()}
+
+
+def _scene_fp(sc: dict[str, Any]) -> str:
+    fp = sc.get("fp")
+    if isinstance(fp, str) and fp:
+        return fp
+    rows = sc.get("rows") or []
+    voiced_sigs = [_norm_line_sig(x) for x in rows if str(x.get("jp_text") or "").strip()]
+    return hashlib.sha1("\n".join(voiced_sigs).encode("utf-8")).hexdigest()[:16]
+
+
+def _dedup_scenes(
+    scenes: list[dict[str, Any]],
+    forced_keep_uids: set[str],
+    *,
+    overlap_threshold: float = 0.78,
+) -> list[dict[str, Any]]:
+    """Deduplicate identical and >=78% subset scenes bidirectionally (keeping forced eval scenes intact).
+
+    Containment is checked in BOTH directions relative to the smaller shingle set:
+    `cnt / min(len(candidate_shingles), len(kept_shingles)) >= overlap_threshold`.
+    """
     # Sort forced first, then longest first
     ordered = sorted(
         scenes,
         key=lambda sc: (0 if sc["scene_uid"] in forced_keep_uids else 1, -sc["n_lines"], sc["scene_uid"]),
     )
     kept: list[dict[str, Any]] = []
+    kept_shingles: list[set[str]] = []
     seen_fp: set[str] = set()
     sig_to_idx: dict[str, list[int]] = defaultdict(list)
 
     for sc in ordered:
         is_forced = sc["scene_uid"] in forced_keep_uids
-        if not is_forced and sc["fp"] in seen_fp:
+        fp = _scene_fp(sc)
+        if not is_forced and fp in seen_fp:
             continue
-        sh = sc["shingles"]
+        sh = _scene_shingles(sc)
         is_dup = False
         if not is_forced and len(sh) >= 3:
             hits: Counter[int] = Counter()
             for s in sh:
                 for ki in sig_to_idx.get(s, ()):
                     hits[ki] += 1
-            thresh = max(2, int(len(sh) * 0.78))
-            for ki, cnt in hits.most_common(4):
-                if cnt >= thresh:
+            for ki, cnt in hits.items():
+                if cnt < 2:
+                    continue
+                k_sh = kept_shingles[ki]
+                min_len = min(len(sh), len(k_sh))
+                if min_len <= 0:
+                    continue
+                cand_in_kept = cnt / len(sh)
+                kept_in_cand = cnt / len(k_sh)
+                if max(cand_in_kept, kept_in_cand) >= overlap_threshold and cnt >= max(2, int(min_len * overlap_threshold)):
                     is_dup = True
                     break
         if is_dup:
             continue
         idx = len(kept)
         kept.append(sc)
-        seen_fp.add(sc["fp"])
+        kept_shingles.append(sh)
+        seen_fp.add(fp)
         for s in sh:
             sig_to_idx[s].append(idx)
     return kept
+
+
+def check_cross_split_leakage(
+    train_scenes: list[dict[str, Any]],
+    eval_scenes: list[dict[str, Any]],
+    *,
+    max_overlap_ratio: float = 0.78,
+) -> list[dict[str, Any]]:
+    """Verify zero UID, exact fingerprint, or bidirectional shingle leakage between train and eval splits."""
+    violations: list[dict[str, Any]] = []
+    train_uids = {str(s["scene_uid"]) for s in train_scenes}
+    train_fp_map: dict[str, list[str]] = defaultdict(list)
+    sig_to_train: dict[str, list[int]] = defaultdict(list)
+    train_sh_list: list[set[str]] = []
+
+    for ti, ts in enumerate(train_scenes):
+        t_uid = str(ts["scene_uid"])
+        train_fp_map[_scene_fp(ts)].append(t_uid)
+        t_sh = _scene_shingles(ts)
+        train_sh_list.append(t_sh)
+        for s in t_sh:
+            sig_to_train[s].append(ti)
+
+    for es in eval_scenes:
+        e_uid = str(es["scene_uid"])
+        if e_uid in train_uids:
+            violations.append({"type": "uid_overlap", "eval_uid": e_uid, "train_uid": e_uid, "ratio": 1.0})
+            continue
+        e_fp = _scene_fp(es)
+        if e_fp in train_fp_map:
+            violations.append({
+                "type": "exact_fp_overlap",
+                "eval_uid": e_uid,
+                "train_uid": train_fp_map[e_fp][0],
+                "ratio": 1.0,
+            })
+            continue
+        e_sh = _scene_shingles(es)
+        if len(e_sh) < 3:
+            continue
+        hits: Counter[int] = Counter()
+        for s in e_sh:
+            for ti in sig_to_train.get(s, ()):
+                hits[ti] += 1
+        for ti, cnt in hits.items():
+            if cnt < 2:
+                continue
+            t_sh = train_sh_list[ti]
+            min_len = min(len(e_sh), len(t_sh))
+            if min_len <= 0:
+                continue
+            ratio = cnt / min_len
+            if ratio >= max_overlap_ratio:
+                violations.append({
+                    "type": "shingle_containment",
+                    "eval_uid": e_uid,
+                    "train_uid": str(train_scenes[ti]["scene_uid"]),
+                    "shared_lines": cnt,
+                    "min_len": min_len,
+                    "ratio": round(ratio, 4),
+                })
+                break
+    return violations
 
 
 def _length_bucket(n_lines: int) -> str:
@@ -528,6 +618,14 @@ def build_manifests(
     train_r18 = _stratified_pick(r18_train_pool, train_r18_n, rng, prefer_cross_game=True)
     train_set = train_sfw + train_r18
     rng.shuffle(train_set)
+
+    # TS-03: Final post-build cross-split leakage guard (fail build if any eval scene is covered by train)
+    leak_violations = check_cross_split_leakage(train_set, eval_set, max_overlap_ratio=0.78)
+    if leak_violations:
+        sample = leak_violations[:5]
+        raise RuntimeError(
+            f"Cross-split train/eval leakage detected ({len(leak_violations)} violations): {sample}"
+        )
 
     def _serialize(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out = []

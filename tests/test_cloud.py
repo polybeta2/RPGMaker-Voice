@@ -199,3 +199,70 @@ def test_supporting_non_r18_filter_and_locked_voice(tmp_path: Path):
             require_locked_voice=True,
         )
         assert [g["dedup_key"] for g in r18_groups] == ["dk_supp_r18"]
+
+
+def test_colab_session_validation_and_v4_no_proxy_defense(tmp_path: Path, monkeypatch):
+    import pytest
+
+    from rpgv.cloud.colab_ctl import _validate_session_name, save_cloud_state
+    from rpgv.cloud.remote_batch import _make_persistent_dl_client
+    from rpgv.config import CloudState
+
+    assert _validate_session_name("rpgvoice-gpu-1") == "rpgvoice-gpu-1"
+    for bad in ("bad;rm -rf /", "a b", "../escape", ""):
+        with pytest.raises(ValueError):
+            _validate_session_name(bad)
+
+    state_file = tmp_path / ".cloud_state.json"
+    st = CloudState(session="s1", gpu="L4", mode="synth", url="http://127.0.0.1:8088", api_key="secret")
+    save_cloud_state(st, state_file)
+    assert state_file.exists()
+
+    # V4: broken NO_PROXY=[::1] must not crash client construction
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,[::1]")
+    cli = _make_persistent_dl_client(2)
+    cli.close()
+    tc = IrodoriTTSClient("https://demo.trycloudflare.com", "k")
+    asyncio.run(tc.close())
+
+
+def test_tts_client_quality_gate_blocks_publish(tmp_path: Path, monkeypatch):
+    from rpgv.cloud import tts_client
+
+    out_ogg = tmp_path / "audio" / "alice" / "dk_bad.ogg"
+    calls = {"stage": 0}
+
+    def fake_process(_tmp_in: Path, staged_ogg: Path, also_m4a: bool = False):
+        calls["stage"] += 1
+        staged_ogg.write_bytes(b"OggS-silent")
+        return 1000, -70.0  # near_silence -> rejected by quality gate
+
+    monkeypatch.setattr(tts_client, "process_wav_to_ogg", fake_process)
+    with ProjectDB(tmp_path / "project.db") as db:
+        db.init_schema()
+        db.upsert_speaker("alice", "Alice", enabled=True)
+        db.insert_lines([
+            {
+                "loc_key": "map:001:ev:1:pg:0:idx:0",
+                "source_file": "Map001.json",
+                "cmd_index": 0,
+                "raw_text": "こんにちは",
+                "clean_text": "こんにちは",
+                "text_hash": "0001",
+                "speaker_id": "alice",
+                "jp_text": "こんにちは",
+                "tts_text": "こんにちは",
+                "dedup_key": "dk_bad",
+                "status": "prepared",
+            }
+        ])
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, content=b"RIFF" + b"\x00" * 128))
+        async def _run():
+            async with IrodoriTTSClient("http://127.0.0.1:8088", "k", transport=transport) as cli:
+                return await run_batch_synthesis(db, tmp_path, cli, max_retries=0)
+        res = asyncio.run(_run())
+        assert res["failed"] == 1
+        assert calls["stage"] == 1
+        assert not out_ogg.exists()
+        assert list((tmp_path / "audio" / "alice").glob(".stage_*")) == []

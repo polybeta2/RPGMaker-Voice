@@ -138,8 +138,79 @@ def test_autodl_cli_and_api_routes(tmp_path: Path):
 
     app = create_app(workspaces_root=tmp_path, env_path=tmp_path / ".env")
     with TestClient(app) as client:
-        r = client.get("/api/autodl/status")
+        r = client.get("/api/autodl/status", headers={"X-RPGV-Token": app.state.auth_token})
         assert r.status_code == 200
         body = r.json()
         assert "ssh" in body
         assert body["ssh"]["available"] == detect_ssh_backend()["available"]
+
+
+def test_autodl_import_rejects_traversal_and_dedups_replays(tmp_path: Path):
+    ws = tmp_path / "ws_sec"
+    ws.mkdir()
+    db = ProjectDB(ws / "project.db")
+    db.init_schema()
+    try:
+        db.upsert_speaker("alice", "Alice", enabled=True)
+        db.insert_lines([
+            {
+                "loc_key": "Map001::ev=1::pg=0::cmd=0",
+                "source_file": "Map001.json",
+                "map_id": 1,
+                "event_id": 1,
+                "page_index": 0,
+                "cmd_index": 0,
+                "raw_text": "こんにちは",
+                "clean_text": "こんにちは",
+                "text_hash": "0123456789abcdef",
+                "status": "prepared",
+            }
+        ])
+        db.conn.execute(
+            "UPDATE lines SET speaker_id='alice', jp_text='こんにちは', tts_text='こんにちは', dedup_key='dk_001'"
+        )
+        db.conn.commit()
+        db.claim_synth_leases(["dk_001"], "autodl:job1")
+
+        # Traversal tar must fail before creating files outside audio_root
+        import io as _io
+        bad_tar = tmp_path / "bad.tar"
+        with tarfile.open(bad_tar, "w") as tf:
+            rj = json.dumps([{"dedup_key": "dk_001", "ok": True, "relpath": "../evil.ogg", "duration_ms": 100}]).encode("utf-8")
+            ti = tarfile.TarInfo("results.json")
+            ti.size = len(rj)
+            tf.addfile(ti, _io.BytesIO(rj))
+            ogg = b"OggS"
+            oi = tarfile.TarInfo("../evil.ogg")
+            oi.size = len(ogg)
+            tf.addfile(oi, _io.BytesIO(ogg))
+        with pytest.raises(ValueError):
+            _import_part_tar(db, ws / "audio", bad_tar, worker_id="autodl:job1")
+        assert not (ws / "evil.ogg").exists()
+
+        # Valid tar imported twice must count ok=1 first, then ok=0 on replay (A7)
+        good_tar = tmp_path / "good.tar"
+        with tarfile.open(good_tar, "w") as tf:
+            rj = json.dumps([{"dedup_key": "dk_001", "ok": True, "relpath": "alice/dk_001.ogg", "duration_ms": 500}]).encode("utf-8")
+            ti = tarfile.TarInfo("results.json")
+            ti.size = len(rj)
+            tf.addfile(ti, _io.BytesIO(rj))
+            ogg = b"OggS_ok"
+            oi = tarfile.TarInfo("alice/dk_001.ogg")
+            oi.size = len(ogg)
+            tf.addfile(oi, _io.BytesIO(ogg))
+        assert _import_part_tar(db, ws / "audio", good_tar, worker_id="autodl:job1") == (1, 0, 500)
+        assert _import_part_tar(db, ws / "audio", good_tar, worker_id="autodl:job1") == (0, 0, 0)
+    finally:
+        db.close()
+
+
+def test_autodl_stop_refuses_missing_credentials(tmp_path: Path):
+    from rpgv.cloud.autodl_ctl import stop_autodl_worker
+
+    ws = tmp_path / "ws_stop"
+    ws.mkdir()
+    res = stop_autodl_worker(ws, host="", port=22, user="", password="")
+    assert res["ok"] is False
+    assert res["remote_killed"] is False
+    assert res["leases_released"] == 0

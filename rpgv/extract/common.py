@@ -12,7 +12,9 @@ _RE_SPEAKER_TAG = re.compile(r"\\n<([^>]+)>", re.IGNORECASE)
 _RE_ACTOR_VAR = re.compile(r"\\N\[(\d+)\]", re.IGNORECASE)
 _RE_CONTROL_PARAM = re.compile(r"\\(?:C|I|V|P|G|PX|PY|FS|FN|OC|OW|S)\[[^\]]*\]", re.IGNORECASE)
 _RE_CONTROL_SIMPLE = re.compile(r"\\[\.\|\!\^\{\}\$\>\<\\]")
-_RE_WHITESPACE = re.compile(r"\s+")
+_WS_CLASS = r"\s\u00a0\u3000\u2000-\u200a\u202f\u205f\u1680\u2028\u2029\ufeff"
+_RE_WHITESPACE = re.compile(rf"[{_WS_CLASS}]+")
+_RE_WS_TRIM = re.compile(rf"^[{_WS_CLASS}]+|[{_WS_CLASS}]+$")
 # Pure punctuation / symbols / whitespace / ASCII digits
 _RE_NON_CONTENT = re.compile(
     r"^[\s\d\W_…・。、！？!?ー―─━－\-~～「」『』（）()【】\[\]\"'.,:;<>/*+=#%@&^|]+$"
@@ -134,7 +136,8 @@ def normalize_for_hash(text: str) -> str:
     s = _RE_SPEAKER_TAG.sub("", text)
     s = _RE_CONTROL_PARAM.sub("", s)
     s = _RE_CONTROL_SIMPLE.sub("", s)
-    s = _RE_WHITESPACE.sub(" ", s).strip()
+    s = _RE_WHITESPACE.sub(" ", s)
+    s = _RE_WS_TRIM.sub("", s)
     return s
 
 
@@ -319,7 +322,7 @@ def extract_command_list(
                     raw_speaker=raw_speaker,
                     raw_text=raw_text,
                     clean_text=clean_text,
-                    text_hash=fnv1a_djb2_hash(clean_text or raw_text),
+                    text_hash=fnv1a_djb2_hash(raw_text),
                     skip_reason=skip_reason,
                 )
             )
@@ -352,7 +355,7 @@ def extract_command_list(
                     raw_speaker=inline_speaker,
                     raw_text=raw_text,
                     clean_text=clean_text,
-                    text_hash=fnv1a_djb2_hash(clean_text or raw_text),
+                    text_hash=fnv1a_djb2_hash(raw_text),
                     skip_reason=skip_reason,
                 )
             )

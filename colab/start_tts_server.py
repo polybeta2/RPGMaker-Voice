@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -201,31 +202,65 @@ def main() -> None:
         inst_env["IRODORI_PORT"] = str(port)
         # Share the primary log path for port 8088 (warm-adopt checks server.log), suffix extra instances
         log_path = SERVER_LOG if idx == 0 else (WORK_DIR / f"server_{port}.log")
-        log_f = log_path.open("wb")
         entry_args = (
             [str(patch_script)]
             if use_patch
             else ["-m", "irodori_openai_tts"]
         )
-        proc = subprocess.Popen(
-            [
-                uv_bin,
-                "run",
-                "--no-sync",
-                "python",
-                *entry_args,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-            ],
-            cwd=str(SERVER_DIR),
-            env=inst_env,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with log_path.open("wb") as log_f:
+            proc = subprocess.Popen(
+                [
+                    uv_bin,
+                    "run",
+                    "--no-sync",
+                    "python",
+                    *entry_args,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                ],
+                cwd=str(SERVER_DIR),
+                env=inst_env,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         return proc, log_path
+
+    def _terminate_instance(port: int, proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        print(f"[warn] Terminating unready TTS instance on port {port} (pid={proc.pid})...", file=sys.stderr, flush=True)
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except ProcessLookupError:
+            return
+        except Exception as exc:
+            print(f"[warn] SIGTERM failed for port {port} (pid={proc.pid}): {exc}", file=sys.stderr, flush=True)
+        try:
+            proc.wait(timeout=8.0)
+            print(f"[warn] Terminated unready TTS instance on port {port} (rc={proc.returncode})", file=sys.stderr, flush=True)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        print(f"[warn] Escalating to SIGKILL for unready TTS instance on port {port} (pid={proc.pid})", file=sys.stderr, flush=True)
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            return
+        except Exception as exc:
+            print(f"[warn] SIGKILL failed for port {port} (pid={proc.pid}): {exc}", file=sys.stderr, flush=True)
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            pass
 
     def _wait_ports_ready(proc_map: dict[int, tuple[subprocess.Popen, Path]], timeout_sec: float = 240.0) -> list[int]:
         deadline = time.time() + timeout_sec
@@ -265,6 +300,7 @@ def main() -> None:
     proc0, log0 = _spawn_instance(ports[0], 0)
     ready_ports = _wait_ports_ready({ports[0]: (proc0, log0)}, timeout_sec=240.0)
     if ports[0] not in ready_ports:
+        _terminate_instance(ports[0], proc0)
         print("[ERROR] Primary Irodori-TTS-Server (port 8088) failed to start.", file=sys.stderr)
         if log0.exists():
             print(log0.read_text(encoding="utf-8", errors="ignore")[-3000:], file=sys.stderr)
@@ -276,10 +312,19 @@ def main() -> None:
         for idx in range(1, len(ports)):
             extra_procs[ports[idx]] = _spawn_instance(ports[idx], idx)
         extra_ready = _wait_ports_ready(extra_procs, timeout_sec=120.0)
+        unready_extras = sorted(p for p in extra_procs if p not in extra_ready)
+        for p_num in unready_extras:
+            pr, lpath = extra_procs[p_num]
+            _terminate_instance(p_num, pr)
+            if lpath.exists():
+                tail = lpath.read_text(encoding="utf-8", errors="ignore")[-1500:]
+                if tail.strip():
+                    print(f"[warn] Unready TTS instance log tail (port {p_num}):\n{tail}", file=sys.stderr, flush=True)
         ready_ports = sorted(set(ready_ports) | set(extra_ready))
         if len(ready_ports) < len(ports):
             print(
-                f"[warn] Started {len(ready_ports)}/{len(ports)} TTS instances (active ports={ready_ports}); continuing cleanly.",
+                f"[warn] Started {len(ready_ports)}/{len(ports)} TTS instances (active ports={ready_ports}); "
+                f"terminated unready ports={unready_extras}; continuing cleanly.",
                 flush=True,
             )
 

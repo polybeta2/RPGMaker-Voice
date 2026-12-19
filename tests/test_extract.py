@@ -205,3 +205,44 @@ def test_extract_native_director_signals_mv_and_rgss(tmp_path: Path):
     assert len(rgss_lines) == 1
     assert rgss_lines[0].bgm_name == "boss_alice1"
     assert rgss_lines[0].scene_cues == "balloon:anger"
+
+
+def test_unescape_ruby_double_quoted_single_pass():
+    from rpgv.extract.rgss import _unescape_ruby_double_quoted
+
+    assert _unescape_ruby_double_quoted(r"\\n") == r"\n"
+    assert _unescape_ruby_double_quoted(r"\n") == "\n"
+    assert _unescape_ruby_double_quoted(r"\r\n") == "\r\n"
+    assert _unescape_ruby_double_quoted(r"\t\"ok\"\\") == '\t"ok"\\'
+    assert _unescape_ruby_double_quoted(r"\u3042") == "あ"
+    assert _unescape_ruby_double_quoted(r"\u{3042 3044}") == "あい"
+    assert _unescape_ruby_double_quoted(r"\x41") == "A"
+    assert _unescape_ruby_double_quoted(r"\xE3\x81\x82") == "あ"
+
+
+def test_extract_command_list_hashes_raw_text(tmp_path: Path):
+    raw = r"\C[2]\N[1]さん、\V[3]個！\."
+    (tmp_path / "Actors.json").write_text(json.dumps([None, {"id": 1, "name": "ルカ"}]), encoding="utf-8")
+    map1 = {
+        "events": [
+            None,
+            {
+                "id": 1,
+                "pages": [
+                    {
+                        "list": [
+                            {"code": 101, "parameters": ["", 0, 0, 2]},
+                            {"code": 401, "parameters": [raw]},
+                            {"code": 0, "parameters": []},
+                        ]
+                    }
+                ],
+            },
+        ]
+    }
+    (tmp_path / "Map001.json").write_text(json.dumps(map1), encoding="utf-8")
+    (tmp_path / "CommonEvents.json").write_text(json.dumps([None]), encoding="utf-8")
+    lines, _ = extract_mv_mz(tmp_path)
+    assert len(lines) == 1
+    assert lines[0].clean_text == "ルカさん、個！"
+    assert lines[0].text_hash == fnv1a_djb2_hash(raw)

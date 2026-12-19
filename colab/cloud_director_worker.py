@@ -32,6 +32,7 @@ import argparse
 import concurrent.futures
 import gc
 import gzip
+import inspect
 import json
 import os
 import platform
@@ -44,7 +45,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 T_START = time.time()
@@ -305,6 +306,52 @@ def _rolling_summary_from_obj(obj: dict[str, Any] | None) -> str:
     return s_mood or mja
 
 
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    """Safely extract a tar archive, preventing path traversal and special files."""
+    if "filter" in inspect.signature(tf.extractall).parameters:
+        tf.extractall(path=dest, filter="data")
+        return
+    dest_resolved = dest.resolve()
+    safe_members: list[tarfile.TarInfo] = []
+    for m in tf.getmembers():
+        if m.issym() or m.islnk() or m.isdev() or m.isfifo() or not (m.isfile() or m.isdir()):
+            raise ValueError(f"Unsafe archive member type: {m.name}")
+        if m.linkname:
+            raise ValueError(f"Unsafe archive link target on member: {m.name}")
+        mp = Path(m.name)
+        pp = PurePosixPath(m.name)
+        if mp.is_absolute() or pp.is_absolute() or ".." in mp.parts or ".." in pp.parts:
+            raise ValueError(f"Unsafe archive member path: {m.name}")
+        target = (dest_resolved / m.name).resolve()
+        if not target.is_relative_to(dest_resolved):
+            raise ValueError(f"Archive member escapes destination: {m.name}")
+        safe_members.append(m)
+    tf.extractall(path=dest, members=safe_members)
+
+
+def _write_json_gz_atomic(out_p: Path, payload: dict[str, Any], compresslevel: int = 6) -> None:
+    """Atomically write a gzipped JSON file via sibling `.tmp` + `os.replace`."""
+    tmp_p = out_p.with_name(f"{out_p.name}.tmp")
+    try:
+        with gzip.open(tmp_p, "wt", encoding="utf-8", compresslevel=compresslevel) as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_p, out_p)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
+
+
+def _write_json_atomic(out_p: Path, payload: Any, *, indent: int | None = None) -> None:
+    """Atomically write a JSON file via sibling `.tmp` + `os.replace`."""
+    tmp_p = out_p.with_name(f"{out_p.name}.tmp")
+    try:
+        tmp_p.write_text(json.dumps(payload, indent=indent, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_p, out_p)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
+
+
 def _resolve_adapter_url(adapter_ref: str) -> str:
     """If `adapter_ref` is an HTTP(S) .tar.gz URL (e.g. GitHub Release), download & extract once into TMP_DIR."""
     ref = (adapter_ref or "").strip()
@@ -320,11 +367,7 @@ def _resolve_adapter_url(adapter_ref: str) -> str:
     t0 = time.monotonic()
     urllib.request.urlretrieve(ref, str(tgz))
     with tarfile.open(tgz, "r:gz") as tf:
-        for m in tf.getmembers():
-            mp = Path(m.name)
-            if mp.is_absolute() or ".." in mp.parts:
-                raise ValueError(f"Unsafe archive member: {m.name}")
-        tf.extractall(path=dst)
+        _safe_extract_tar(tf, dst)
     tgz.unlink(missing_ok=True)
     print(f"[cloud-director] Extracted LoRA archive in {time.monotonic() - t0:.1f}s", flush=True)
     if not (dst / "adapter_config.json").exists():
@@ -349,7 +392,7 @@ def _prepare_llama_cpp_and_gguf(base_model: str, adapter_ref: str, gguf_quant: s
             p = TMP_DIR / name
             urllib.request.urlretrieve(url, str(p))
             with tarfile.open(p, "r:gz") as tf:
-                tf.extractall(path=bin_root)
+                _safe_extract_tar(tf, bin_root)
             p.unlink(missing_ok=True)
         srv = next(bin_root.rglob("llama-server"), None)
         if srv is None:
@@ -641,6 +684,7 @@ def _run_llama_director(
     part_idx = 0
     total_done = 0
     total_ok = 0
+    total_fail = 0
     total_gen_tokens = 0
     overflow_retries: list[dict[str, Any]] = []
     stopped_early = False
@@ -650,18 +694,16 @@ def _run_llama_director(
         if not completed_buf:
             return
         out_p = out_dir / f"director_part_llama_{part_idx:04d}.json.gz"
-        with gzip.open(out_p, "wt", encoding="utf-8", compresslevel=6) as f:
-            json.dump(
-                {
-                    "schema_version": 1,
-                    "model_used": model_used_label,
-                    "backend": f"llama.cpp:{gguf_quant}",
-                    "scenes": completed_buf,
-                },
-                f,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+        _write_json_gz_atomic(
+            out_p,
+            {
+                "schema_version": 1,
+                "model_used": model_used_label,
+                "backend": f"llama.cpp:{gguf_quant}",
+                "scenes": completed_buf,
+            },
+            compresslevel=6,
+        )
         part_idx += 1
         completed_buf = []
 
@@ -674,7 +716,7 @@ def _run_llama_director(
         base_port: int,
         defer_ctx_overflow: bool,
     ) -> None:
-        nonlocal total_done, total_ok, total_gen_tokens, stopped_early
+        nonlocal total_done, total_ok, total_fail, total_gen_tokens, stopped_early
         if not scenes_list or stopped_early:
             return
 
@@ -709,91 +751,106 @@ def _run_llama_director(
                         stop_flag[0] = True
                         work_q.task_done()
                         return
-                    w0 = sc["windows"][0]
-                    mnew = _adaptive_max_new(int(sc.get("n_lines") or len(w0.get("line_ids") or [])), cap=max_new_cap)
-                    obj, ctoks, err = pool.complete(port, system_prompt, w0["user_prompt"], mnew, timeout_sec=600.0)
-                    # Single fast retry on transient error (not exceed_ctx)
-                    if (obj is None or not obj.get("beats")) and err != "exceed_ctx":
-                        obj2, ctoks2, err2 = pool.complete(
-                            port, system_prompt, w0["user_prompt"], min(max_new_cap, mnew + 256), timeout_sec=600.0
+                    ctoks = 0
+                    obj: dict[str, Any] | None = None
+                    err = ""
+                    try:
+                        w0 = sc["windows"][0]
+                        mnew = _adaptive_max_new(
+                            int(sc.get("n_lines") or len(w0.get("line_ids") or [])), cap=max_new_cap
                         )
-                        ctoks += ctoks2
-                        if isinstance(obj2, dict) and obj2.get("beats"):
-                            obj, err = obj2, ""
-                        else:
-                            err = err2 or err
-                    res_q.put((sc, obj, ctoks, err))
-                    work_q.task_done()
+                        obj, ctoks, err = pool.complete(port, system_prompt, w0["user_prompt"], mnew, timeout_sec=600.0)
+                        # Single fast retry on transient error (not exceed_ctx)
+                        if (obj is None or not obj.get("beats")) and err != "exceed_ctx":
+                            obj2, ctoks2, err2 = pool.complete(
+                                port, system_prompt, w0["user_prompt"], min(max_new_cap, mnew + 256), timeout_sec=600.0
+                            )
+                            ctoks += ctoks2
+                            if isinstance(obj2, dict) and obj2.get("beats"):
+                                obj, err = obj2, ""
+                            else:
+                                err = err2 or err
+                    except Exception as exc:
+                        obj = None
+                        err = f"worker_exc:{type(exc).__name__}:{str(exc)[:160]}"
+                    finally:
+                        res_q.put((sc, obj, ctoks, err))
+                        work_q.task_done()
 
             threads_total = n_gpus * np_per_gpu
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=threads_total)
-            futs = []
-            for gi, port in enumerate(pool.ports):
-                for _ in range(np_per_gpu):
-                    futs.append(ex.submit(_worker, port))
+            futs: list[concurrent.futures.Future[None]] = []
+            try:
+                for gi, port in enumerate(pool.ports):
+                    for _ in range(np_per_gpu):
+                        futs.append(ex.submit(_worker, port))
 
-            expected = len(scenes_list)
-            received = 0
-            last_log = time.monotonic()
-            while received < expected:
-                if stop_flag[0] and all(f.done() for f in futs) and res_q.empty():
-                    stopped_early = True
-                    break
-                try:
-                    sc, obj, ctoks, err = res_q.get(timeout=2.0)
-                except queue.Empty:
-                    if all(f.done() for f in futs) and res_q.empty():
+                expected = len(scenes_list)
+                received = 0
+                last_log = time.monotonic()
+                while received < expected:
+                    if stop_flag[0] and all(f.done() for f in futs) and res_q.empty():
+                        stopped_early = True
                         break
-                    continue
-                received += 1
-                total_gen_tokens += ctoks
-
-                if err == "exceed_ctx" and defer_ctx_overflow:
-                    overflow_retries.append(sc)
-                    continue
-
-                w0 = sc["windows"][0]
-                ok = isinstance(obj, dict) and bool(obj.get("beats"))
-                if ok:
-                    total_ok += 1
-                total_done += 1
-                completed_buf.append({
-                    "scene_key": sc["scene_key"],
-                    "source_file": sc["source_file"],
-                    "event_id": sc["event_id"],
-                    "page_index": sc["page_index"],
-                    "windows": [
-                        {
-                            "window_idx": 0,
-                            "alias_to_spk": w0["alias_to_spk"],
-                            "line_ids": w0["line_ids"],
-                            "raw_json": obj if ok else None,
-                        }
-                    ],
-                })
-                if len(completed_buf) >= checkpoint_scenes:
-                    _flush_part()
-                now = time.monotonic()
-                if now - last_log >= 30.0 or total_done == len(all_scenes):
-                    last_log = now
-                    dt = max(0.1, now - t0)
-                    rate = total_done / dt
-                    tok_rate = total_gen_tokens / dt
-                    rem_min = max(0.0, (len(all_scenes) - total_done) / max(1e-6, rate) / 60.0)
-                    print(
-                        f"[llama:{tag}] scenes={total_done}/{len(all_scenes)} ok={total_ok} "
-                        f"({100.0 * total_ok / max(1, total_done):.1f}%) | "
-                        f"rate={rate:.3f} sc/s ({tok_rate:.1f} tok/s) | ETA={rem_min:.1f}m",
-                        flush=True,
-                    )
                     try:
-                        (out_dir / "director_progress.json").write_text(
-                            json.dumps(
+                        sc, obj, ctoks, err = res_q.get(timeout=2.0)
+                    except queue.Empty:
+                        if all(f.done() for f in futs) and res_q.empty():
+                            break
+                        continue
+                    received += 1
+                    total_gen_tokens += ctoks
+
+                    if err == "exceed_ctx" and defer_ctx_overflow:
+                        overflow_retries.append(sc)
+                        continue
+
+                    w0 = sc["windows"][0]
+                    ok = isinstance(obj, dict) and bool(obj.get("beats"))
+                    if ok:
+                        total_ok += 1
+                    else:
+                        total_fail += 1
+                    total_done += 1
+                    win_entry: dict[str, Any] = {
+                        "window_idx": 0,
+                        "alias_to_spk": w0["alias_to_spk"],
+                        "line_ids": w0["line_ids"],
+                        "raw_json": obj if ok else None,
+                    }
+                    if not ok and err:
+                        win_entry["error"] = err
+                    completed_buf.append({
+                        "scene_key": sc["scene_key"],
+                        "source_file": sc["source_file"],
+                        "event_id": sc["event_id"],
+                        "page_index": sc["page_index"],
+                        "windows": [win_entry],
+                    })
+                    if len(completed_buf) >= checkpoint_scenes:
+                        _flush_part()
+                    now = time.monotonic()
+                    if now - last_log >= 30.0 or total_done == len(all_scenes):
+                        last_log = now
+                        dt = max(0.1, now - t0)
+                        rate = total_done / dt
+                        tok_rate = total_gen_tokens / dt
+                        rem_min = max(0.0, (len(all_scenes) - total_done) / max(1e-6, rate) / 60.0)
+                        print(
+                            f"[llama:{tag}] scenes={total_done}/{len(all_scenes)} ok={total_ok} fail={total_fail} "
+                            f"({100.0 * total_ok / max(1, total_done):.1f}%) | "
+                            f"rate={rate:.3f} sc/s ({tok_rate:.1f} tok/s) | ETA={rem_min:.1f}m",
+                            flush=True,
+                        )
+                        try:
+                            _write_json_atomic(
+                                out_dir / "director_progress.json",
                                 {
                                     "stage": tag,
                                     "scenes_done": total_done,
                                     "scenes_total": len(all_scenes),
                                     "scenes_ok": total_ok,
+                                    "scenes_failed": total_fail,
                                     "gen_tokens": total_gen_tokens,
                                     "elapsed_sec": round(dt, 1),
                                     "scenes_per_sec": round(rate, 3),
@@ -801,14 +858,27 @@ def _run_llama_director(
                                     "eta_min": round(rem_min, 1),
                                     "updated_epoch": round(time.time(), 1),
                                 },
-                                ensure_ascii=False,
-                            ),
-                            encoding="utf-8",
-                        )
-                    except Exception:
-                        pass
-
-            ex.shutdown(wait=True)
+                            )
+                        except Exception:
+                            pass
+                if not stopped_early and received < expected:
+                    print(
+                        f"[llama:{tag}] WARNING: received {received}/{expected} scenes before workers exited",
+                        flush=True,
+                    )
+            finally:
+                ex.shutdown(wait=True)
+                fut_errors: list[str] = []
+                for f in futs:
+                    if f.done():
+                        exc = f.exception()
+                        if exc is not None:
+                            fut_errors.append(f"{type(exc).__name__}: {exc}")
+                if fut_errors:
+                    print(
+                        f"[llama:{tag}] WARNING: {len(fut_errors)} worker future exception(s): {fut_errors[:3]}",
+                        flush=True,
+                    )
 
     # Pass 1: High-concurrency 6,144-tok/slot pass over ~97% normal single-window scenes
     _run_single_pass(
@@ -860,22 +930,45 @@ def _run_llama_director(
                     if not wave_scs:
                         continue
 
-                    def _run_wave_item(idx_sc: tuple[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any] | None, int]:
+                    def _run_wave_item(
+                        idx_sc: tuple[int, dict[str, Any]],
+                    ) -> tuple[dict[str, Any], dict[str, Any] | None, int, str]:
                         idx, sc = idx_sc
-                        port = pool.ports[idx % len(pool.ports)]
-                        w = sc["windows"][wi]
-                        prompt = _inject_prev_mood(w["user_prompt"], rolling_by_key[sc["scene_key"]])
-                        mnew = _adaptive_max_new(len(w.get("line_ids") or []), cap=max_new_cap)
-                        obj, ctoks, _ = pool.complete(port, system_prompt, prompt, mnew, timeout_sec=600.0)
-                        if not (isinstance(obj, dict) and obj.get("beats")):
-                            obj2, ctoks2, _ = pool.complete(port, system_prompt, prompt, max_new_cap, timeout_sec=600.0)
-                            ctoks += ctoks2
-                            if isinstance(obj2, dict) and obj2.get("beats"):
-                                obj = obj2
-                        return sc, obj, ctoks
+                        ctoks = 0
+                        try:
+                            port = pool.ports[idx % len(pool.ports)]
+                            w = sc["windows"][wi]
+                            prompt = _inject_prev_mood(w["user_prompt"], rolling_by_key[sc["scene_key"]])
+                            mnew = _adaptive_max_new(len(w.get("line_ids") or []), cap=max_new_cap)
+                            obj, ctoks, err = pool.complete(port, system_prompt, prompt, mnew, timeout_sec=600.0)
+                            if not (isinstance(obj, dict) and obj.get("beats")):
+                                obj2, ctoks2, err2 = pool.complete(
+                                    port, system_prompt, prompt, max_new_cap, timeout_sec=600.0
+                                )
+                                ctoks += ctoks2
+                                if isinstance(obj2, dict) and obj2.get("beats"):
+                                    obj, err = obj2, ""
+                                else:
+                                    err = err2 or err
+                            return sc, obj, ctoks, err
+                        except Exception as exc:
+                            return sc, None, ctoks, f"wave_exc:{type(exc).__name__}:{str(exc)[:160]}"
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=n_gpus * np_p2) as ex:
-                        for sc, obj, ctoks in ex.map(_run_wave_item, enumerate(wave_scs)):
+                        fut_to_sc = {
+                            ex.submit(_run_wave_item, pair): pair[1] for pair in enumerate(wave_scs)
+                        }
+                        for fut in concurrent.futures.as_completed(fut_to_sc):
+                            sc_fallback = fut_to_sc[fut]
+                            try:
+                                sc, obj, ctoks, err = fut.result()
+                            except Exception as exc:
+                                sc, obj, ctoks, err = (
+                                    sc_fallback,
+                                    None,
+                                    0,
+                                    f"wave_fut_exc:{type(exc).__name__}:{str(exc)[:160]}",
+                                )
                             total_gen_tokens += ctoks
                             skey = sc["scene_key"]
                             w = sc["windows"][wi]
@@ -884,12 +977,15 @@ def _run_llama_director(
                                 rolling_by_key[skey] = _rolling_summary_from_obj(obj)
                             else:
                                 ok_by_key[skey] = False
-                            w_out_by_key[skey].append({
+                            w_entry: dict[str, Any] = {
                                 "window_idx": w["window_idx"],
                                 "alias_to_spk": w["alias_to_spk"],
                                 "line_ids": w["line_ids"],
                                 "raw_json": obj if ok else None,
-                            })
+                            }
+                            if not ok and err:
+                                w_entry["error"] = err
+                            w_out_by_key[skey].append(w_entry)
 
                 for sc in multi_scenes:
                     skey = sc["scene_key"]
@@ -897,6 +993,8 @@ def _run_llama_director(
                         continue
                     if ok_by_key[skey]:
                         total_ok += 1
+                    else:
+                        total_fail += 1
                     total_done += 1
                     completed_buf.append({
                         "scene_key": skey,
@@ -916,6 +1014,7 @@ def _run_llama_director(
         "scenes_assigned": len(all_scenes),
         "scenes_done": total_done,
         "scenes_ok": total_ok,
+        "scenes_failed": total_fail,
         "gen_tokens": total_gen_tokens,
         "elapsed_sec": round(elapsed, 2),
         "scenes_per_sec": round(total_done / elapsed, 3),
@@ -1079,6 +1178,7 @@ def _run_gpu_shard(
     part_idx = 0
     total_done = 0
     total_ok = 0
+    total_fail = 0
     total_gen_tokens = 0
     stopped_early = False
 
@@ -1088,18 +1188,16 @@ def _run_gpu_shard(
             return
         part_name = f"director_part_g{shard_idx}_{part_idx:03d}.json.gz"
         out_p = out_dir / part_name
-        with gzip.open(out_p, "wt", encoding="utf-8", compresslevel=6) as f:
-            json.dump(
-                {
-                    "schema_version": 1,
-                    "model_used": model_used_label,
-                    "gpu_idx": gpu_idx,
-                    "scenes": completed_buf,
-                },
-                f,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+        _write_json_gz_atomic(
+            out_p,
+            {
+                "schema_version": 1,
+                "model_used": model_used_label,
+                "gpu_idx": gpu_idx,
+                "scenes": completed_buf,
+            },
+            compresslevel=6,
+        )
         part_idx += 1
         completed_buf = []
 
@@ -1110,28 +1208,50 @@ def _run_gpu_shard(
         batch = single_win_scenes[start : start + batch_size]
         prompts = [sc["windows"][0]["user_prompt"] for sc in batch]
         mnew = max(_adaptive_max_new(int(sc.get("n_lines") or 30), cap=max_new_tokens) for sc in batch)
-        objs, gtoks = _generate_batch(prompts, mnew=mnew)
-        total_gen_tokens += gtoks
+        batch_errs: list[str] = [""] * len(batch)
+        try:
+            objs, gtoks = _generate_batch(prompts, mnew=mnew)
+            total_gen_tokens += gtoks
+        except Exception as exc:
+            print(
+                f"[gpu{gpu_idx}] Batch failed ({type(exc).__name__}: {str(exc)[:160]}), retrying per-scene...",
+                flush=True,
+            )
+            objs = []
+            batch_errs = []
+            for sc in batch:
+                try:
+                    sc_mnew = _adaptive_max_new(int(sc.get("n_lines") or 30), cap=max_new_tokens)
+                    one_objs, one_toks = _generate_batch([sc["windows"][0]["user_prompt"]], mnew=sc_mnew)
+                    total_gen_tokens += one_toks
+                    objs.append(one_objs[0])
+                    batch_errs.append("")
+                except Exception as sc_exc:
+                    objs.append(None)
+                    batch_errs.append(f"hf_exc:{type(sc_exc).__name__}:{str(sc_exc)[:160]}")
 
-        for sc, obj in zip(batch, objs):
+        for sc, obj, err in zip(batch, objs, batch_errs):
             w0 = sc["windows"][0]
             ok = isinstance(obj, dict) and bool(obj.get("beats"))
             if ok:
                 total_ok += 1
+            else:
+                total_fail += 1
             total_done += 1
+            win_entry: dict[str, Any] = {
+                "window_idx": 0,
+                "alias_to_spk": w0["alias_to_spk"],
+                "line_ids": w0["line_ids"],
+                "raw_json": obj if ok else None,
+            }
+            if not ok and err:
+                win_entry["error"] = err
             completed_buf.append({
                 "scene_key": sc["scene_key"],
                 "source_file": sc["source_file"],
                 "event_id": sc["event_id"],
                 "page_index": sc["page_index"],
-                "windows": [
-                    {
-                        "window_idx": 0,
-                        "alias_to_spk": w0["alias_to_spk"],
-                        "line_ids": w0["line_ids"],
-                        "raw_json": obj if ok else None,
-                    }
-                ],
+                "windows": [win_entry],
             })
 
         if len(completed_buf) >= checkpoint_scenes:
@@ -1139,7 +1259,7 @@ def _run_gpu_shard(
         if total_done % 100 < batch_size or total_done == len(single_win_scenes):
             dt = max(0.1, time.monotonic() - t0)
             print(
-                f"[gpu{gpu_idx}] scenes={total_done}/{len(my_scenes)} ok={total_ok} "
+                f"[gpu{gpu_idx}] scenes={total_done}/{len(my_scenes)} ok={total_ok} fail={total_fail} "
                 f"rate={total_done/dt:.2f} sc/s ({total_gen_tokens/dt:.0f} tok/s)",
                 flush=True,
             )
@@ -1153,22 +1273,32 @@ def _run_gpu_shard(
         sc_ok = True
         for w in sc["windows"]:
             prompt = _inject_prev_mood(w["user_prompt"], rolling)
-            objs, gtoks = _generate_batch([prompt], mnew=max_new_tokens)
-            total_gen_tokens += gtoks
-            obj = objs[0]
+            err = ""
+            try:
+                objs, gtoks = _generate_batch([prompt], mnew=max_new_tokens)
+                total_gen_tokens += gtoks
+                obj = objs[0]
+            except Exception as exc:
+                obj = None
+                err = f"hf_exc:{type(exc).__name__}:{str(exc)[:160]}"
             ok = isinstance(obj, dict) and bool(obj.get("beats"))
             if not ok:
                 sc_ok = False
             else:
                 rolling = _rolling_summary_from_obj(obj)
-            w_out.append({
+            w_entry = {
                 "window_idx": w["window_idx"],
                 "alias_to_spk": w["alias_to_spk"],
                 "line_ids": w["line_ids"],
                 "raw_json": obj if ok else None,
-            })
+            }
+            if not ok and err:
+                w_entry["error"] = err
+            w_out.append(w_entry)
         if sc_ok:
             total_ok += 1
+        else:
+            total_fail += 1
         total_done += 1
         completed_buf.append({
             "scene_key": sc["scene_key"],
@@ -1187,15 +1317,14 @@ def _run_gpu_shard(
         "scenes_assigned": len(my_scenes),
         "scenes_done": total_done,
         "scenes_ok": total_ok,
+        "scenes_failed": total_fail,
         "gen_tokens": total_gen_tokens,
         "elapsed_sec": round(elapsed, 2),
         "scenes_per_sec": round(total_done / elapsed, 3),
         "tok_per_sec": round(total_gen_tokens / elapsed, 1),
         "stopped_early": stopped_early,
     }
-    (TMP_DIR / f"shard_stats_{shard_idx}.json").write_text(
-        json.dumps(shard_stats, indent=2), encoding="utf-8"
-    )
+    _write_json_atomic(TMP_DIR / f"shard_stats_{shard_idx}.json", shard_stats, indent=2)
     print(f"[gpu{gpu_idx}] FINISHED: {json.dumps(shard_stats)}", flush=True)
 
 
@@ -1287,18 +1416,16 @@ def _run_cloud_emotion_onnx(payload_path: Path, onnx_dir: Path, out_dir: Path, *
         probs_out = _score_onnx_chunk(model_file, tok_file, meta, emo_lines, gpu_idx=0 if use_cuda else None)
 
     out_p = out_dir / "director_part_emotion.json.gz"
-    with gzip.open(out_p, "wt", encoding="utf-8", compresslevel=6) as f:
-        json.dump(
-            {
-                "schema_version": 1,
-                "scenes": [],
-                "emotion_labels": labels,
-                "emotion_probs": probs_out,
-            },
-            f,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+    _write_json_gz_atomic(
+        out_p,
+        {
+            "schema_version": 1,
+            "scenes": [],
+            "emotion_labels": labels,
+            "emotion_probs": probs_out,
+        },
+        compresslevel=6,
+    )
     elapsed = max(0.1, time.monotonic() - t0)
     res = {
         "emotion_lines_scored": len(probs_out),
@@ -1399,7 +1526,25 @@ def main() -> None:
         except Exception as exc:
             if req_backend == "llama":
                 raise
-            print(f"[cloud-director] llama.cpp backend failed ({type(exc).__name__}: {str(exc)[:300]}), falling back to HF...", flush=True)
+            # Isolate partial llama parts so HF fallback never mixes or double-counts them
+            partial_llama = list(out_dir.glob("director_part_llama_*.json.gz*"))
+            if partial_llama:
+                quarantine_dir = TMP_DIR / f"aborted_llama_parts_{int(time.time())}"
+                quarantine_dir.mkdir(parents=True, exist_ok=True)
+                for p in partial_llama:
+                    try:
+                        shutil.move(str(p), str(quarantine_dir / p.name))
+                    except Exception:
+                        p.unlink(missing_ok=True)
+                print(
+                    f"[cloud-director] Quarantined {len(partial_llama)} partial llama part(s) "
+                    f"to {quarantine_dir} before HF fallback",
+                    flush=True,
+                )
+            print(
+                f"[cloud-director] llama.cpp backend failed ({type(exc).__name__}: {str(exc)[:300]}), falling back to HF...",
+                flush=True,
+            )
 
     if not ran_llama:
         from transformers import AutoTokenizer
@@ -1438,14 +1583,13 @@ def main() -> None:
         "n_gpus": n_gpus,
         "scenes_done": sum(int(s.get("scenes_done", 0)) for s in shard_summaries),
         "scenes_ok": sum(int(s.get("scenes_ok", 0)) for s in shard_summaries),
+        "scenes_failed": sum(int(s.get("scenes_failed", 0)) for s in shard_summaries),
         "gen_tokens": sum(int(s.get("gen_tokens", 0)) for s in shard_summaries),
         "wall_elapsed_sec": round(time.time() - T_START, 1),
         "shards": shard_summaries,
         "emotion": emo_res,
     }
-    (out_dir / "director_summary.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    _write_json_atomic(out_dir / "director_summary.json", summary, indent=2)
     print(f"[cloud-director] COMPLETE: {json.dumps(summary)}", flush=True)
 
 

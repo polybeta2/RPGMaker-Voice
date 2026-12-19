@@ -33,6 +33,7 @@ import gzip
 import json
 import re
 import time
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -41,6 +42,7 @@ import httpx
 
 from rpgv.ai.local_style import AutoSceneFilter, annotate_lines_locally
 from rpgv.ai.provider import LLMClient
+from rpgv.ai.r18 import r18_events_cte_sql
 from rpgv.db import ProjectDB
 
 VALID_MOOD_TAGS = frozenset({
@@ -137,7 +139,7 @@ def _format_scene_transcript(
         persona = str(r.get("persona_summary") or "").replace("\n", " ").strip()[:36]
         spk_legend.append(f"{alias}={name}({persona})" if persona else f"{alias}={name}")
     if spk_legend:
-        header.append("SPEAKERS: " + " | ".join(spk_legend[:20]))
+        header.append("SPEAKERS: " + " | ".join(spk_legend))
 
     lines_out: list[str] = []
     last_bgm = ""
@@ -310,9 +312,10 @@ def _match_subsequence_rows(
         cand_pos = src_index.get(sig)
         if not cand_pos:
             continue
-        # Pick earliest occurrence after cursor; if none, allow exact fallback for repeated loops
-        chosen = next((p for p in cand_pos if p > cursor), None)
-        if chosen is not None:
+        # Pick earliest occurrence after cursor via binary search (O(log m))
+        pos_idx = bisect_right(cand_pos, cursor)
+        if pos_idx < len(cand_pos):
+            chosen = cand_pos[pos_idx]
             pairs.append((src_voiced[chosen], tr))
             cursor = chosen
     return pairs
@@ -429,21 +432,7 @@ async def direct_scenes_with_llm(
         clauses.append("s.role_tier = ?")
         params.append(tier_filter)
 
-    cte_sql = """
-    WITH r18_events AS (
-        SELECT DISTINCT source_file, event_id
-        FROM lines
-        WHERE event_id IS NOT NULL
-          AND source_file NOT LIKE 'Scripts.%'
-          AND (
-              LOWER(COALESCE(picture_name, '')) LIKE 'ev_%'
-              OR LOWER(COALESCE(picture_name, '')) LIKE 'cg_%'
-              OR LOWER(COALESCE(picture_name, '')) LIKE '%_h%'
-              OR COALESCE(jp_text, '') LIKE '%♡%'
-              OR COALESCE(jp_text, '') LIKE '%♥%'
-          )
-    )
-    """
+    cte_sql = r18_events_cte_sql()
     is_r18_expr = "(re.event_id IS NOT NULL)"
     if scene_filter == "r18":
         clauses.append(is_r18_expr)
@@ -611,6 +600,14 @@ async def direct_scenes_with_llm(
         if until > now:
             await asyncio.sleep(until - now)
 
+    def _parse_retry_after(resp: httpx.Response, rl_try: int) -> float:
+        raw_ra = resp.headers.get("retry-after")
+        try:
+            wait_s = float(raw_ra) if raw_ra else min(35.0, 3.0 * (2 ** rl_try))
+        except (TypeError, ValueError):
+            wait_s = min(35.0, 3.0 * (2 ** rl_try))
+        return max(1.0, min(wait_s, 45.0))
+
     async def _call_window(
         cl_obj: LLMClient,
         user_prompt: str,
@@ -619,7 +616,9 @@ async def direct_scenes_with_llm(
         max_rl: int = 4,
     ) -> tuple[str, list[dict[str, Any]]]:
         last_exc: Exception | None = None
-        for rl_try in range(max_rl):
+        parse_retries_left = 1
+        rl_try = 0
+        while rl_try < max(1, max_rl):
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError()
             await _wait_rl(cl_obj)
@@ -632,10 +631,20 @@ async def direct_scenes_with_llm(
                 return _sanitize_beat_response(res, win_rows, alias_to_spk=alias_to_spk)
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
-                if exc.response.status_code in (429, 502, 503, 529) and rl_try < max_rl - 1:
-                    wait_s = min(35.0, 3.0 * (2 ** rl_try))
+                if exc.response.status_code in (429, 502, 503, 529):
+                    wait_s = _parse_retry_after(exc.response, rl_try)
+                    # Record cooldown even when max_rl == 1 (fallback configured) so peer workers respect it
                     rl_until[id(cl_obj)] = max(rl_until.get(id(cl_obj), 0.0), time.monotonic() + wait_s)
-                    await asyncio.sleep(wait_s)
+                    if rl_try < max_rl - 1:
+                        await asyncio.sleep(wait_s)
+                        rl_try += 1
+                        continue
+                raise
+            except (ValueError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                if parse_retries_left > 0:
+                    parse_retries_left -= 1
+                    await asyncio.sleep(0.2)
                     continue
                 raise
             except Exception as exc:
@@ -663,6 +672,10 @@ async def direct_scenes_with_llm(
         first_scene_mood = ""
         rolling_mood = ""
         model_label = getattr(getattr(worker_client, "cfg", None), "model", "")
+        canonical_counted = False
+        deps = reuse_dependents.get(sk, ())
+        deps_accounted = 0
+        primary_err_label = ""
 
         try:
             for win_rows in windows:
@@ -680,8 +693,9 @@ async def direct_scenes_with_llm(
                     )
                     ok = True
                     by_channel[ch_label] += 1
-                except Exception:
+                except Exception as p_exc:
                     ok = False
+                    primary_err_label = _safe_error_label(p_exc)
 
                 if not ok:
                     if fallback_client is not None:
@@ -719,39 +733,68 @@ async def direct_scenes_with_llm(
                 )
                 directed += 1
                 beats_created += len(all_beats)
+                canonical_counted = True
 
-                # Project beats onto all dependent duplicate/subset scenes at 0 LLM cost!
-                for dep_sk, dep_pairs in reuse_dependents.get(sk, ()):
-                    dep_rows = scene_rows_map.get(dep_sk) or []
-                    dep_mood, dep_beats = _project_beats_to_target_scene(final_mood, all_beats, dep_pairs, dep_rows)
-                    if dep_beats:
-                        db.upsert_scene_beat(
-                            source_file=dep_sk[0],
-                            event_id=dep_sk[1],
-                            page_index=dep_sk[2],
-                            scene_mood=dep_mood,
-                            beats=dep_beats,
-                            model_used=f"{model_label}:reused",
+                # Project beats onto each dependent duplicate/subset scene independently (no double counting!)
+                for dep_sk, dep_pairs in deps:
+                    try:
+                        dep_rows = scene_rows_map.get(dep_sk) or []
+                        dep_mood, dep_beats = _project_beats_to_target_scene(
+                            final_mood, all_beats, dep_pairs, dep_rows
                         )
-                        directed += 1
-                        reused_scenes += 1
-                        beats_created += len(dep_beats)
-                    else:
+                        if dep_beats:
+                            db.upsert_scene_beat(
+                                source_file=dep_sk[0],
+                                event_id=dep_sk[1],
+                                page_index=dep_sk[2],
+                                scene_mood=dep_mood,
+                                beats=dep_beats,
+                                model_used=f"{model_label}:reused",
+                            )
+                            directed += 1
+                            reused_scenes += 1
+                            beats_created += len(dep_beats)
+                        else:
+                            failed += 1
+                            errors.append(f"{dep_sk[0]}:ev{dep_sk[1]}:pg{dep_sk[2]}: EmptyProjectedBeats")
+                    except Exception as dep_exc:
                         failed += 1
-                    processed_scenes += 1
+                        errors.append(
+                            f"{dep_sk[0]}:ev{dep_sk[1]}:pg{dep_sk[2]}: {_safe_error_label(dep_exc)}"
+                        )
+                    finally:
+                        deps_accounted += 1
+                        processed_scenes += 1
             else:
-                failed += 1 + len(reuse_dependents.get(sk, ()))
-                processed_scenes += len(reuse_dependents.get(sk, ()))
+                failed += 1
+                canonical_counted = True
+                remaining = len(deps) - deps_accounted
+                if remaining > 0:
+                    failed += remaining
+                    deps_accounted += remaining
+                    processed_scenes += remaining
+                detail = f"EmptyBeats (primary={primary_err_label})" if primary_err_label else "EmptyBeats"
+                errors.append(f"{sk[0]}:ev{sk[1]}:pg{sk[2]}: {detail}")
         except asyncio.CancelledError:
             cancelled = True
         except Exception as exc:
-            dep_cnt = len(reuse_dependents.get(sk, ()))
-            failed += 1 + dep_cnt
-            processed_scenes += dep_cnt
-            errors.append(f"{sk[0]}:ev{sk[1]}:pg{sk[2]}: {_safe_error_label(exc)}")
+            if not canonical_counted:
+                failed += 1
+                canonical_counted = True
+            remaining = len(deps) - deps_accounted
+            if remaining > 0:
+                failed += remaining
+                deps_accounted += remaining
+                processed_scenes += remaining
+            err_lbl = _safe_error_label(exc)
+            if primary_err_label and primary_err_label != err_lbl:
+                errors.append(f"{sk[0]}:ev{sk[1]}:pg{sk[2]}: primary={primary_err_label}, fallback={err_lbl}")
+            else:
+                errors.append(f"{sk[0]}:ev{sk[1]}:pg{sk[2]}: {err_lbl}")
         finally:
             slot_queue.put_nowait((ch_label, worker_client))
-            processed_scenes += 1
+            if canonical_counted or not cancelled:
+                processed_scenes += 1
             if on_progress:
                 on_progress(
                     processed_scenes,
@@ -883,21 +926,7 @@ def _query_target_scenes_and_reuse(
         clauses.append("s.role_tier = ?")
         params.append(tier_filter)
 
-    cte_sql = """
-    WITH r18_events AS (
-        SELECT DISTINCT source_file, event_id
-        FROM lines
-        WHERE event_id IS NOT NULL
-          AND source_file NOT LIKE 'Scripts.%'
-          AND (
-              LOWER(COALESCE(picture_name, '')) LIKE 'ev_%'
-              OR LOWER(COALESCE(picture_name, '')) LIKE 'cg_%'
-              OR LOWER(COALESCE(picture_name, '')) LIKE '%_h%'
-              OR COALESCE(jp_text, '') LIKE '%♡%'
-              OR COALESCE(jp_text, '') LIKE '%♥%'
-          )
-    )
-    """
+    cte_sql = r18_events_cte_sql()
     is_r18_expr = "(re.event_id IS NOT NULL)"
     if scene_filter == "r18":
         clauses.append(is_r18_expr)
@@ -1036,6 +1065,37 @@ def export_director_bundle(
         )
     )
 
+    def _build_window_prev_summary(prev_rows: list[dict[str, Any]], prev_win_idx: int) -> str:
+        """Build a compact deterministic rolling context hint across exported multi-window scenes."""
+        if not prev_rows:
+            return ""
+        last_bgm = ""
+        last_pic = ""
+        last_cues = ""
+        last_spk = ""
+        last_txt = ""
+        for pr in prev_rows:
+            if pr.get("bgm_name"):
+                last_bgm = str(pr["bgm_name"])
+            if pr.get("picture_name"):
+                last_pic = str(pr["picture_name"])
+            if pr.get("scene_cues"):
+                last_cues = str(pr["scene_cues"])
+            txt = str(pr.get("jp_text") or pr.get("clean_text") or "").replace("\n", " ").strip()
+            if txt:
+                last_spk = str(pr.get("display_name") or pr.get("speaker_id") or "N")
+                last_txt = txt[:36]
+        parts = [f"continued_from_window={prev_win_idx}"]
+        if last_bgm:
+            parts.append(f"bgm={last_bgm}")
+        if last_pic:
+            parts.append(f"pic={last_pic}")
+        if last_cues:
+            parts.append(f"cues={last_cues}")
+        if last_txt:
+            parts.append(f"last={last_spk}:{last_txt}")
+        return ", ".join(parts)
+
     win_sz = max(20, int(max_scene_lines))
     exported_scenes: list[dict[str, Any]] = []
     total_windows = 0
@@ -1045,15 +1105,18 @@ def export_director_bundle(
             continue
         skey = db.make_scene_key(*sk)
         win_list: list[dict[str, Any]] = []
+        prev_win_rows: list[dict[str, Any]] = []
         for wi, start in enumerate(range(0, len(s_rows), win_sz)):
             win_rows = s_rows[start : start + win_sz]
-            user_prompt, alias_to_spk = _format_scene_transcript(sk, win_rows, prev_beat_summary="")
+            prev_summary = _build_window_prev_summary(prev_win_rows, wi - 1) if wi > 0 else ""
+            user_prompt, alias_to_spk = _format_scene_transcript(sk, win_rows, prev_beat_summary=prev_summary)
             win_list.append({
                 "window_idx": wi,
                 "user_prompt": user_prompt,
                 "alias_to_spk": alias_to_spk,
                 "line_ids": [int(r["line_id"]) for r in win_rows],
             })
+            prev_win_rows = win_rows
             total_windows += 1
         exported_scenes.append({
             "scene_key": skey,
@@ -1071,6 +1134,7 @@ def export_director_bundle(
             "l.status != 'skipped'",
             "(s.enabled IS NULL OR s.enabled = 1)",
             "l.jp_text IS NOT NULL AND l.jp_text != ''",
+            "l.source_file NOT LIKE 'Scripts.%'",
         ]
         e_params: list[Any] = []
         if skip_done:
@@ -1080,17 +1144,56 @@ def export_director_bundle(
         if tier_filter and tier_filter != "all":
             e_clauses.append("s.role_tier = ?")
             e_params.append(tier_filter)
-        erows = db.conn.execute(
-            f"""
-            SELECT l.line_id, l.jp_text
-            FROM lines l
-            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
-            WHERE {' AND '.join(e_clauses)}
-            ORDER BY l.line_id ASC
-            """,
-            e_params,
-        ).fetchall()
-        emotion_lines = [[int(r["line_id"]), str(r["jp_text"])] for r in erows]
+
+        e_cte_sql = ""
+        e_join_sql = ""
+        target_lids: list[int] = []
+        if limit_scenes and limit_scenes > 0:
+            # Strictly scope emotion_lines to the line IDs belonging to the selected target scenes
+            seen_lids: set[int] = set()
+            for sk in target_scenes:
+                for r in scene_rows_map.get(sk) or []:
+                    lid = int(r["line_id"])
+                    if lid not in seen_lids:
+                        seen_lids.add(lid)
+                        target_lids.append(lid)
+            target_lids.sort()
+            if target_lids:
+                for i in range(0, len(target_lids), 500):
+                    chunk = target_lids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    erows = db.conn.execute(
+                        f"""
+                        SELECT l.line_id, l.jp_text
+                        FROM lines l
+                        LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+                        WHERE {' AND '.join(e_clauses)} AND l.line_id IN ({ph})
+                        ORDER BY l.line_id ASC
+                        """,
+                        [*e_params, *chunk],
+                    ).fetchall()
+                    emotion_lines.extend([int(r["line_id"]), str(r["jp_text"])] for r in erows)
+        else:
+            if scene_filter in ("r18", "non_r18"):
+                e_cte_sql = r18_events_cte_sql()
+                e_join_sql = "LEFT JOIN r18_events re ON re.source_file = l.source_file AND re.event_id = l.event_id"
+                if scene_filter == "r18":
+                    e_clauses.append("re.event_id IS NOT NULL")
+                else:
+                    e_clauses.append("re.event_id IS NULL")
+            erows = db.conn.execute(
+                f"""
+                {e_cte_sql}
+                SELECT l.line_id, l.jp_text
+                FROM lines l
+                LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+                {e_join_sql}
+                WHERE {' AND '.join(e_clauses)}
+                ORDER BY l.line_id ASC
+                """,
+                e_params,
+            ).fetchall()
+            emotion_lines = [[int(r["line_id"]), str(r["jp_text"])] for r in erows]
 
     payload = {
         "schema_version": 1,
@@ -1207,23 +1310,101 @@ def import_director_results(
     imported_scenes = 0
     reused_scenes = 0
     failed_scenes = 0
+    skipped_stale_scenes = 0
+    skipped_stale_lines = 0
     beats_created = 0
     precomputed_probs: dict[int, dict[str, float]] = {}
     detected_model = model_label
+    errors: list[str] = []
+
+    def _existing_line_ids(candidate_ids: set[int]) -> set[int]:
+        if not candidate_ids:
+            return set()
+        found: set[int] = set()
+        sorted_ids = sorted(candidate_ids)
+        for i in range(0, len(sorted_ids), 500):
+            chunk = sorted_ids[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            for row in db.conn.execute(
+                f"SELECT line_id FROM lines WHERE line_id IN ({ph})",
+                chunk,
+            ).fetchall():
+                found.add(int(row["line_id"]))
+        return found
+
+    def _scene_exists(src: str, ev_id: Any, pg: int) -> bool:
+        if ev_id is None:
+            row = db.conn.execute(
+                "SELECT 1 FROM lines WHERE source_file = ? AND event_id IS NULL AND COALESCE(page_index, 0) = ? LIMIT 1",
+                (src, pg),
+            ).fetchone()
+        else:
+            row = db.conn.execute(
+                "SELECT 1 FROM lines WHERE source_file = ? AND event_id = ? AND COALESCE(page_index, 0) = ? LIMIT 1",
+                (src, ev_id, pg),
+            ).fetchone()
+        return row is not None
 
     for pf in part_files:
         with gzip.open(pf, "rt", encoding="utf-8") as f:
             part = json.load(f)
+        if not isinstance(part, dict):
+            raise ValueError(f"Director result file {pf.name} must contain a JSON object.")
+        schema_ver = part.get("schema_version")
+        if schema_ver != 1:
+            raise ValueError(
+                f"Unsupported director bundle schema_version in {pf.name}: {schema_ver!r} (expected 1)."
+            )
         if part.get("model_used"):
             detected_model = str(part["model_used"])
 
-        # Optional GPU-computed ModernBERT 10-class probabilities
+        # Collect candidate line IDs from this part file to verify DB existence in batches
+        part_line_ids: set[int] = set()
         emo_labels = part.get("emotion_labels") or []
         emo_map = part.get("emotion_probs") or {}
+        if isinstance(emo_map, dict) and emo_labels:
+            for lid_str in emo_map.keys():
+                try:
+                    part_line_ids.add(int(lid_str))
+                except (TypeError, ValueError):
+                    continue
+        for sc in part.get("scenes") or []:
+            if not isinstance(sc, dict):
+                continue
+            skey = str(sc.get("scene_key") or "")
+            meta_wins = {int(m["window_idx"]): m for m in (win_meta_map.get(skey) or [])}
+            for w in sc.get("windows") or []:
+                if not isinstance(w, dict):
+                    continue
+                wi = int(w.get("window_idx") or 0)
+                wm = meta_wins.get(wi) or {}
+                for lid in (w.get("line_ids") or wm.get("line_ids") or []):
+                    try:
+                        part_line_ids.add(int(lid))
+                    except (TypeError, ValueError):
+                        continue
+            for dep in reuse_dependents.get(skey, ()):
+                for lid in (dep.get("tgt_lids") or []):
+                    try:
+                        part_line_ids.add(int(lid))
+                    except (TypeError, ValueError):
+                        continue
+                for p in (dep.get("matched_pairs") or []):
+                    for side in p:
+                        try:
+                            part_line_ids.add(int(side["line_id"]))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+        valid_lids = _existing_line_ids(part_line_ids)
+
+        # Optional GPU-computed ModernBERT 10-class probabilities
         if isinstance(emo_map, dict) and emo_labels:
             for lid_str, vec in emo_map.items():
                 try:
                     lid = int(lid_str)
+                    if lid not in valid_lids:
+                        skipped_stale_lines += 1
+                        continue
                     if isinstance(vec, list) and len(vec) == len(emo_labels):
                         # Support both float probs and uint16 (0..10000) compact quantized probs
                         scale = 10000.0 if any(v > 1.01 for v in vec) else 1.0
@@ -1234,6 +1415,10 @@ def import_director_results(
                     continue
 
         for sc in part.get("scenes") or []:
+            if not isinstance(sc, dict):
+                failed_scenes += 1
+                errors.append(f"{pf.name}: non-dict scene entry")
+                continue
             skey = str(sc.get("scene_key") or "")
             src = str(sc.get("source_file") or "")
             ev_id = sc.get("event_id")
@@ -1241,22 +1426,40 @@ def import_director_results(
             wins = sc.get("windows") or []
             if not src or not wins:
                 failed_scenes += 1
+                errors.append(f"{skey or src}: missing source_file or windows")
+                continue
+            if not _scene_exists(src, ev_id, pg):
+                skipped_stale_scenes += 1
+                errors.append(f"{skey or f'{src}:ev{ev_id}:pg{pg}'}: stale scene not found in DB")
                 continue
 
             meta_wins = {int(m["window_idx"]): m for m in (win_meta_map.get(skey) or [])}
             all_beats: list[dict[str, Any]] = []
             first_mood = ""
             for w in wins:
+                if not isinstance(w, dict):
+                    continue
                 raw_json = w.get("raw_json")
                 if not isinstance(raw_json, dict):
                     continue
                 wi = int(w.get("window_idx") or 0)
                 wm = meta_wins.get(wi) or {}
                 alias_to_spk = w.get("alias_to_spk") or wm.get("alias_to_spk") or {}
-                line_ids = w.get("line_ids") or wm.get("line_ids") or []
+                raw_lids = w.get("line_ids") or wm.get("line_ids") or []
+                line_ids: list[int] = []
+                for lid in raw_lids:
+                    try:
+                        lid_i = int(lid)
+                    except (TypeError, ValueError):
+                        skipped_stale_lines += 1
+                        continue
+                    if lid_i in valid_lids:
+                        line_ids.append(lid_i)
+                    else:
+                        skipped_stale_lines += 1
                 if not line_ids:
                     continue
-                synth_rows = [{"line_id": int(lid)} for lid in line_ids]
+                synth_rows = [{"line_id": lid_i} for lid_i in line_ids]
                 try:
                     s_mood, w_beats = _sanitize_beat_response(
                         raw_json, synth_rows, alias_to_spk=alias_to_spk
@@ -1264,7 +1467,8 @@ def import_director_results(
                     if not first_mood and s_mood:
                         first_mood = s_mood
                     all_beats.extend(w_beats)
-                except Exception:
+                except Exception as exc:
+                    errors.append(f"{skey}:w{wi}: {_safe_error_label(exc)}")
                     continue
 
             if not all_beats:
@@ -1283,16 +1487,34 @@ def import_director_results(
             imported_scenes += 1
             beats_created += len(all_beats)
 
-            # Project onto all dependent duplicate/subset scenes at 0 GPU cost
+            # Project onto all dependent duplicate/subset scenes at 0 GPU cost (verify DB existence)
             for dep in reuse_dependents.get(skey, ()):
-                pairs = [(p[0], p[1]) for p in (dep.get("matched_pairs") or [])]
-                tgt_rows = [{"line_id": int(lid)} for lid in (dep.get("tgt_lids") or [])]
+                dep_src = str(dep.get("source_file") or "")
+                dep_ev = dep.get("event_id")
+                dep_pg = int(dep.get("page_index") or 0)
+                if not dep_src or not _scene_exists(dep_src, dep_ev, dep_pg):
+                    skipped_stale_scenes += 1
+                    errors.append(f"{dep_src}:ev{dep_ev}:pg{dep_pg}: stale dependent scene not found in DB")
+                    continue
+                pairs = [
+                    (p[0], p[1])
+                    for p in (dep.get("matched_pairs") or [])
+                    if int(p[0]["line_id"]) in valid_lids and int(p[1]["line_id"]) in valid_lids
+                ]
+                tgt_rows = [
+                    {"line_id": int(lid)}
+                    for lid in (dep.get("tgt_lids") or [])
+                    if int(lid) in valid_lids
+                ]
+                if not pairs or not tgt_rows:
+                    skipped_stale_scenes += 1
+                    continue
                 dep_mood, dep_beats = _project_beats_to_target_scene(final_mood, all_beats, pairs, tgt_rows)
                 if dep_beats:
                     db.upsert_scene_beat(
-                        source_file=str(dep["source_file"]),
-                        event_id=dep.get("event_id"),
-                        page_index=int(dep.get("page_index") or 0),
+                        source_file=dep_src,
+                        event_id=dep_ev,
+                        page_index=dep_pg,
                         scene_mood=dep_mood,
                         beats=dep_beats,
                         model_used=f"{detected_model}:reused",
@@ -1321,9 +1543,12 @@ def import_director_results(
         "imported_scenes": imported_scenes,
         "reused_scenes": reused_scenes,
         "failed_scenes": failed_scenes,
+        "skipped_stale_scenes": skipped_stale_scenes,
+        "skipped_stale_lines": skipped_stale_lines,
         "beats_created": beats_created,
         "precomputed_emotion_lines": len(precomputed_probs),
         "model_used": detected_model,
         "local_fusion": local_res,
+        "errors": errors[:20],
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }

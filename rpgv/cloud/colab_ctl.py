@@ -6,9 +6,12 @@ import atexit
 import json
 import os
 import queue as _queue
+import re
+import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -242,8 +245,26 @@ def _stop_ssh_tunnel(session: str) -> None:
         pass
 
 
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _validate_session_name(session: str) -> str:
+    s = (session or "").strip()
+    if not _SAFE_SESSION_RE.fullmatch(s) or ".." in s:
+        raise ValueError(f"Invalid Colab session name: {session!r}")
+    return s
+
+
+def _quote_proxy_arg(arg: str) -> str:
+    if os.name == "nt":
+        # OpenSSH on Windows parses ProxyCommand via CreateProcess/cmd rules.
+        return subprocess.list2cmdline([arg])
+    return shlex.quote(arg)
+
+
 def _start_ssh_tunnel(session: str, remote_port: int = 8088, timeout_sec: float = 35.0) -> str:
     """Open a local TCP port forward to Colab via `ssh` + `colab ssh --proxy-mode` (zero Cloudflare 429s)."""
+    session = _validate_session_name(session)
     existing = _SSH_TUNNELS.get(session)
     if existing:
         proc, lport = existing
@@ -251,7 +272,7 @@ def _start_ssh_tunnel(session: str, remote_port: int = 8088, timeout_sec: float 
             try:
                 r = httpx.get(f"http://127.0.0.1:{lport}/health", timeout=4.0, trust_env=False)
                 if r.status_code == 200 and r.text.strip().startswith("{"):
-                    print(f"[ok] Reusing live Colab SSH tunnel -> http://127.0.0.1:{lport}", flush=True)
+                    print(f"[ok] Reusing live Colab SSH tunnel -> http://127.0.0.1:{lport}", file=sys.stderr, flush=True)
                     return f"http://127.0.0.1:{lport}"
             except Exception:
                 pass
@@ -266,7 +287,17 @@ def _start_ssh_tunnel(session: str, remote_port: int = 8088, timeout_sec: float 
 
     colab_fwd = str(colab_bin).replace("\\", "/")
     pub_fwd = str(key_pub).replace("\\", "/")
-    proxy_cmd = f'"{colab_fwd}" ssh --proxy-mode -s {session} -i "{pub_fwd}"'
+    proxy_cmd = " ".join(
+        [
+            _quote_proxy_arg(colab_fwd),
+            "ssh",
+            "--proxy-mode",
+            "-s",
+            _quote_proxy_arg(session),
+            "-i",
+            _quote_proxy_arg(pub_fwd),
+        ]
+    )
     null_hosts = "NUL" if os.name == "nt" else "/dev/null"
 
     cmd = [
@@ -295,7 +326,7 @@ def _start_ssh_tunnel(session: str, remote_port: int = 8088, timeout_sec: float 
         f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
         "root@colab",
     ]
-    print(f"=== Opening direct Colab SSH tunnel 127.0.0.1:{local_port} -> {session}:127.0.0.1:{remote_port} ===", flush=True)
+    print(f"=== Opening direct Colab SSH tunnel 127.0.0.1:{local_port} -> {session}:127.0.0.1:{remote_port} ===", file=sys.stderr, flush=True)
     proc = subprocess.Popen(
         cmd,
         env=_colab_env(),
@@ -320,7 +351,7 @@ def _start_ssh_tunnel(session: str, remote_port: int = 8088, timeout_sec: float 
         try:
             r = httpx.get(f"{url}/health", timeout=3.0, trust_env=False)
             if r.status_code == 200 and r.text.strip().startswith("{"):
-                print(f"[ok] Direct Colab SSH tunnel ready: {url}", flush=True)
+                print(f"[ok] Direct Colab SSH tunnel ready: {url}", file=sys.stderr, flush=True)
                 return url
         except Exception:
             pass
@@ -409,18 +440,18 @@ def _exec_with_retry(
             if res.returncode == 0:
                 if not capture:
                     if res.stdout:
-                        print(res.stdout, flush=True)
+                        print(res.stdout, file=sys.stderr, flush=True)
                     if res.stderr:
-                        print(res.stderr, flush=True)
+                        print(res.stderr, file=sys.stderr, flush=True)
                 return res
             last_res = res
             combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
             retryable = any(p in combined for p in _RETRYABLE_EXEC_PATTERNS)
             if not retryable or attempt >= max_retries:
                 if res.stdout:
-                    print(res.stdout, flush=True)
+                    print(res.stdout, file=sys.stderr, flush=True)
                 if res.stderr:
-                    print(res.stderr, flush=True)
+                    print(res.stderr, file=sys.stderr, flush=True)
                 raise subprocess.CalledProcessError(res.returncode, cmd, res.stdout, res.stderr)
         except subprocess.TimeoutExpired:
             if attempt >= max_retries:
@@ -428,6 +459,7 @@ def _exec_with_retry(
         print(
             f"[warn] Colab kernel connection/timeout hiccup on '{session}' "
             f"(attempt {attempt + 1}/{max_retries + 1}); restarting kernel and retrying...",
+            file=sys.stderr,
             flush=True,
         )
         _run_colab(["restart-kernel", "-s", session], check=False, timeout=45)
@@ -450,7 +482,30 @@ def parse_server_banner(stdout: str) -> dict[str, Any]:
 
 def save_cloud_state(state: CloudState, path: Path = DEFAULT_CLOUD_STATE_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+    payload = state.model_dump_json(indent=2).encode("utf-8")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def load_cloud_state(path: Path = DEFAULT_CLOUD_STATE_PATH) -> CloudState | None:
@@ -466,14 +521,14 @@ def clear_cloud_state(path: Path = DEFAULT_CLOUD_STATE_PATH) -> None:
 
 def cache_models_on_cpu(session: str = "rpgvoice-cpu", keep_session: bool = False) -> None:
     """Create a free CPU Colab session, mount Drive, cache all 3 HF repos, and stop the session."""
-    print(f"=== [1/4] Creating free CPU Colab session '{session}' ===")
+    print(f"=== [1/4] Creating free CPU Colab session '{session}' ===", file=sys.stderr, flush=True)
     _run_colab(["new", "-s", session])
-    print("=== [2/4] Mounting Google Drive (complete browser prompt if shown) ===")
+    print("=== [2/4] Mounting Google Drive (complete browser prompt if shown) ===", file=sys.stderr, flush=True)
     _run_colab(["drivemount", "-s", session])
-    print("=== [3/4] Downloading Irodori-TTS v5 models to MyDrive/Irodori-TTS/hf_cache ===")
+    print("=== [3/4] Downloading Irodori-TTS v5 models to MyDrive/Irodori-TTS/hf_cache ===", file=sys.stderr, flush=True)
     _run_colab(["exec", "-s", session, "--timeout", "0", "-f", str(COLAB_DIR / "cache_models_cpu.py")])
     if not keep_session:
-        print(f"=== [4/4] Stopping CPU session '{session}' ===")
+        print(f"=== [4/4] Stopping CPU session '{session}' ===", file=sys.stderr, flush=True)
         _run_colab(["stop", "-s", session], check=False)
 
 
@@ -586,7 +641,7 @@ def _create_colab_session(
                 tail_lines = tail_lines[-80:]
         # Echo concise user-facing lines without spamming full HTTP headers/HTML bodies
         if s.startswith("[colab]") or "WARNING -" in s or "ERROR -" in s or "Session READY" in s:
-            print(s, flush=True)
+            print(s, file=sys.stderr, flush=True)
 
         # Fast-fail immediately on server 502/503/504 / 412 / 429 / Allocation refused
         s_low = s.lower()
@@ -651,20 +706,21 @@ def start_gpu_server(
         print(
             f"=== [1/4] Creating Colab {gpu_key} ({prof['colab_gpu']}{hm_note}) session '{session}' "
             f"(timeout={eff_timeout}s, fast-fail on 503/412) ===",
+            file=sys.stderr,
             flush=True,
         )
         _create_colab_session(session, gpu_key, timeout=eff_timeout, high_mem=use_hm)
         time.sleep(3.0)  # Let fresh Colab kernel WebSocket settle before first exec
         if use_drive:
-            print("=== [2/4] Mounting Google Drive (read-only model cache) ===", flush=True)
+            print("=== [2/4] Mounting Google Drive (read-only model cache) ===", file=sys.stderr, flush=True)
             _run_colab(["drivemount", "-s", session])
         else:
-            print("=== [2/4] Skipping Google Drive mount (direct NVMe HF download, 0 OAuth clicks) ===", flush=True)
-        print("=== [3/4] Installing Irodori-TTS-Server & ffmpeg ===", flush=True)
+            print("=== [2/4] Skipping Google Drive mount (direct NVMe HF download, 0 OAuth clicks) ===", file=sys.stderr, flush=True)
+        print("=== [3/4] Installing Irodori-TTS-Server & ffmpeg ===", file=sys.stderr, flush=True)
         _exec_with_retry(session, COLAB_DIR / "install_server.py", exec_timeout=300, wall_timeout=360)
     else:
         # Idempotent check: if adopting a freshly created VM before install finished, ensure server is installed
-        print(f"=== [3/4] Verifying Irodori-TTS-Server installation on reused session '{session}' ===", flush=True)
+        print(f"=== [3/4] Verifying Irodori-TTS-Server installation on reused session '{session}' ===", file=sys.stderr, flush=True)
         _exec_with_retry(session, COLAB_DIR / "install_server.py", exec_timeout=300, wall_timeout=360)
 
     use_loopback = transport == "loopback"
@@ -692,7 +748,7 @@ def start_gpu_server(
                     timeout=60,
                 )
             except Exception as exc:
-                print(f"[warn] Could not upload fast_runtime_patch.py ({exc}); falling back to stock server.", flush=True)
+                print(f"[warn] Could not upload fast_runtime_patch.py ({exc}); falling back to stock server.", file=sys.stderr, flush=True)
                 use_fast_rt = False
                 eff_codec_prec = "fp32"
         cfg_payload = json.dumps({
@@ -728,6 +784,7 @@ def start_gpu_server(
         print(
             f"=== [4/4] Starting Irodori-TTS-Server (mode={mode}, instances={eff_instances}, "
             f"batch/inst={eff_inst_batch}) + {label} ===",
+            file=sys.stderr,
             flush=True,
         )
         try:
@@ -740,9 +797,9 @@ def start_gpu_server(
             )
         finally:
             tmp_launcher.unlink(missing_ok=True)
-        print(res.stdout)
+        print(res.stdout, file=sys.stderr, flush=True)
         if res.stderr:
-            print(res.stderr)
+            print(res.stderr, file=sys.stderr, flush=True)
         return parse_server_banner(res.stdout)
 
     if use_loopback:
@@ -755,7 +812,7 @@ def start_gpu_server(
         except Exception as ssh_exc:
             if transport == "ssh":
                 raise
-            print(f"[warn] Direct Colab SSH tunnel failed ({ssh_exc}); falling back to Cloudflare Quick Tunnel...", flush=True)
+            print(f"[warn] Direct Colab SSH tunnel failed ({ssh_exc}); falling back to Cloudflare Quick Tunnel...", file=sys.stderr, flush=True)
             info = _launch_remote(skip_tunnel=False)
     else:
         info = _launch_remote(skip_tunnel=False)
@@ -782,7 +839,7 @@ def stop_single_session(
     if not target:
         return
     _stop_ssh_tunnel(target)
-    print(f"=== Stopping remote server & wiping /tmp/tts_work on '{target}' ===", flush=True)
+    print(f"=== Stopping remote server & wiping /tmp/tts_work on '{target}' ===", file=sys.stderr, flush=True)
     try:
         _run_colab(
             ["exec", "-s", target, "--timeout", "25", "-f", str(COLAB_DIR / "stop_tts_server.py")],
@@ -791,11 +848,11 @@ def stop_single_session(
         )
     except Exception:
         pass
-    print(f"=== Releasing Colab session '{target}' (stopping billing) ===", flush=True)
+    print(f"=== Releasing Colab session '{target}' (stopping billing) ===", file=sys.stderr, flush=True)
     try:
         _run_colab(["stop", "-s", target], check=False, timeout=60)
     except Exception as exc:
-        print(f"[warn] `colab stop -s {target}` error: {exc}", flush=True)
+        print(f"[warn] `colab stop -s {target}` error: {exc}", file=sys.stderr, flush=True)
     if state_path is not None:
         clear_cloud_state(state_path)
     else:
@@ -816,16 +873,16 @@ def stop_gpu_server(
     if st and st.backend == "local" and not session:
         from rpgv.cloud.local_tts import stop_local_tts_server
 
-        print("=== Stopping managed local GPU Irodori-TTS-Server ===", flush=True)
+        print("=== Stopping managed local GPU Irodori-TTS-Server ===", file=sys.stderr, flush=True)
         stop_local_tts_server(state_path=state_path)
         return
     if st and st.backend == "external" and not session:
-        print(f"=== Disconnecting external TTS server '{st.url}' ===", flush=True)
+        print(f"=== Disconnecting external TTS server '{st.url}' ===", file=sys.stderr, flush=True)
         clear_cloud_state(state_path)
         return
     target = session or (st.session if st else "rpgvoice-gpu")
     _stop_ssh_tunnel(target)
-    print(f"=== Stopping remote server & wiping /tmp/tts_work on '{target}' ===", flush=True)
+    print(f"=== Stopping remote server & wiping /tmp/tts_work on '{target}' ===", file=sys.stderr, flush=True)
     try:
         _run_colab(
             ["exec", "-s", target, "--timeout", "30", "-f", str(COLAB_DIR / "stop_tts_server.py")],
@@ -833,8 +890,8 @@ def stop_gpu_server(
             timeout=45,
         )
     except subprocess.TimeoutExpired:
-        print("[warn] Remote cleanup exec timed out; proceeding directly to `colab stop`.", flush=True)
-    print(f"=== Releasing Colab session '{target}' (stopping billing) ===", flush=True)
+        print("[warn] Remote cleanup exec timed out; proceeding directly to `colab stop`.", file=sys.stderr, flush=True)
+    print(f"=== Releasing Colab session '{target}' (stopping billing) ===", file=sys.stderr, flush=True)
     _run_colab(["stop", "-s", target], check=False, timeout=60)
     clear_cloud_state(state_path)
 
@@ -882,7 +939,7 @@ def start_gpu_pool(
                 states.append(fut.result())
             except Exception as exc:
                 errors.append((sess, exc))
-                print(f"[warn] GPU session '{sess}' failed to start ({type(exc).__name__}: {exc}); cleaning up slot...", flush=True)
+                print(f"[warn] GPU session '{sess}' failed to start ({type(exc).__name__}: {exc}); cleaning up slot...", file=sys.stderr, flush=True)
                 try:
                     _run_colab(["stop", "-s", sess], check=False, timeout=45)
                 except Exception:
@@ -923,7 +980,7 @@ def stop_gpu_pool(sessions: list[str] | None = None) -> None:
     if session_set:
         def _stop_one(sess: str) -> None:
             _stop_ssh_tunnel(sess)
-            print(f"=== Stopping & releasing Colab session '{sess}' ===", flush=True)
+            print(f"=== Stopping & releasing Colab session '{sess}' ===", file=sys.stderr, flush=True)
             try:
                 _run_colab(
                     ["exec", "-s", sess, "--timeout", "25", "-f", str(COLAB_DIR / "stop_tts_server.py")],
@@ -935,7 +992,7 @@ def stop_gpu_pool(sessions: list[str] | None = None) -> None:
             try:
                 _run_colab(["stop", "-s", sess], check=False, timeout=60)
             except Exception as exc:
-                print(f"[warn] `colab stop -s {sess}` error: {exc}", flush=True)
+                print(f"[warn] `colab stop -s {sess}` error: {exc}", file=sys.stderr, flush=True)
 
         with ThreadPoolExecutor(max_workers=len(session_set)) as pool:
             list(pool.map(_stop_one, session_set))
@@ -998,7 +1055,7 @@ def run_colab_director(
         # Stage remote files in /tmp/rpgv_director on Colab
         started_new = False
         if not reuse_session:
-            print(f"=== Starting Colab {gpu} session '{session}' for Scene Director ===", flush=True)
+            print(f"=== Starting Colab {gpu} session '{session}' for Scene Director ===", file=sys.stderr, flush=True)
             _run_colab(["start", "--gpu", gpu, "-s", session], timeout=300)
             started_new = True
 
@@ -1019,7 +1076,7 @@ def run_colab_director(
                             tf.add(str(fp), arcname=fp.name)
                 _run_colab(["upload", "-s", session, str(atar), "/tmp/rpgv_director/adapter.tar"], timeout=180)
                 _run_colab(
-                    ["exec", "-s", session, "--timeout", "60", "-c", "import tarfile; tarfile.open('/tmp/rpgv_director/adapter.tar').extractall('/tmp/rpgv_director/adapter')"],
+                    ["exec", "-s", session, "--timeout", "60", "-c", "import tarfile; tf=tarfile.open('/tmp/rpgv_director/adapter.tar'); tf.extractall('/tmp/rpgv_director/adapter', filter='data') if hasattr(tarfile,'data_filter') else tf.extractall('/tmp/rpgv_director/adapter')"],
                     timeout=90,
                 )
                 remote_adapter = "/tmp/rpgv_director/adapter"
@@ -1035,7 +1092,7 @@ def run_colab_director(
                             tf.add(str(fp), arcname=name)
                 _run_colab(["upload", "-s", session, str(otar), "/tmp/rpgv_director/onnx.tar"], timeout=180)
                 _run_colab(
-                    ["exec", "-s", session, "--timeout", "60", "-c", "import tarfile; tarfile.open('/tmp/rpgv_director/onnx.tar').extractall('/tmp/rpgv_director/onnx')"],
+                    ["exec", "-s", session, "--timeout", "60", "-c", "import tarfile; tf=tarfile.open('/tmp/rpgv_director/onnx.tar'); tf.extractall('/tmp/rpgv_director/onnx', filter='data') if hasattr(tarfile,'data_filter') else tf.extractall('/tmp/rpgv_director/onnx')"],
                     timeout=90,
                 )
                 onnx_arg = " --onnx-dir /tmp/rpgv_director/onnx"
@@ -1065,7 +1122,7 @@ def run_colab_director(
                 "with tarfile.open('/tmp/rpgv_director/results.tar', 'w') as tf:\n"
                 "    tf.add('/tmp/rpgv_director/out', arcname='.')\n"
             )
-            print(f"=== Running Scene Director on Colab {gpu} ({exp['canonical_scenes']} scenes / {exp['bundle_mb']} MB) ===", flush=True)
+            print(f"=== Running Scene Director on Colab {gpu} ({exp['canonical_scenes']} scenes / {exp['bundle_mb']} MB) ===", file=sys.stderr, flush=True)
             _run_colab(["exec", "-s", session, "--timeout", "7200", "-c", run_code], timeout=7300)
 
             res_tar = tmp / "results.tar"
@@ -1073,7 +1130,24 @@ def run_colab_director(
             res_dir = tmp / "results"
             res_dir.mkdir(parents=True, exist_ok=True)
             with tarfile.open(res_tar, "r") as tf:
-                tf.extractall(res_dir)
+                def _strip_win_ext(p: Path) -> Path:
+                    s = str(p.resolve())
+                    if s.startswith("\\\\?\\UNC\\") or s.startswith("//?/UNC/"):
+                        s = "\\\\" + s[8:]
+                    elif s.startswith("\\\\?\\") or s.startswith("//?/"):
+                        s = s[4:]
+                    return Path(s)
+                dest_root = _strip_win_ext(res_dir)
+                for m in tf.getmembers():
+                    if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
+                        raise ValueError(f"Unsafe tar member type in results.tar: {m.name!r}")
+                    target = _strip_win_ext(dest_root / m.name)
+                    if not target.is_relative_to(dest_root):
+                        raise ValueError(f"Unsafe tar member path traversal in results.tar: {m.name!r}")
+                try:
+                    tf.extractall(res_dir, filter="data")
+                except TypeError:
+                    tf.extractall(res_dir)
 
             r18_model = MODELS_DIR / "local_style_r18.joblib"
             imp = import_director_results(
@@ -1091,5 +1165,5 @@ def run_colab_director(
             return {"ran": True, "export": exp, "import": imp}
         finally:
             if started_new and not keep_alive:
-                print(f"=== Stopping Colab director session '{session}' (stopping billing) ===", flush=True)
+                print(f"=== Stopping Colab director session '{session}' (stopping billing) ===", file=sys.stderr, flush=True)
                 _run_colab(["stop", "-s", session], check=False, timeout=60)

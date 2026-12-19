@@ -77,6 +77,7 @@ def test_workspace_speakers_lines_settings_and_dry_run_synth_api(tmp_path: Path)
     app = create_app(workspaces_root=tmp_path, env_path=env_file)
 
     with TestClient(app) as client:
+        client.headers["X-RPGV-Token"] = app.state.auth_token
         assert client.get("/api/health").status_code == 200
         w_list = client.get("/api/workspaces").json()["workspaces"]
         assert len(w_list) == 1 and w_list[0]["slug"] == "demo"

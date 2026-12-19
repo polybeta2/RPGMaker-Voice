@@ -13,18 +13,79 @@ from typing import Any, Callable, Literal
 import httpx
 
 from rpgv.ai.provider import LLMClient
+from rpgv.ai.r18 import r18_events_cte_sql, r18_predicate_sql
 from rpgv.db import ProjectDB
 from rpgv.script.chunks import ALLOWED_SCOPED_TAGS, compute_dedup_key, validate_irodori_tags
 
 ScriptMode = Literal["translate_missing", "annotate_style"]
 SceneFilter = Literal["all", "r18"]
 
+ALLOWED_EVENT_CUES: frozenset[str] = frozenset({
+    "pause",
+    "gasp",
+    "sigh",
+    "soft breathy giggle",
+    "soft breathy chuckle",
+    "nervous laugh",
+    "panting softly",
+    "breathy panting",
+    "breathy moan",
+    "breathy gasp",
+    "breathy sigh",
+    "sharp gasp",
+    "soft inhalation",
+    "soft sigh",
+    "whispering softly",
+    "trembling breath",
+})
+
+ALLOWED_DELIVERY_CUES: frozenset[str] = frozenset({
+    "calm, conversational",
+    "calm, polite",
+    "authoritative, calm",
+    "gentle, warm",
+    "affectionate, warm",
+    "playful, assertive",
+    "gentle, steady",
+    "playful, boastful",
+    "warm, reassuring",
+    "cheerful, animated",
+    "playful, amused",
+    "playful, teasing",
+    "boastful, assertive",
+    "serious, measured",
+    "stern, commanding",
+    "angry, fierce",
+    "disgusted, cold",
+    "fearful, trembling",
+    "embarrassed, flustered",
+    "alarmed, urgent",
+    "astonished, flustered",
+    "hesitant, shy",
+    "sorrowful, soft",
+    "tearful, trembling",
+    "hushed, reflective",
+    "exasperated, calm",
+    "alluring, teasing",
+    "affectionate, breathy",
+    "authoritative, alluring",
+    "breathless, breathy",
+    "bashful, trembling",
+    "anxious, breathless",
+    "breathless, strained",
+    "alarmed, flustered",
+    "breathy, weak",
+    "flustered, breathless",
+    "breathy, trembling",
+})
+
+ALLOWED_BRACKET_CUES: frozenset[str] = ALLOWED_EVENT_CUES | ALLOWED_DELIVERY_CUES
+
 _RE_XML_TAGS = re.compile(r"</?[a-zA-Z0-9_]+>")
 _RE_BRACKET_CUES = re.compile(r"\[([^\[\]]*)\]")
-_RE_WS_PUNCT = re.compile(r"[\s　「」『』（）()【】…・、。,.!！?？―—\-~〜♡♥♪]+")
-_RE_HAS_JP = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
+_RE_WS_PUNCT = re.compile(r"[\s　「」『』（）()【】〈〉《》［］…・、。,.!！?？―—\-~〜♡♥♪]+")
+_RE_HAS_JP = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u4e00-\u9fff]")
 _RE_BAD_STYLE_CHARS = re.compile(r"[{}`\\]|LINES_JSON|line_id|style_caption|tts_text", re.IGNORECASE)
-_RE_ASCII_CUE = re.compile(r"^[a-zA-Z0-9\s,\-'\.]+$")
 
 _TRANSLATE_SYSTEM = """You are a professional Japanese RPG localization & voice script adapter.
 Translate each dialogue item's `clean_text` into natural spoken Japanese (`jp_text`) matching the speaker's persona.
@@ -79,13 +140,13 @@ def validate_annotated_line(jp_text: str, style_caption: str, tts_text: str) -> 
         else:
             issues.append("invalid_tags")
 
-    # Bracket cue sanity (catch unbalanced brackets, empty cues, non-ASCII or essay-length cues)
+    # Bracket cue sanity (catch unbalanced brackets, empty cues, or non-whitelisted cues)
     if tts.count("[") != tts.count("]"):
         issues.append("unbalanced_brackets")
     else:
         for m in _RE_BRACKET_CUES.finditer(tts):
-            inner = m.group(1).strip()
-            if not inner or len(inner) > 45 or not _RE_ASCII_CUE.match(inner):
+            inner = m.group(1).strip().lower()
+            if not inner or len(inner) > 45 or inner not in ALLOWED_BRACKET_CUES:
                 issues.append("bad_bracket_cue")
                 break
 
@@ -109,6 +170,8 @@ def validate_annotated_line(jp_text: str, style_caption: str, tts_text: str) -> 
                     issues.append("jp_text_drift")
         elif jp_core != tts_core and SequenceMatcher(None, jp_core, tts_core).ratio() < 0.6:
             issues.append("jp_text_drift")
+    elif tts_core:
+        issues.append("jp_text_drift")
 
     return issues
 
@@ -172,23 +235,6 @@ def audit_annotated_lines(db: ProjectDB, *, reset_bad: bool = False) -> dict[str
         "issues_by_type": dict(issue_counts),
         "sample_bad_line_ids": [int(r["line_id"]) for r in bad_rows[:25]],
     }
-
-
-def _build_scene_batches(targets: list[dict[str, Any]], batch_size: int) -> list[list[dict[str, Any]]]:
-    """Group consecutive lines within the same (source_file, event_id, page_index) into context-preserving batches."""
-    batches: list[list[dict[str, Any]]] = []
-    cur: list[dict[str, Any]] = []
-    cur_scene: tuple[str, Any, int] | None = None
-    for row in targets:
-        scene_key = (str(row.get("source_file") or ""), row.get("event_id"), int(row.get("page_index") or 0))
-        if cur and (len(cur) >= batch_size or scene_key != cur_scene):
-            batches.append(cur)
-            cur = []
-        cur.append(row)
-        cur_scene = scene_key
-    if cur:
-        batches.append(cur)
-    return batches
 
 
 def _group_targets_by_scene(
@@ -311,7 +357,7 @@ async def script_lines_with_llm(
     if speaker_filter:
         clauses.append("l.speaker_id = ?")
         params.append(speaker_filter)
-    if tier_filter:
+    if tier_filter and tier_filter != "all":
         clauses.append("s.role_tier = ?")
         params.append(tier_filter)
     if mode == "translate_missing":
@@ -323,25 +369,9 @@ async def script_lines_with_llm(
     cte_sql = ""
     join_sql = ""
     if scene_filter == "r18":
-        cte_sql = """
-        WITH r18_events AS (
-            SELECT DISTINCT source_file, event_id
-            FROM lines
-            WHERE event_id IS NOT NULL
-              AND source_file NOT LIKE 'Scripts.%'
-              AND (
-                  picture_name LIKE 'ev_%'
-                  OR picture_name LIKE 'cg_%'
-                  OR picture_name LIKE '%_h%'
-                  OR jp_text LIKE '%♡%'
-                  OR jp_text LIKE '%♥%'
-              )
-        )
-        """
+        cte_sql = r18_events_cte_sql()
         join_sql = "LEFT JOIN r18_events re ON re.source_file = l.source_file AND re.event_id = l.event_id"
-        clauses.append(
-            "(re.event_id IS NOT NULL OR (l.source_file LIKE 'Scripts.%' AND (l.jp_text LIKE '%♡%' OR l.jp_text LIKE '%♥%')))"
-        )
+        clauses.append(f"(re.event_id IS NOT NULL OR {r18_predicate_sql('l')})")
 
     lim_sql = f"LIMIT {int(limit)}" if limit and limit > 0 else ""
     rows = db.conn.execute(

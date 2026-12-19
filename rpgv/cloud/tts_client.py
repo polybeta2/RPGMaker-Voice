@@ -3,16 +3,117 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import random
+import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 
 from rpgv.cloud.audio_post import check_audio_quality, generate_mock_ogg, process_wav_to_ogg
 from rpgv.config import CastEntry, load_cast_entries, save_cast_entries
 from rpgv.db import ProjectDB
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def _encode_m4a_atomic(src_ogg: Path, out_m4a: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found in PATH. Please install ffmpeg.")
+    out_m4a.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".m4a", dir=str(out_m4a.parent))
+    os.close(fd)
+    tmp_m4a = Path(tmp_name)
+    try:
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(src_ogg),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                str(tmp_m4a),
+            ],
+            check=True,
+        )
+        os.replace(tmp_m4a, out_m4a)
+    finally:
+        tmp_m4a.unlink(missing_ok=True)
+
+
+def _process_and_stage_audio(tmp_in: Path, out_ogg: Path, *, also_m4a: bool = False) -> tuple[Path, int, float]:
+    """Encode audio into a staged temp OGG in `out_ogg.parent` so quality gate runs BEFORE publishing."""
+    out_ogg = Path(out_ogg)
+    out_ogg.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".stage_", suffix=".ogg", dir=str(out_ogg.parent))
+    os.close(fd)
+    staged_ogg = Path(tmp_name)
+    try:
+        dur_ms, max_db = process_wav_to_ogg(tmp_in, staged_ogg, also_m4a=False)
+        return staged_ogg, dur_ms, max_db
+    except BaseException:
+        staged_ogg.unlink(missing_ok=True)
+        raise
+
+
+def _publish_staged_audio(staged_ogg: Path, out_ogg: Path, *, also_m4a: bool = False) -> None:
+    """Publish M4A (if requested) and atomically replace `out_ogg` last so paired files stay consistent."""
+    try:
+        if also_m4a:
+            _encode_m4a_atomic(staged_ogg, out_ogg.with_suffix(".m4a"))
+        os.replace(staged_ogg, out_ogg)
+    finally:
+        staged_ogg.unlink(missing_ok=True)
+
+
+def _build_async_client(
+    base_url: str,
+    headers: dict[str, str],
+    timeout: httpx.Timeout,
+    transport: httpx.AsyncBaseTransport | None,
+) -> httpx.AsyncClient:
+    trust_env = not _is_loopback_url(base_url)
+    try:
+        return httpx.AsyncClient(
+            base_url=base_url,
+            headers=headers,
+            timeout=timeout,
+            transport=transport,
+            trust_env=trust_env,
+        )
+    except httpx.InvalidURL as exc:
+        if not trust_env:
+            raise
+        print(
+            f"[warn] httpx failed parsing proxy env ({exc}); falling back to trust_env=False for {base_url}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return httpx.AsyncClient(
+            base_url=base_url,
+            headers=headers,
+            timeout=timeout,
+            transport=transport,
+            trust_env=False,
+        )
 
 
 class IrodoriTTSClient:
@@ -29,13 +130,11 @@ class IrodoriTTSClient:
         headers = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        is_local = "127.0.0.1" in self.base_url or "localhost" in self.base_url
-        self._client = httpx.AsyncClient(
-            base_url=self.base_url,
-            headers=headers,
-            timeout=httpx.Timeout(timeout, connect=30.0),
-            transport=transport,
-            trust_env=not is_local,
+        self._client = _build_async_client(
+            self.base_url,
+            headers,
+            httpx.Timeout(timeout, connect=30.0),
+            transport,
         )
 
     async def __aenter__(self) -> "IrodoriTTSClient":
@@ -408,14 +507,18 @@ async def run_batch_synthesis(
                         tmp_in = Path(tf.name)
                     try:
                         async with ffmpeg_sem:
-                            dur_ms, max_db = await asyncio.to_thread(
-                                process_wav_to_ogg, tmp_in, out_ogg, also_m4a=also_m4a
+                            staged_ogg, dur_ms, max_db = await asyncio.to_thread(
+                                _process_and_stage_audio, tmp_in, out_ogg, also_m4a=also_m4a
                             )
                     finally:
                         tmp_in.unlink(missing_ok=True)
 
                     qg_err = check_audio_quality(tts_text, dur_ms, max_db)
                     if qg_err is None:
+                        async with ffmpeg_sem:
+                            await asyncio.to_thread(
+                                _publish_staged_audio, staged_ogg, out_ogg, also_m4a=also_m4a
+                            )
                         db.mark_dedup_done(dedup_key, relpath, dur_ms, model_label)
                         succeeded += 1
                         total_audio_ms += dur_ms
@@ -423,6 +526,7 @@ async def run_batch_synthesis(
                         item_info["duration_ms"] = dur_ms
                         ok = True
                         break
+                    staged_ogg.unlink(missing_ok=True)
                     last_err = f"quality_gate:{qg_err}(dur={dur_ms}ms,db={max_db:.1f})"
 
                 if not ok:

@@ -15,6 +15,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -45,7 +46,7 @@ def _log(msg: str, log_fn: Callable[[str], None] | None = None) -> None:
     if log_fn:
         log_fn(line)
     else:
-        print(line, flush=True)
+        print(line, file=sys.stderr, flush=True)
 
 
 def _count_pending_groups(
@@ -80,14 +81,17 @@ def graceful_stop_legacy_worker(
     # 1. Stop Windows Scheduled Task (if on Windows and task exists)
     if os.name == "nt" and legacy_task_name:
         try:
+            env = os.environ.copy()
+            env["RPGV_LEGACY_TASK_NAME"] = str(legacy_task_name)
             subprocess.run(
                 [
                     "pwsh",
                     "-NoProfile",
                     "-Command",
-                    f"if (Get-ScheduledTask -TaskName '{legacy_task_name}' -ErrorAction SilentlyContinue) "
-                    f"{{ Stop-ScheduledTask -TaskName '{legacy_task_name}' -ErrorAction SilentlyContinue }}",
+                    "if (Get-ScheduledTask -TaskName $env:RPGV_LEGACY_TASK_NAME -ErrorAction SilentlyContinue) "
+                    "{ Stop-ScheduledTask -TaskName $env:RPGV_LEGACY_TASK_NAME -ErrorAction SilentlyContinue }",
                 ],
+                env=env,
                 capture_output=True,
                 timeout=20,
                 check=False,

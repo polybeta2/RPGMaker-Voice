@@ -1,8 +1,9 @@
 import { FolderOpen, Rocket, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { api } from "../api";
 import type { JobRecord } from "../types";
 import { FolderBrowserModal } from "./FolderBrowserModal";
+import { Modal } from "./Modal";
 
 interface NewProjectModalProps {
   open: boolean;
@@ -11,6 +12,7 @@ interface NewProjectModalProps {
 }
 
 export function NewProjectModal({ open, onClose, onCreated }: NewProjectModalProps) {
+  const titleId = useId();
   const [gameDir, setGameDir] = useState("");
   const [slug, setSlug] = useState("");
   const [jpSourceDir, setJpSourceDir] = useState("");
@@ -21,10 +23,22 @@ export function NewProjectModal({ open, onClose, onCreated }: NewProjectModalPro
   const [error, setError] = useState("");
   const [browseTarget, setBrowseTarget] = useState<"game" | "jp" | null>(null);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (!open) return;
+    setGameDir("");
+    setSlug("");
+    setJpSourceDir("");
+    setMtoolJson("");
+    setIncludeTroops(false);
+    setNarratorEnabled(false);
+    setSubmitting(false);
+    setError("");
+    setBrowseTarget(null);
+  }, [open]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (!gameDir.trim()) {
       setError("请选择或输入 RPG Maker 游戏目录。");
       return;
@@ -51,17 +65,27 @@ export function NewProjectModal({ open, onClose, onCreated }: NewProjectModalPro
 
   return (
     <>
-      <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-        <form
-          onSubmit={handleSubmit}
-          className="w-full max-w-xl overflow-hidden rounded-xl border border-zinc-800 bg-[#141720] shadow-2xl"
-        >
+      <Modal
+        open={open}
+        onClose={onClose}
+        titleId={titleId}
+        overlayClassName="z-40"
+        panelClassName="w-full max-w-xl overflow-hidden rounded-xl border border-zinc-800 bg-[#141720] shadow-2xl"
+      >
+        <form onSubmit={(e) => void handleSubmit(e)}>
           <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
             <div>
-              <h3 className="text-sm font-semibold text-zinc-100">新建游戏配音项目</h3>
+              <h3 id={titleId} className="text-sm font-semibold text-zinc-100">
+                新建游戏配音项目
+              </h3>
               <p className="text-xs text-zinc-400">自动识别 MV / MZ / VX Ace 引擎，一键解包、提取台词、还原日文并裁剪立绘头像</p>
             </div>
-            <button type="button" onClick={onClose} className="rounded p-1 text-zinc-400 hover:bg-zinc-800">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭新建项目窗口"
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800"
+            >
               <X className="h-4 w-4" />
             </button>
           </div>
@@ -168,7 +192,7 @@ export function NewProjectModal({ open, onClose, onCreated }: NewProjectModalPro
             </button>
           </div>
         </form>
-      </div>
+      </Modal>
 
       <FolderBrowserModal
         open={browseTarget !== null}

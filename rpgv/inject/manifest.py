@@ -8,6 +8,8 @@ from typing import Any
 
 from rpgv.config import WorkspaceConfig
 from rpgv.db import ProjectDB
+from rpgv.extract.common import fnv1a_djb2_hash
+from rpgv.inject.audio_sync import atomic_write_text
 
 
 def _strip_ext(relpath: str) -> str:
@@ -18,20 +20,55 @@ def _strip_ext(relpath: str) -> str:
     return p
 
 
+def _fetch_manifest_rows(db: ProjectDB) -> list[dict[str, Any]]:
+    if hasattr(db, "conn"):
+        sql = """
+            SELECT loc_key, text_hash, alt_text_hash, raw_text, clean_text, jp_text, audio_relpath
+            FROM lines
+            WHERE status = 'done' AND audio_relpath IS NOT NULL
+            ORDER BY line_id ASC
+        """
+        return [dict(r) for r in db.conn.execute(sql).fetchall()]
+    return db.get_done_lines_for_manifest()
+
+
 def build_manifest(db: ProjectDB, cfg: WorkspaceConfig) -> dict[str, Any]:
-    rows = db.get_done_lines_for_manifest()
+    rows = _fetch_manifest_rows(db)
     by_loc: dict[str, str] = {}
     by_hash: dict[str, str] = {}
+    stems: list[str] = []
 
     for r in rows:
         stem = _strip_ext(r["audio_relpath"])
+        stems.append(stem)
         by_loc[r["loc_key"]] = stem
-        th = r.get("text_hash")
-        if th and th not in by_hash:
-            by_hash[th] = stem
-        alt_h = r.get("alt_text_hash")
-        if alt_h and alt_h not in by_hash:
-            by_hash[alt_h] = stem
+
+    # Deterministic priority insertion into by_hash so secondary/alt hashes never shadow primary hashes:
+    # 1. Stored text_hash
+    # 2. Fresh raw_text hash (matches JS/Ruby runtime passing raw \N[n]/\C[n]/\V[n] text)
+    # 3. Fresh clean_text hash (matches runtimes/hooks passing actor-expanded text & legacy DBs)
+    # 4. Fresh jp_text hash (guards against stale alt_text_hash after jp_text edits)
+    # 5. Stored alt_text_hash (e.g. translated/CN alt hash)
+    def _put(h: str | None, stem: str) -> None:
+        if h and h not in by_hash:
+            by_hash[h] = stem
+
+    for r, stem in zip(rows, stems):
+        _put(r.get("text_hash"), stem)
+    for r, stem in zip(rows, stems):
+        raw_t = r.get("raw_text")
+        if raw_t:
+            _put(fnv1a_djb2_hash(str(raw_t)), stem)
+    for r, stem in zip(rows, stems):
+        clean_t = r.get("clean_text")
+        if clean_t:
+            _put(fnv1a_djb2_hash(str(clean_t)), stem)
+    for r, stem in zip(rows, stems):
+        jp_t = r.get("jp_text")
+        if jp_t:
+            _put(fnv1a_djb2_hash(str(jp_t)), stem)
+    for r, stem in zip(rows, stems):
+        _put(r.get("alt_text_hash"), stem)
 
     return {
         "version": 1,
@@ -47,5 +84,4 @@ def build_manifest(db: ProjectDB, cfg: WorkspaceConfig) -> dict[str, Any]:
 
 
 def write_manifest(manifest: dict[str, Any], out_path: Path) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(out_path, json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")

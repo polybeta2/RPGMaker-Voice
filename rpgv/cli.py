@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import signal
+import threading
 from pathlib import Path
 
 import click
+from click.core import ParameterSource
 
 from rpgv.ai.analyzer import analyze_speakers_with_llm
 from rpgv.ai.dossier import export_character_dossier, pre_screen_minor_speakers
@@ -75,6 +78,8 @@ from rpgv.config import (
     save_cast_entries,
     save_workspace_config,
     slugify,
+    safe_workspace_dir,
+    validate_slug,
     workspace_dir,
 )
 from rpgv.db import ProjectDB
@@ -89,11 +94,25 @@ from rpgv.script.jp_resolver import resolve_japanese
 from rpgv.script.speaker import assign_speakers_in_db, build_cast_file, sync_cast_file_to_db
 
 
+def _warn_secret_argv(param_name: str, env_var: str) -> None:
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None and ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE:
+        click.echo(
+            f"[warn] Passing secret via --{param_name.replace('_', '-')} exposes it in process lists/shell history. "
+            f"Prefer setting {env_var} env var instead.",
+            err=True,
+        )
+
+
 def _load_ws(slug: str) -> tuple[Path, WorkspaceConfig, ProjectDB]:
-    ws = workspace_dir(slug)
+    try:
+        clean_slug = validate_slug(slug)
+        ws = safe_workspace_dir(clean_slug)
+    except ValueError as exc:
+        raise click.ClickException(f"Invalid workspace slug '{slug}': {exc}") from exc
     cfg_path = ws / "workspace.json"
     if not cfg_path.exists():
-        raise click.ClickException(f"Workspace '{slug}' not found at {cfg_path}. Run `rpgv init` first.")
+        raise click.ClickException(f"Workspace '{clean_slug}' not found at {cfg_path}. Run `rpgv init` first.")
     cfg = load_workspace_config(cfg_path)
     db = ProjectDB(ws / "project.db")
     db.init_schema()
@@ -111,11 +130,20 @@ def main() -> None:
 @click.option("--jp-source", default="", help="Optional path to original Japanese version of the game.")
 @click.option("--mtool-json", default="", help="Optional path to MTool *_translated.json dictionary.")
 @click.option("--narrator/--no-narrator", default=False, help="Enable voicing narrator/unattributed lines.")
-def cmd_init(game_dir: Path, slug: str, jp_source: str, mtool_json: str, narrator: bool) -> None:
+@click.option("--force", is_flag=True, help="Overwrite existing workspace.json if slug already exists.")
+def cmd_init(game_dir: Path, slug: str, jp_source: str, mtool_json: str, narrator: bool, force: bool) -> None:
     """Stage 1: Detect RPG Maker engine, decrypt if needed, and initialize isolated workspace."""
     det = detect_game(game_dir)
-    ws_slug = slug or slugify(game_dir.name)
-    ws = workspace_dir(ws_slug)
+    raw_slug = slug or slugify(game_dir.name)
+    try:
+        ws_slug = validate_slug(raw_slug)
+        ws = safe_workspace_dir(ws_slug)
+    except ValueError as exc:
+        raise click.ClickException(f"Invalid workspace slug '{raw_slug}': {exc}") from exc
+    if (ws / "workspace.json").exists() and not force:
+        raise click.ClickException(
+            f"Workspace '{ws_slug}' already exists at {ws / 'workspace.json'}. Pass --force to overwrite."
+        )
     ws.mkdir(parents=True, exist_ok=True)
 
     decrypted_dir = ws / "decrypted"
@@ -148,7 +176,7 @@ def cmd_init(game_dir: Path, slug: str, jp_source: str, mtool_json: str, narrato
 
 @main.command("extract")
 @click.argument("slug")
-@click.option("--include-troops/--no-include-troops", default=True, show_default=True, help="Also extract battle troop dialogue.")
+@click.option("--include-troops/--no-include-troops", default=False, show_default=True, help="Also extract battle troop dialogue.")
 @click.option("--include-script-words", is_flag=True, help="Also extract Paradox-style Ruby word tables from Scripts.rvdata2 (DownWords/Present/SkillWords/Follower).")
 @click.option("--script-words-filter", default="", help="Comma-separated script name substrings when --include-script-words is enabled (e.g. 'DownWords,Follower,Present').")
 @click.option("--no-assets", is_flag=True, help="Skip cropping character faces and portraits.")
@@ -631,7 +659,7 @@ def cmd_cast_sync(slug: str) -> None:
 @click.option("--concurrency", default=8, show_default=True, type=int, help="Concurrent casting requests to TTS server.")
 @click.option("--auto-lock", is_flag=True, help="Automatically lock cand_1.wav as reference voice.")
 @click.option("--tts-url", default="", help="Direct Irodori-TTS-Server URL (e.g. http://127.0.0.1:8088), bypassing saved cloud state.")
-@click.option("--tts-api-key", default="", help="Optional Bearer API key for --tts-url.")
+@click.option("--tts-api-key", default="", envvar="RPGV_TTS_API_KEY", help="Optional Bearer API key for --tts-url (prefer RPGV_TTS_API_KEY env var).")
 def cmd_cast_generate(
     slug: str,
     candidates: int,
@@ -643,6 +671,7 @@ def cmd_cast_generate(
     tts_api_key: str,
 ) -> None:
     """Generate character voice candidates via local GPU or Colab TTS server."""
+    _warn_secret_argv("tts_api_key", "RPGV_TTS_API_KEY")
     if tts_url.strip():
         eff_url = tts_url.strip()
         eff_key = tts_api_key.strip()
@@ -734,7 +763,7 @@ def cmd_local_status() -> None:
     st = load_cloud_state()
     payload = {
         "hardware": hw,
-        "active_server": st.model_dump() if st else None,
+        "active_server": st.public_dict() if st else None,
     }
     click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
 
@@ -797,11 +826,12 @@ def cmd_local_start(
 
 @grp_local.command("connect")
 @click.option("--url", required=True, help="URL of an already-running Irodori-TTS-Server (e.g. http://127.0.0.1:8088).")
-@click.option("--api-key", default="", help="Optional Bearer API key.")
+@click.option("--api-key", default="", envvar="RPGV_TTS_API_KEY", help="Optional Bearer API key (prefer RPGV_TTS_API_KEY env var).")
 @click.option("--mode", type=click.Choice(["cast", "synth", "full"]), default="synth", show_default=True)
 @click.option("--gpu-label", default="external-gpu", show_default=True)
 def cmd_local_connect(url: str, api_key: str, mode: str, gpu_label: str) -> None:
     """Verify and attach an already-running local, Docker, LAN, or self-hosted Irodori-TTS-Server."""
+    _warn_secret_argv("api_key", "RPGV_TTS_API_KEY")
     try:
         st = connect_external_tts(
             url,
@@ -831,7 +861,10 @@ def grp_cloud() -> None:
 @click.option("--keep-session", is_flag=True)
 def cmd_cloud_cache(session: str, keep_session: bool) -> None:
     """Use a FREE Colab CPU session (0 GPU CU) to cache Irodori-TTS v5 models to Google Drive."""
-    cache_models_on_cpu(session=session, keep_session=keep_session)
+    try:
+        cache_models_on_cpu(session=session, keep_session=keep_session)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo("[ok] Models cached to MyDrive/Irodori-TTS/hf_cache.")
 
 
@@ -844,14 +877,17 @@ def cmd_cloud_cache(session: str, keep_session: bool) -> None:
 @click.option("--use-drive", is_flag=True, help="Mount Google Drive model cache (requires browser OAuth).")
 def cmd_cloud_start(mode: str, gpu: str, session: str, max_batch: int, reuse: bool, use_drive: bool) -> None:
     """Start Colab GPU session + Irodori-TTS-Server + Cloudflare HTTP/2 tunnel."""
-    st = start_gpu_server(
-        mode=mode,  # type: ignore[arg-type]
-        gpu=gpu,
-        session=session,
-        max_batch_size=max_batch,
-        reuse_session=reuse,
-        use_drive=use_drive,
-    )
+    try:
+        st = start_gpu_server(
+            mode=mode,  # type: ignore[arg-type]
+            gpu=gpu,
+            session=session,
+            max_batch_size=max_batch,
+            reuse_session=reuse,
+            use_drive=use_drive,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"[ok] Cloud TTS ready: {st.url} (mode={st.mode}, checkpoint={st.checkpoint})")
 
 
@@ -859,7 +895,10 @@ def cmd_cloud_start(mode: str, gpu: str, session: str, max_batch: int, reuse: bo
 @click.option("--session", default="", help="Override session name.")
 def cmd_cloud_stop(session: str) -> None:
     """Stop remote TTS server, wipe /tmp/tts_work, and release Colab GPU to stop billing."""
-    stop_gpu_server(session=session or None)
+    try:
+        stop_gpu_server(session=session or None)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo("[ok] Colab GPU session stopped.")
 
 
@@ -870,7 +909,7 @@ def cmd_cloud_status() -> None:
     if not st:
         click.echo("No active cloud TTS state recorded.")
         return
-    click.echo(st.model_dump_json(indent=2))
+    click.echo(json.dumps(st.public_dict(), ensure_ascii=False, indent=2))
 
 
 @grp_cloud.command("run-tier")
@@ -1316,7 +1355,7 @@ def cmd_cloud_snipe(
 @click.option("--m4a", is_flag=True, help="Also generate .m4a alongside .ogg (MV compatibility).")
 @click.option("--dry-run", is_flag=True, help="Generate local mock .ogg audio with 0 GPU usage.")
 @click.option("--tts-url", default="", help="Direct Irodori-TTS-Server URL (e.g. http://127.0.0.1:8088), bypassing saved cloud state.")
-@click.option("--tts-api-key", default="", help="Optional Bearer API key for --tts-url.")
+@click.option("--tts-api-key", default="", envvar="RPGV_TTS_API_KEY", help="Optional Bearer API key for --tts-url (prefer RPGV_TTS_API_KEY env var).")
 def cmd_synth(
     slug: str,
     concurrency: int,
@@ -1333,6 +1372,7 @@ def cmd_synth(
     tts_api_key: str,
 ) -> None:
     """Stage 5: Batch synthesize prepared lines via local GPU or Colab TTS server with resume & quality gate."""
+    _warn_secret_argv("tts_api_key", "RPGV_TTS_API_KEY")
     ws, _, db = _load_ws(slug)
     try:
         cast_path = ws / "cast" / "cast.json"
@@ -2076,10 +2116,11 @@ def grp_autodl() -> None:
 @click.option("--host", default="", help="SSH host (if not using --ssh).")
 @click.option("--port", default=22, show_default=True, type=int, help="SSH port.")
 @click.option("--user", default="root", show_default=True)
-@click.option("--password", default="", help="SSH password (or set AUTODL_SSH_PASSWORD env var).")
+@click.option("--password", default="", envvar="AUTODL_SSH_PASSWORD", help="SSH password (prefer AUTODL_SSH_PASSWORD env var).")
 @click.option("--remote-base", default=DEFAULT_REMOTE_BASE, show_default=True)
 def cmd_autodl_probe(ssh_cmd: str, host: str, port: int, user: str, password: str, remote_base: str) -> None:
     """Test SSH connection, inspect remote GPU/VRAM/cache, and show tuned multi-instance profile."""
+    _warn_secret_argv("password", "AUTODL_SSH_PASSWORD")
     try:
         info = probe_autodl_host(
             ssh_command=ssh_cmd,
@@ -2115,7 +2156,7 @@ def cmd_autodl_status(slug: str) -> None:
 @click.option("--host", default="", help="SSH host (if not using --ssh).")
 @click.option("--port", default=22, show_default=True, type=int)
 @click.option("--user", default="root", show_default=True)
-@click.option("--password", default="", help="SSH password (or set AUTODL_SSH_PASSWORD env var).")
+@click.option("--password", default="", envvar="AUTODL_SSH_PASSWORD", help="SSH password (prefer AUTODL_SSH_PASSWORD env var).")
 @click.option("--shard-size", default=0, show_default=True, type=int, help="Lines to claim (0 = 100% of remaining unleased lines).")
 @click.option("--order", type=click.Choice(["asc", "desc"]), default="asc", show_default=True)
 @click.option("--checkpoint-lines", default=2000, show_default=True, type=int, help="Lines per streamed .tar checkpoint.")
@@ -2147,8 +2188,27 @@ def cmd_autodl_synth(
     require_locked_voice: bool,
 ) -> None:
     """High-speed streaming synthesis on AutoDL / SSH GPU (4-stream Opus voice sync + live 2,000-line checkpoint pull)."""
+    _warn_secret_argv("password", "AUTODL_SSH_PASSWORD")
     ws, _, db = _load_ws(slug)
+    cancel_event = threading.Event()
+    interrupted = {"flag": False}
+
+    def _handle_sig(signum, frame) -> None:  # type: ignore[no-untyped-def]
+        interrupted["flag"] = True
+        cancel_event.set()
+        click.echo(f"\n[warn] Received signal {signum}; stopping AutoDL worker and releasing leases...", err=True)
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
     try:
+        try:
+            signal.signal(signal.SIGINT, _handle_sig)
+            if hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, _handle_sig)
+        except ValueError:
+            # Running outside main thread (e.g. certain test runners).
+            pass
+
         res = run_autodl_synthesis(
             db,
             ws,
@@ -2168,12 +2228,43 @@ def cmd_autodl_synth(
             worker_id=worker_id,
             remote_base=remote_base,
             resume=resume,
+            cancel_event=cancel_event,
             log_fn=click.echo,
         )
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        if interrupted["flag"]:
+            raise SystemExit(130)
+    except KeyboardInterrupt:
+        cancel_event.set()
+        click.echo("\n[warn] Interrupted! Stopping remote AutoDL worker and releasing leases...", err=True)
+        try:
+            stop_autodl_worker(
+                ws,
+                db=db,
+                ssh_command=ssh_cmd,
+                host=host,
+                port=port,
+                user=user,
+                password=password,
+                release_leases=True,
+                log_fn=lambda msg: click.echo(msg, err=True),
+            )
+        except Exception as stop_exc:
+            click.echo(f"[warn] Best-effort stop_autodl_worker failed: {stop_exc}", err=True)
+        raise SystemExit(130)
+    except click.ClickException:
+        raise
+    except SystemExit:
+        raise
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     finally:
+        try:
+            signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        except ValueError:
+            pass
         db.close()
 
 
@@ -2183,9 +2274,10 @@ def cmd_autodl_synth(
 @click.option("--host", default="")
 @click.option("--port", default=22, show_default=True, type=int)
 @click.option("--user", default="root", show_default=True)
-@click.option("--password", default="", help="SSH password (or set AUTODL_SSH_PASSWORD env var).")
+@click.option("--password", default="", envvar="AUTODL_SSH_PASSWORD", help="SSH password (prefer AUTODL_SSH_PASSWORD env var).")
 def cmd_autodl_stop(slug: str, ssh_cmd: str, host: str, port: int, user: str, password: str) -> None:
     """Stop remote AutoDL worker/TTS servers and release SQLite leases (still shut down in AutoDL console!)."""
+    _warn_secret_argv("password", "AUTODL_SSH_PASSWORD")
     ws, _, db = _load_ws(slug)
     try:
         res = stop_autodl_worker(
@@ -2200,6 +2292,12 @@ def cmd_autodl_stop(slug: str, ssh_cmd: str, host: str, port: int, user: str, pa
             log_fn=click.echo,
         )
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        if isinstance(res, dict) and res.get("ok") is False:
+            raise click.ClickException(str(res.get("error") or "Failed to stop remote AutoDL worker."))
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
     finally:
         db.close()
 
@@ -2210,8 +2308,13 @@ def cmd_autodl_stop(slug: str, ssh_cmd: str, host: str, port: int, user: str, pa
 @click.option("--no-open", is_flag=True, help="Do not automatically open the browser.")
 def cmd_ui(host: str, port: int, no_open: bool) -> None:
     """Launch the local RPGMaker-Voice Web Studio (Starlette/Uvicorn + React SPA)."""
-    from rpgv.server.app import run_studio_server
+    from rpgv.server.app import _is_loopback_host, run_studio_server
 
+    if not _is_loopback_host(host):
+        click.echo(
+            f"[SECURITY WARNING] --host {host} exposes the Web Studio API beyond localhost!",
+            err=True,
+        )
     run_studio_server(host=host, port=port, open_browser=not no_open)
 
 

@@ -12,8 +12,11 @@ NEVER echoes passwords or raw dialogue text.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -30,6 +33,147 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from scripts.eval_scene_director import evaluate_predictions
+from scripts.prepare_sft_dataset import (
+    CANONICAL_EVAL_MAX_NEW_TOKENS,
+    build_scoreboard_entry,
+    detect_bundle_version,
+    is_v2_bundle_name,
+    update_scoreboard_locked,
+)
+
+RUN_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_run_tag(tag: str) -> str:
+    """Validate operator-supplied `--run-tag` against safe shell/path characters (TS-08)."""
+    s = (tag or "").strip()
+    if not s or s in (".", "..") or not RUN_TAG_RE.match(s):
+        raise ValueError(
+            f"Invalid --run-tag {tag!r}: must match ^[A-Za-z0-9._-]+$ and not be '.' or '..'."
+        )
+    return s
+
+
+def compute_adapter_sha256(adapter_dir: Path) -> str:
+    """Compute a deterministic SHA-256 digest over all files in a local LoRA adapter directory (TS-10)."""
+    if not adapter_dir.exists() or not adapter_dir.is_dir():
+        raise FileNotFoundError(f"Adapter directory does not exist: {adapter_dir}")
+    h = hashlib.sha256()
+    for fp in sorted(p for p in adapter_dir.rglob("*") if p.is_file()):
+        rel = fp.relative_to(adapter_dir).as_posix().encode("utf-8")
+        h.update(rel)
+        h.update(b"\0")
+        with fp.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _normalize_fingerprint(fp: str) -> str:
+    """Normalize a host-key fingerprint (SHA256 base64 or colon-hex) for comparison."""
+    s = (fp or "").strip()
+    if s.upper().startswith("SHA256:"):
+        return "sha256:" + s[7:].strip().rstrip("=")
+    if s.upper().startswith("MD5:"):
+        return "md5:" + s[4:].strip().lower().replace(":", "")
+    # Bare colon-hex string (assume MD5 if 32 hex chars, SHA256 if 64 hex chars)
+    hex_only = s.lower().replace(":", "")
+    if re.fullmatch(r"[0-9a-f]{32}", hex_only):
+        return "md5:" + hex_only
+    if re.fullmatch(r"[0-9a-f]{64}", hex_only):
+        return "sha256:" + hex_only
+    return "sha256:" + s.rstrip("=")
+
+
+def _host_key_sha256_b64(key: paramiko.PKey) -> str:
+    digest = hashlib.sha256(key.asbytes()).digest()
+    return "sha256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _host_key_matches_fingerprint(key: paramiko.PKey, expected_fp: str) -> bool:
+    norm = _normalize_fingerprint(expected_fp)
+    if norm.startswith("md5:"):
+        md5_hex = hashlib.md5(key.asbytes()).hexdigest().lower()
+        return md5_hex == norm[4:]
+    sha_hex = hashlib.sha256(key.asbytes()).hexdigest().lower()
+    if norm == "sha256:" + sha_hex:
+        return True
+    return _host_key_sha256_b64(key) == norm
+
+
+class _PinnedFingerprintPolicy(paramiko.MissingHostKeyPolicy):
+    """Accept an unknown host key ONLY when its fingerprint matches the pinned value (TS-09)."""
+
+    def __init__(self, expected_fingerprint: str) -> None:
+        self.expected_fingerprint = expected_fingerprint
+
+    def missing_host_key(self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey) -> None:
+        if not _host_key_matches_fingerprint(key, self.expected_fingerprint):
+            actual = _host_key_sha256_b64(key)
+            raise paramiko.SSHException(
+                f"SSH host key fingerprint mismatch for {hostname}: expected={self.expected_fingerprint!r} got={actual!r}"
+            )
+
+
+def _configure_ssh_host_key_policy(
+    client: paramiko.SSHClient,
+    *,
+    known_hosts: Path | None = None,
+    host_key_fingerprint: str = "",
+    allow_unknown_host_key: bool = False,
+) -> None:
+    """Load known_hosts and enforce strict host-key verification (TS-09)."""
+    client.load_system_host_keys()
+    if known_hosts is not None:
+        if not known_hosts.exists():
+            raise FileNotFoundError(f"Specified --known-hosts file not found: {known_hosts}")
+        client.load_host_keys(str(known_hosts))
+    else:
+        default_kh = Path.home() / ".ssh" / "known_hosts"
+        if default_kh.exists():
+            try:
+                client.load_host_keys(str(default_kh))
+            except Exception:
+                pass
+
+    fp = (host_key_fingerprint or "").strip()
+    if fp:
+        client.set_missing_host_key_policy(_PinnedFingerprintPolicy(fp))
+    elif allow_unknown_host_key:
+        print(
+            "[ssh-warn] --allow-unknown-host-key set: using AutoAddPolicy (insecure against MITM).",
+            file=sys.stderr,
+            flush=True,
+        )
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    else:
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+
+
+def _infer_adapter_train_bundle(resume_adapter: Path | None, explicit_bundle: str | None) -> str | None:
+    """Infer the training bundle version for an existing/resumed adapter (TS-02)."""
+    if explicit_bundle:
+        return explicit_bundle.strip()
+    if resume_adapter is None:
+        return None
+    for parent in (resume_adapter.parent, resume_adapter):
+        for fname in ("train_summary.json", "train_config.json"):
+            fp = parent / fname
+            if fp.exists():
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                    tb = str(data.get("train_bundle") or (data.get("config") or {}).get("train_bundle") or "").strip()
+                    if tb:
+                        return tb
+                except Exception:
+                    pass
+    name_low = resume_adapter.parent.name.lower()
+    if "v2" in name_low:
+        return "v2_p1_mood_first_balanced"
+    if "v1" in name_low:
+        return "v1"
+    return None
 
 DISTILL_DIR = ROOT_DIR / "workspaces" / "director_distill"
 BUNDLE_DIR = DISTILL_DIR / "kaggle_bundle"
@@ -134,7 +278,7 @@ def _sftp_mkdir_p(sftp: paramiko.SFTPClient, remote_dir: str) -> None:
             sftp.mkdir(cur)
 
 
-def _build_cfg(spec: dict[str, Any], vram_gb: float) -> dict[str, Any]:
+def _build_cfg(spec: dict[str, Any], vram_gb: float, *, train_bundle: str = "v1") -> dict[str, Any]:
     is_small = float(spec.get("size_b", 4.0)) <= 2.2
     # Use batch=1 + grad_accum=16 for 0% padding waste on variable-length RPG scenes (transformers 5.27 dropped group_by_length)
     use_4bit = vram_gb < 21.0
@@ -144,6 +288,7 @@ def _build_cfg(spec: dict[str, Any], vram_gb: float) -> dict[str, Any]:
     return {
         "model_id": spec["model_id"],
         "run_tag": spec["run_tag"],
+        "train_bundle": train_bundle,
         "epochs": int(spec.get("epochs", 3)),
         "lr": float(spec.get("lr", 1.5e-4)),
         "lora_r": int(spec.get("lora_r", 32)),
@@ -155,7 +300,7 @@ def _build_cfg(spec: dict[str, Any], vram_gb: float) -> dict[str, Any]:
         "warmup_ratio": 0.06,
         "weight_decay": 0.01,
         "seed": 42,
-        "eval_max_new_tokens": 2048,
+        "eval_max_new_tokens": CANONICAL_EVAL_MAX_NEW_TOKENS,
         "eval_batch_size": eval_bs,
         "use_4bit": use_4bit,
         "gradient_checkpointing": use_gc,
@@ -170,28 +315,34 @@ def _update_scoreboard(
     train_summary: dict[str, Any],
     throughput: dict[str, Any],
     *,
+    train_bundle: str = "v1",
+    epochs: float | int | None = None,
+    lr: float | None = None,
+    eval_max_new_tokens: int = CANONICAL_EVAL_MAX_NEW_TOKENS,
+    adapter_sha256: str = "",
+    adapter_tag: str = "",
     eval_v2_metrics: dict[str, Any] | None = None,
 ) -> None:
     sb_path = DISTILL_DIR / "bakeoff_scoreboard.json"
-    board: dict[str, Any] = {}
-    if sb_path.exists():
-        try:
-            board = json.loads(sb_path.read_text(encoding="utf-8"))
-        except Exception:
-            board = {}
-
-    entry: dict[str, Any] = {
-        "model_id": model_id,
-        "trained_on": gpu_name,
-        "eval_metrics": metrics,
-        "train_summary": train_summary,
-        "eval_throughput": throughput,
-        "updated_at": _ts(),
-    }
-    if eval_v2_metrics is not None:
-        entry["eval_v2_r18_metrics"] = eval_v2_metrics
-    board[tag] = entry
-    sb_path.write_text(json.dumps(board, indent=2, ensure_ascii=False), encoding="utf-8")
+    cfg_d = train_summary.get("config") if isinstance(train_summary.get("config"), dict) else {}
+    extra = {"adapter_tag": adapter_tag} if adapter_tag else None
+    entry = build_scoreboard_entry(
+        runner="autodl",
+        model_id=model_id,
+        trained_on=gpu_name,
+        train_bundle=train_bundle,
+        epochs=epochs if epochs is not None else cfg_d.get("epochs"),
+        lr=lr if lr is not None else cfg_d.get("lr"),
+        eval_max_new_tokens=int(cfg_d.get("eval_max_new_tokens") or eval_max_new_tokens),
+        eval_metrics=metrics,
+        train_summary=train_summary,
+        eval_throughput=throughput,
+        eval_v2_r18_metrics=eval_v2_metrics,
+        adapter_sha256=adapter_sha256 or str(train_summary.get("adapter_sha256") or throughput.get("adapter_sha256") or ""),
+        updated_at=_ts(),
+        extra=extra,
+    )
+    update_scoreboard_locked(sb_path, tag, entry)
 
 
 def main() -> None:
@@ -207,8 +358,12 @@ def main() -> None:
     ap.add_argument("--lr-override", type=float, default=0.0, help="Override learning rate for all selected models (>0)")
     ap.add_argument("--bundle-dir", type=Path, default=BUNDLE_DIR, help="Local SFT bundle dir (v1 or v2)")
     ap.add_argument("--resume-adapter", type=Path, default=None, help="Optional local LoRA dir to warm-start or eval-only")
+    ap.add_argument("--adapter-train-bundle", default="", help="Optional explicit training bundle version for --resume-adapter")
     ap.add_argument("--eval-only", action="store_true", help="Skip training and only evaluate --resume-adapter")
     ap.add_argument("--run-tag", default="", help="Custom output dir & scoreboard tag (single-model runs)")
+    ap.add_argument("--known-hosts", type=Path, default=None, help="Optional SSH known_hosts file path")
+    ap.add_argument("--host-key-fingerprint", default="", help="Pinned SSH server host key fingerprint (SHA256:...)")
+    ap.add_argument("--allow-unknown-host-key", action="store_true", help="Explicitly opt into insecure AutoAddPolicy")
     ap.add_argument("--keep-model-cache", action="store_true", help="Keep remote NVMe base model weights after run")
     args = ap.parse_args()
 
@@ -217,6 +372,42 @@ def main() -> None:
         if tag not in CONTENDERS:
             raise ValueError(f"Unknown model tag: {tag}")
 
+    # TS-08: Validate operator-supplied --run-tag before any remote shell interpolation.
+    validated_run_tag = ""
+    if args.run_tag.strip():
+        validated_run_tag = validate_run_tag(args.run_tag)
+
+    # TS-10: Require and validate --resume-adapter locally BEFORE connecting/uploading.
+    resume_adapter_path: Path | None = None
+    resume_adapter_sha256 = ""
+    resume_adapter_tag = ""
+    if args.eval_only and args.resume_adapter is None:
+        raise SystemExit("--eval-only requires --resume-adapter pointing to a local LoRA adapter directory.")
+    if args.resume_adapter is not None:
+        resume_adapter_path = Path(args.resume_adapter).resolve()
+        if not resume_adapter_path.exists() or not (resume_adapter_path / "adapter_config.json").exists():
+            raise SystemExit(
+                f"Invalid --resume-adapter path (missing adapter_config.json): {resume_adapter_path}"
+            )
+        resume_adapter_sha256 = compute_adapter_sha256(resume_adapter_path)
+        resume_adapter_tag = resume_adapter_path.parent.name or resume_adapter_path.name
+        print(
+            f"[{_ts()}] [adapter] Validated local adapter {resume_adapter_path} "
+            f"(tag={resume_adapter_tag} sha256={resume_adapter_sha256[:12]}...)",
+            flush=True,
+        )
+
+    bundle_dir = Path(args.bundle_dir)
+    bundle_version = detect_bundle_version(bundle_dir)
+    effective_train_bundle = bundle_version
+    if args.eval_only:
+        inferred_tb = _infer_adapter_train_bundle(
+            resume_adapter_path, args.adapter_train_bundle.strip() or None
+        )
+        effective_train_bundle = inferred_tb or "unknown"
+    elif args.adapter_train_bundle.strip():
+        effective_train_bundle = args.adapter_train_bundle.strip()
+
     password = os.environ.get(args.password_env, "").strip() or None
     key_file = args.key_file.strip() or None
     if not password and not key_file:
@@ -224,7 +415,12 @@ def main() -> None:
 
     print(f"[{_ts()}] [ssh] Connecting to {args.user}@{args.host}:{args.port} ...", flush=True)
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    _configure_ssh_host_key_policy(
+        client,
+        known_hosts=args.known_hosts,
+        host_key_fingerprint=args.host_key_fingerprint,
+        allow_unknown_host_key=args.allow_unknown_host_key,
+    )
     client.connect(
         hostname=args.host,
         port=args.port,
@@ -236,6 +432,15 @@ def main() -> None:
     )
     transport = client.get_transport()
     if transport:
+        # TS-09: Verify pinned fingerprint post-connect as well (protects even if known_hosts had a stale entry).
+        if args.host_key_fingerprint.strip():
+            server_key = transport.get_remote_server_key()
+            if not _host_key_matches_fingerprint(server_key, args.host_key_fingerprint):
+                client.close()
+                raise paramiko.SSHException(
+                    f"Pinned SSH host key fingerprint mismatch for {args.host}:{args.port}: "
+                    f"expected={args.host_key_fingerprint!r} got={_host_key_sha256_b64(server_key)!r}"
+                )
         transport.set_keepalive(30)
 
     try:
@@ -253,29 +458,37 @@ def main() -> None:
         vram_gb = float(parts[1]) / 1024.0 if len(parts) > 1 else 24.0
         print(f"[{_ts()}] [gpu] Remote GPU: {gpu_name} ({vram_gb:.1f} GB VRAM)", flush=True)
 
-        bundle_dir = Path(args.bundle_dir)
         remote_root = "/root/autodl-tmp/rpgv_bakeoff"
         remote_resume_dir = ""
+        # TS-02: Only upload/evaluate sft_eval_v2 for clean v2-only adapters.
+        allow_eval_v2 = is_v2_bundle_name(effective_train_bundle)
+        ev2_local = bundle_dir / "sft_eval_v2.jsonl.gz"
+        upload_ev2 = allow_eval_v2 and ev2_local.exists()
+        if ev2_local.exists() and not allow_eval_v2:
+            print(
+                f"[{_ts()}] [bundle-guard] Skipping sft_eval_v2 upload/scoring because "
+                f"train_bundle={effective_train_bundle!r} is not v2-only (prevents TS-02 leakage).",
+                flush=True,
+            )
+
         sftp = client.open_sftp()
         try:
             _sftp_mkdir_p(sftp, f"{remote_root}/bundle")
             _sftp_mkdir_p(sftp, f"{remote_root}/out")
             _sftp_mkdir_p(sftp, f"{remote_root}/tmp")
             _sftp_mkdir_p(sftp, "/root/autodl-tmp/hf_cache")
-            print(f"[{_ts()}] [upload] Uploading train_director.py & SFT bundle ({bundle_dir.name})...", flush=True)
+            print(f"[{_ts()}] [upload] Uploading train_director.py & SFT bundle ({bundle_dir.name}, version={bundle_version})...", flush=True)
             sftp.put(str(TRAIN_SCRIPT), f"{remote_root}/train_director.py")
             sftp.put(str(bundle_dir / "sft_train.jsonl.gz"), f"{remote_root}/bundle/sft_train.jsonl.gz")
             sftp.put(str(bundle_dir / "sft_eval.jsonl.gz"), f"{remote_root}/bundle/sft_eval.jsonl.gz")
-            ev2_local = bundle_dir / "sft_eval_v2.jsonl.gz"
-            if ev2_local.exists():
+            if upload_ev2:
                 sftp.put(str(ev2_local), f"{remote_root}/bundle/sft_eval_v2.jsonl.gz")
                 print(f"[{_ts()}] [upload] Uploaded sft_eval_v2.jsonl.gz (balanced R18 eval v2)", flush=True)
-            if args.resume_adapter and Path(args.resume_adapter).exists():
-                res_local = Path(args.resume_adapter)
+            if resume_adapter_path is not None:
                 remote_resume_dir = f"{remote_root}/resume_adapter"
                 tmp_tgz = DISTILL_DIR / "_tmp_resume_adapter.tar.gz"
                 with tarfile.open(tmp_tgz, "w:gz") as tf:
-                    for fp in res_local.iterdir():
+                    for fp in resume_adapter_path.iterdir():
                         if fp.is_file():
                             tf.add(fp, arcname=fp.name)
                 print(f"[{_ts()}] [upload] Uploading warm-start adapter ({tmp_tgz.stat().st_size/1024/1024:.1f} MB)...", flush=True)
@@ -284,12 +497,15 @@ def main() -> None:
         finally:
             sftp.close()
 
-        if not (bundle_dir / "sft_eval_v2.jsonl.gz").exists():
-            _ssh_exec(client, f"rm -f {remote_root}/bundle/sft_eval_v2.jsonl.gz", stream=False, timeout=30)
+        q_root = shlex.quote(remote_root)
+        if not upload_ev2:
+            _ssh_exec(client, f"rm -f {shlex.quote(f'{remote_root}/bundle/sft_eval_v2.jsonl.gz')}", stream=False, timeout=30)
         if remote_resume_dir:
+            q_resume = shlex.quote(remote_resume_dir)
+            q_resume_tgz = shlex.quote(f"{remote_root}/resume_adapter.tar.gz")
             _ssh_exec(
                 client,
-                f"rm -rf {remote_resume_dir} && mkdir -p {remote_resume_dir} && tar -xzf {remote_root}/resume_adapter.tar.gz -C {remote_resume_dir} && rm -f {remote_root}/resume_adapter.tar.gz",
+                f"rm -rf {q_resume} && mkdir -p {q_resume} && tar -xzf {q_resume_tgz} -C {q_resume} && rm -f {q_resume_tgz}",
                 stream=False,
                 timeout=120,
             )
@@ -326,7 +542,7 @@ def main() -> None:
 
         t_all = time.monotonic()
         for idx, tag in enumerate(model_tags, 1):
-            out_tag = args.run_tag.strip() if (args.run_tag.strip() and len(model_tags) == 1) else tag
+            out_tag = validate_run_tag(validated_run_tag if (validated_run_tag and len(model_tags) == 1) else tag)
             local_run_dir = RUNS_DIR / out_tag
             done = (local_run_dir / "eval_metrics.json").exists() and (
                 args.eval_only or (local_run_dir / "adapter" / "adapter_config.json").exists()
@@ -413,12 +629,12 @@ def main() -> None:
                 )
                 pf_cmd = (
                     turbo_prefix
-                    + f"nohup python3 -c {shlex.quote(pf_py)} >/root/autodl-tmp/prefetch_{next_tag}.log 2>&1 </dev/null &"
+                    + f"nohup python3 -c {shlex.quote(pf_py)} >{shlex.quote(f'/root/autodl-tmp/prefetch_{next_tag}.log')} 2>&1 </dev/null &"
                 )
                 _ssh_exec(client, f"bash -lc {shlex.quote(pf_cmd)}", stream=False, timeout=30)
                 print(f"[{_ts()}] [prefetch] Started background CPU prefetch for next model '{next_tag}' while GPU trains!", flush=True)
 
-            cfg = _build_cfg(spec, vram_gb)
+            cfg = _build_cfg(spec, vram_gb, train_bundle=effective_train_bundle)
             cfg["run_tag"] = out_tag
             if args.epochs_override > 0:
                 cfg["epochs"] = args.epochs_override
@@ -426,6 +642,8 @@ def main() -> None:
                 cfg["lr"] = args.lr_override
             if remote_resume_dir:
                 cfg["resume_adapter_dir"] = remote_resume_dir
+                cfg["resume_adapter_sha256"] = resume_adapter_sha256
+                cfg["resume_adapter_tag"] = resume_adapter_tag
             if args.eval_only:
                 cfg["eval_only"] = True
             cfg["model_id"] = remote_model_dir  # Train directly from fast local NVMe directory!
@@ -440,7 +658,7 @@ def main() -> None:
                 sftp.close()
 
             print(
-                f"cfg: tag={out_tag} max_seq={cfg['max_seq_len']} max_new={cfg['eval_max_new_tokens']} "
+                f"cfg: tag={out_tag} bundle={effective_train_bundle} max_seq={cfg['max_seq_len']} max_new={cfg['eval_max_new_tokens']} "
                 f"bs={cfg['per_device_batch']}x{cfg['grad_accum']} ep={cfg['epochs']} lr={cfg['lr']} "
                 f"4bit={cfg['use_4bit']} gc={cfg['gradient_checkpointing']} eval_bs={cfg['eval_batch_size']} "
                 f"resume={bool(remote_resume_dir)} eval_only={bool(args.eval_only)}",
@@ -450,15 +668,20 @@ def main() -> None:
             remote_out = f"{remote_root}/out/{out_tag}"
             remote_tmp = f"{remote_root}/tmp/{out_tag}"
             remote_tgz = f"{remote_root}/{out_tag}_result.tar.gz"
+            q_out = shlex.quote(remote_out)
+            q_tmp = shlex.quote(remote_tmp)
+            q_tgz = shlex.quote(remote_tgz)
+            q_bundle = shlex.quote(f"{remote_root}/bundle")
+            q_script = shlex.quote(f"{remote_root}/train_director.py")
             run_cmd = (
                 turbo_prefix
-                + f"rm -rf {remote_out} {remote_tmp} {remote_tgz} && mkdir -p {remote_out} {remote_tmp} && "
-                f"DIRECTOR_BUNDLE_DIR={remote_root}/bundle "
-                f"DIRECTOR_OUT_DIR={remote_out} "
-                f"DIRECTOR_TMP_DIR={remote_tmp} "
+                + f"rm -rf {q_out} {q_tmp} {q_tgz} && mkdir -p {q_out} {q_tmp} && "
+                f"DIRECTOR_BUNDLE_DIR={q_bundle} "
+                f"DIRECTOR_OUT_DIR={q_out} "
+                f"DIRECTOR_TMP_DIR={q_tmp} "
                 f"RPGV_DEPS_READY=1 "
-                f"python3 -u {remote_root}/train_director.py && "
-                f"tar -czf {remote_tgz} -C {remote_out} . && ls -lh {remote_tgz}"
+                f"python3 -u {q_script} && "
+                f"tar -czf {q_tgz} -C {q_out} . && ls -lh {q_tgz}"
             )
             t0 = time.monotonic()
             rc, _ = _ssh_exec(client, f"bash -lc {shlex.quote(run_cmd)}", stream=True, timeout=7200)
@@ -493,10 +716,11 @@ def main() -> None:
                     pass
 
             # Free disk cache before next contender (unless --keep-model-cache)
-            rm_targets = f"{remote_tmp} {remote_out} {remote_tgz}"
+            rm_list = [shlex.quote(remote_tmp), shlex.quote(remote_out), shlex.quote(remote_tgz)]
             if not args.keep_model_cache:
-                rm_targets += f" {remote_model_dir} /root/autodl-tmp/hf_cache/hub/models--*"
-            _ssh_exec(client, f"rm -rf {rm_targets}", stream=False, timeout=120)
+                rm_list.append(shlex.quote(remote_model_dir))
+                rm_list.append("/root/autodl-tmp/hf_cache/hub/models--*")
+            _ssh_exec(client, f"rm -rf {' '.join(rm_list)}", stream=False, timeout=120)
 
             pred_path = local_run_dir / "eval_pred.jsonl"
             pred_v2_path = local_run_dir / "eval_v2_pred.jsonl"
@@ -505,11 +729,22 @@ def main() -> None:
             train_summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
             throughput = json.loads(tp_path.read_text(encoding="utf-8")) if tp_path.exists() else {}
 
+            adapter_sha = resume_adapter_sha256 if args.eval_only else (
+                compute_adapter_sha256(adapter_dir) if adapter_dir.exists() else str(train_summary.get("adapter_sha256") or "")
+            )
+            adapter_tag = resume_adapter_tag if args.eval_only else out_tag
+
             metrics_v2: dict[str, Any] | None = None
             ev2_man = DISTILL_DIR / "eval_v2_r18_manifest.json"
             ev2_gold = DISTILL_DIR / "eval_v2_r18_teacher.jsonl"
-            if pred_v2_path.exists() and ev2_man.exists() and ev2_gold.exists():
-                metrics_v2 = evaluate_predictions(ev2_man, ev2_gold, pred_v2_path)
+            if allow_eval_v2 and pred_v2_path.exists() and ev2_man.exists() and ev2_gold.exists():
+                metrics_v2 = evaluate_predictions(
+                    ev2_man,
+                    ev2_gold,
+                    pred_v2_path,
+                    eval_split="eval_v2_r18",
+                    adapter_train_bundle=effective_train_bundle,
+                )
                 (local_run_dir / "eval_v2_metrics.json").write_text(
                     json.dumps(metrics_v2, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
@@ -526,12 +761,26 @@ def main() -> None:
                     DISTILL_DIR / "eval_manifest.json",
                     DISTILL_DIR / "eval_teacher.jsonl",
                     pred_path,
+                    eval_split="eval_v1",
+                    adapter_train_bundle=effective_train_bundle,
                 )
                 (local_run_dir / "eval_metrics.json").write_text(
                     json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
                 _update_scoreboard(
-                    out_tag, spec["model_id"], gpu_name, metrics, train_summary, throughput, eval_v2_metrics=metrics_v2
+                    out_tag,
+                    spec["model_id"],
+                    gpu_name,
+                    metrics,
+                    train_summary,
+                    throughput,
+                    train_bundle=effective_train_bundle,
+                    epochs=cfg["epochs"],
+                    lr=cfg["lr"],
+                    eval_max_new_tokens=int(cfg["eval_max_new_tokens"]),
+                    adapter_sha256=adapter_sha,
+                    adapter_tag=adapter_tag,
+                    eval_v2_metrics=metrics_v2,
                 )
                 print(
                     f"[{_ts()}] [SCORE-V1] {out_tag}: json={metrics['json_valid_rate']:.3f} cn0={metrics['zero_cn_leak_rate']:.3f} "

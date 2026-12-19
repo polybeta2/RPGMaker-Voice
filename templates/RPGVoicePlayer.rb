@@ -178,6 +178,9 @@ module RPGVoicePlayer
       end
     end
 
+    RE_WS_RUN = /[\s\u00A0\u3000\u2000-\u200A\u202F\u205F\u1680\u2028\u2029\uFEFF]+/
+    RE_WS_TRIM = /\A[\s\u00A0\u3000\u2000-\u200A\u202F\u205F\u1680\u2028\u2029\uFEFF]+|[\s\u00A0\u3000\u2000-\u200A\u202F\u205F\u1680\u2028\u2029\uFEFF]+\z/
+
     def normalize_for_hash(text)
       return "" if text.nil?
       s = text.to_s.dup
@@ -185,8 +188,9 @@ module RPGVoicePlayer
       s.gsub!(/\\n<[^>]+>/i, "")
       s.gsub!(/\\(?:C|I|V|P|G|PX|PY|FS|FN|OC|OW|S)\[[^\]]*\]/i, "")
       s.gsub!(/\\[\.\|\!\^\{\}\$\>\<\\]/, "")
-      s.gsub!(/\s+/, " ")
-      s.strip
+      s.gsub!(RE_WS_RUN, " ")
+      s.gsub!(RE_WS_TRIM, "")
+      s
     end
 
     def fnv1a_djb2(text)
@@ -198,6 +202,25 @@ module RPGVoicePlayer
         djb = (((djb << 5) + djb) + b) & 0xFFFFFFFF
       end
       sprintf("%08x%08x", fnv, djb)
+    end
+
+    def push_pending_common_event(cid)
+      @pending_ce_stack ||= []
+      @pending_ce_stack.push([cid.to_i, false])
+    end
+
+    def pop_pending_common_event
+      @pending_ce_stack.pop if @pending_ce_stack && !@pending_ce_stack.empty?
+    end
+
+    def consume_pending_common_event
+      return nil unless @pending_ce_stack && !@pending_ce_stack.empty?
+      top = @pending_ce_stack[-1]
+      if top && !top[1] && top[0] > 0
+        top[1] = true
+        return top[0]
+      end
+      nil
     end
 
     def play_for(loc_key, text)
@@ -309,7 +332,20 @@ class Game_Interpreter
   def setup(list, event_id = 0)
     rpgv_orig_setup(list, event_id)
     @rpgv_scope = nil
-    if event_id > 0 && $game_map && $game_map.events[event_id]
+    pending_ce = RPGVoicePlayer.consume_pending_common_event
+    if pending_ce && pending_ce > 0
+      @rpgv_scope = sprintf("common:%03d", pending_ce)
+    elsif $data_common_events && list
+      $data_common_events.each_with_index do |ce, idx|
+        next unless ce
+        if ce.list.equal?(list)
+          ce_id = (ce.respond_to?(:id) && ce.id && ce.id > 0) ? ce.id : idx
+          @rpgv_scope = sprintf("common:%03d", ce_id)
+          break
+        end
+      end
+    end
+    if @rpgv_scope.nil? && event_id > 0 && $game_map && $game_map.events[event_id]
       ev = $game_map.events[event_id]
       page_idx = 0
       begin
@@ -323,14 +359,6 @@ class Game_Interpreter
         page_idx = 0
       end
       @rpgv_scope = sprintf("map:%03d:ev:%d:pg:%d", @map_id, event_id, page_idx)
-    elsif $data_common_events
-      $data_common_events.each_with_index do |ce, idx|
-        next unless ce
-        if ce.list.equal?(list)
-          @rpgv_scope = sprintf("common:%03d", idx)
-          break
-        end
-      end
     end
     if @rpgv_scope.nil? && $data_troops && $game_troop && $game_troop.troop
       tr = $game_troop.troop
@@ -351,11 +379,15 @@ class Game_Interpreter
 
   alias rpgv_orig_command_117 command_117
   def command_117
-    cid = @params[0]
-    rpgv_orig_command_117
-    if @child_interpreter && cid && cid > 0
-      @child_interpreter.rpgv_set_scope(sprintf("common:%03d", cid))
+    cid = @params && @params[0] ? @params[0].to_i : 0
+    pushed = false
+    if cid > 0
+      RPGVoicePlayer.push_pending_common_event(cid)
+      pushed = true
     end
+    rpgv_orig_command_117
+  ensure
+    RPGVoicePlayer.pop_pending_common_event if pushed
   end
 
   alias rpgv_orig_setup_reserved_common_event setup_reserved_common_event

@@ -21,17 +21,19 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 T_START = time.time()
 
@@ -168,46 +170,343 @@ def _port_open(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _kill_servers() -> None:
-    subprocess.run(["pkill", "-f", "irodori_openai_tts"], check=False)
-    subprocess.run(["pkill", "-f", "fast_runtime_patch.py"], check=False)
+def _atomic_write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _write_pidfile(base_dir: Path, *, shard_id: str = "", worker_id: str = "") -> Path:
+    pid = os.getpid()
+    pgid = os.getpgrp() if hasattr(os, "getpgrp") else pid
+    pid_path = base_dir / "worker.pid"
+    info = {
+        "pid": pid,
+        "pgid": pgid,
+        "started_at": T_START,
+        "started_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T_START)),
+        "tag": "autodl_synth_worker.py",
+        "shard_id": shard_id,
+        "worker_id": worker_id,
+    }
+    _atomic_write_json(pid_path, info)
+    return pid_path
+
+
+def _remove_pidfile(base_dir: Path) -> None:
+    pid_path = base_dir / "worker.pid"
+    if not pid_path.exists():
+        return
+    try:
+        raw = pid_path.read_text(encoding="utf-8").strip()
+        recorded_pid = int(json.loads(raw).get("pid")) if raw.startswith("{") else int(raw)
+        if recorded_pid == os.getpid():
+            pid_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _proc_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            content = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rp = content.rfind(")")
+            if rp != -1:
+                state = content[rp + 2 : rp + 3]
+                if state == "Z":
+                    return False
+        except OSError:
+            return False
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _proc_cmdline_matches(pid: int, tags: tuple[str, ...]) -> bool:
+    cmd_path = Path(f"/proc/{pid}/cmdline")
+    if not cmd_path.exists():
+        return False
+    try:
+        raw = cmd_path.read_bytes().decode("utf-8", errors="ignore").replace("\x00", " ")
+    except OSError:
+        return False
+    return any(t in raw for t in tags)
+
+
+def _find_pids_by_tags(tags: tuple[str, ...]) -> list[int]:
+    """Scan /proc for matching processes while excluding self and parent shell."""
+    proc_root = Path("/proc")
+    if not proc_root.exists():
+        return []
+    exclude = {os.getpid(), os.getppid()}
+    hits: list[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in exclude or not _proc_is_alive(pid):
+            continue
+        if _proc_cmdline_matches(pid, tags):
+            hits.append(pid)
+    return hits
+
+
+def _save_server_pids(work_link: Path, entries: list[dict[str, int]]) -> None:
+    _atomic_write_json(work_link / "servers.pid", entries)
+
+
+def _signal_pid_or_pg(pid: int, pgid: int | None, sig: int) -> None:
+    my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else -1
+    if hasattr(os, "killpg") and pgid and pgid > 1 and pgid != my_pgid:
+        try:
+            os.killpg(pgid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _kill_servers(work_link: Path | None = None) -> None:
+    tags = ("irodori_openai_tts", "fast_runtime_patch.py")
+    targets: dict[int, int | None] = {}
+
+    if work_link is not None:
+        sp_path = work_link / "servers.pid"
+        if sp_path.exists():
+            try:
+                rows = json.loads(sp_path.read_text(encoding="utf-8"))
+                if isinstance(rows, list):
+                    for r in rows:
+                        if not isinstance(r, dict):
+                            continue
+                        pid = int(r.get("pid") or 0)
+                        pgid = int(r.get("pgid") or 0) or None
+                        if pid > 0 and _proc_is_alive(pid) and _proc_cmdline_matches(pid, tags):
+                            targets[pid] = pgid
+            except Exception:
+                pass
+
+    for pid in _find_pids_by_tags(tags):
+        targets.setdefault(pid, None)
+
+    if not targets:
+        if work_link is not None:
+            (work_link / "servers.pid").unlink(missing_ok=True)
+        return
+
+    sig_term = getattr(signal, "SIGTERM", 15)
+    sig_kill = getattr(signal, "SIGKILL", 9)
+
+    for pid, pgid in targets.items():
+        _signal_pid_or_pg(pid, pgid, sig_term)
+
     for _ in range(12):
-        r1 = subprocess.run(["pgrep", "-f", "irodori_openai_tts"], capture_output=True)
-        r2 = subprocess.run(["pgrep", "-f", "fast_runtime_patch.py"], capture_output=True)
-        if r1.returncode != 0 and r2.returncode != 0:
+        alive = {pid: pgid for pid, pgid in targets.items() if _proc_is_alive(pid)}
+        extra = [p for p in _find_pids_by_tags(tags) if p not in alive]
+        if not alive and not extra:
             break
         time.sleep(0.5)
     else:
-        subprocess.run(["pkill", "-9", "-f", "irodori_openai_tts"], check=False)
-        subprocess.run(["pkill", "-9", "-f", "fast_runtime_patch.py"], check=False)
+        for pid, pgid in targets.items():
+            if _proc_is_alive(pid):
+                _signal_pid_or_pg(pid, pgid, sig_kill)
+        for pid in _find_pids_by_tags(tags):
+            _signal_pid_or_pg(pid, None, sig_kill)
         time.sleep(1.0)
 
+    if work_link is not None:
+        (work_link / "servers.pid").unlink(missing_ok=True)
 
-def _decode_opus_dir_to_wav(opus_dir: Path, voices_dir: Path, workers: int = 16) -> int:
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_voice_hashes(voices_dir: Path) -> dict[str, dict]:
+    hp = voices_dir / ".voice_hashes.json"
+    if not hp.exists():
+        return {}
+    try:
+        data = json.loads(hp.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_voice_hashes(voices_dir: Path, hashes: dict[str, dict]) -> None:
+    _atomic_write_json(voices_dir / ".voice_hashes.json", hashes)
+
+
+def _validate_tar_relpath(raw_name: str, dest_root: Path) -> Path:
+    if "\x00" in raw_name or "\\" in raw_name:
+        raise ValueError(f"Unsafe tar member path: {raw_name!r}")
+    norm = raw_name
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm == ".":
+        return dest_root
+    if PurePosixPath(norm).is_absolute() or PureWindowsPath(norm).is_absolute() or Path(norm).is_absolute():
+        raise ValueError(f"Absolute tar member path rejected: {raw_name!r}")
+    if ".." in PurePosixPath(norm).parts or ".." in Path(norm).parts:
+        raise ValueError(f"Traversal tar member path rejected: {raw_name!r}")
+    root_res = dest_root.resolve()
+    dst = (root_res / norm).resolve()
+    if not dst.is_relative_to(root_res):
+        raise ValueError(f"Tar member escapes destination root: {raw_name!r}")
+    return dst
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, dest_dir: Path) -> list[Path]:
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    members = tf.getmembers()
+    validated: list[tuple[tarfile.TarInfo, Path]] = []
+    for m in members:
+        if m.issym() or m.islnk() or m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            raise ValueError(f"Unsafe tar member type rejected: {m.name!r}")
+        dst = _validate_tar_relpath(m.name, dest_root)
+        if m.isfile():
+            if hasattr(tarfile, "data_filter"):
+                tarfile.data_filter(m, str(dest_root))
+            if dst == dest_root:
+                raise ValueError(f"Invalid file tar member path: {m.name!r}")
+            validated.append((m, dst))
+    extracted: list[Path] = []
+    for m, dst in validated:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src_f = tf.extractfile(m)
+        if src_f is None:
+            continue
+        tmp_dst = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+        with src_f, tmp_dst.open("wb") as out_f:
+            shutil.copyfileobj(src_f, out_f)
+        tmp_dst.replace(dst)
+        extracted.append(dst)
+    return extracted
+
+
+def _decode_opus_dir_to_wav(
+    opus_dir: Path,
+    voices_dir: Path,
+    workers: int = 16,
+    *,
+    expected_hashes: dict[str, str] | None = None,
+    upload_hashes: dict[str, str] | None = None,
+) -> int:
     opus_files = sorted(opus_dir.glob("*.opus"))
     if not opus_files:
         return 0
+    exp_map = expected_hashes or {}
+    up_map = upload_hashes or {}
+    stored_hashes = _load_voice_hashes(voices_dir)
     t0 = time.time()
 
-    def _dec(fp: Path) -> bool:
-        out_wav = voices_dir / f"{fp.stem}.wav"
-        if out_wav.exists() and out_wav.stat().st_size > 1000:
-            return True
+    def _dec(fp: Path) -> tuple[str, bool, str, str]:
+        ckey = fp.stem
+        exp_sha = exp_map.get(ckey, "")
+        up_sha = up_map.get(ckey, "")
+        if exp_sha and up_sha and exp_sha != up_sha:
+            return ckey, False, "", f"hash mismatch expected={exp_sha[:12]} uploaded={up_sha[:12]}"
+        target_sha = up_sha or exp_sha
+        out_wav = voices_dir / f"{ckey}.wav"
+        rec_sha = str((stored_hashes.get(ckey) or {}).get("sha256") or "")
+        if (
+            out_wav.exists()
+            and out_wav.stat().st_size > 1000
+            and target_sha
+            and rec_sha == target_sha
+        ):
+            fp.unlink(missing_ok=True)
+            return ckey, True, target_sha, ""
+        tmp_wav = voices_dir / f".{ckey}.{os.getpid()}.wav.tmp"
+        tmp_wav.unlink(missing_ok=True)
         r = subprocess.run(
             [
                 "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(fp), "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le",
-                str(out_wav),
+                str(tmp_wav),
             ],
             capture_output=True,
+            text=True,
             check=False,
         )
-        return r.returncode == 0 and out_wav.exists()
+        if r.returncode != 0 or not tmp_wav.exists() or tmp_wav.stat().st_size <= 1000:
+            tmp_wav.unlink(missing_ok=True)
+            err = (r.stderr or "").strip()[:200] or f"ffmpeg rc={r.returncode}"
+            return ckey, False, "", err
+        tmp_wav.replace(out_wav)
+        fp.unlink(missing_ok=True)
+        return ckey, True, target_sha, ""
 
     with ThreadPoolExecutor(max_workers=max(4, workers)) as ex:
-        ok = sum(1 for x in ex.map(_dec, opus_files) if x)
+        results = list(ex.map(_dec, opus_files))
+
+    ok = 0
+    failed: list[str] = []
+    for ckey, is_ok, target_sha, err in results:
+        if is_ok:
+            ok += 1
+            if target_sha:
+                stored_hashes[ckey] = {
+                    "sha256": target_sha,
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+        else:
+            failed.append(f"{ckey}: {err}")
+
+    if stored_hashes:
+        _save_voice_hashes(voices_dir, stored_hashes)
+
     print(f"[autodl-worker] Decoded {ok}/{len(opus_files)} Opus voices -> 48kHz WAV in {time.time() - t0:.1f}s", flush=True)
+    if failed:
+        raise RuntimeError(f"Failed to decode {len(failed)}/{len(opus_files)} Opus voices: {'; '.join(failed[:5])}")
     return ok
+
+
+def _verify_required_voices(voices_dir: Path, voice_manifest: dict) -> None:
+    if not voice_manifest:
+        return
+    stored_hashes = _load_voice_hashes(voices_dir)
+    problems: list[str] = []
+    for ckey, meta in voice_manifest.items():
+        if not isinstance(meta, dict):
+            continue
+        exp_sha = str(meta.get("sha256") or "")
+        wp = voices_dir / f"{ckey}.wav"
+        if not wp.exists() or wp.stat().st_size <= 1000:
+            problems.append(f"{ckey}: missing wav")
+            continue
+        rec_sha = str((stored_hashes.get(ckey) or {}).get("sha256") or "")
+        if exp_sha and rec_sha != exp_sha:
+            problems.append(f"{ckey}: hash mismatch (cached={rec_sha[:12] or 'none'} expected={exp_sha[:12]})")
+    if problems:
+        raise RuntimeError(
+            f"Voice cache validation failed for {len(problems)}/{len(voice_manifest)} voices: "
+            + "; ".join(problems[:8])
+        )
 
 
 def _read_hf_token(base_dir: Path) -> str:
@@ -370,7 +669,7 @@ def _start_servers(
     empty_cache_interval: int,
     ref_pad_bucket: int,
 ) -> list[int]:
-    _kill_servers()
+    _kill_servers(work_link)
     use_model_fp16 = any(cc < 80 for _, _, cc, _ in gpus)
 
     base_env = os.environ.copy()
@@ -403,6 +702,7 @@ def _start_servers(
 
     patch_script = work_link / "fast_runtime_patch.py"
     ports: list[int] = []
+    server_pid_entries: list[dict[str, int]] = []
     next_port = 8088
 
     for wave in range(max(1, instances_per_gpu)):
@@ -415,14 +715,19 @@ def _start_servers(
             env["IRODORI_PORT"] = str(p_num)
             lpath = work_link / f"server_g{gpu_idx}_{p_num}.log"
             lf = lpath.open("wb")
-            proc = subprocess.Popen(
-                [*py_prefix, str(patch_script), "--host", "127.0.0.1", "--port", str(p_num)],
-                cwd=str(srv_dir) if srv_dir.exists() else None,
-                env=env,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    [*py_prefix, str(patch_script), "--host", "127.0.0.1", "--port", str(p_num)],
+                    cwd=str(srv_dir) if srv_dir.exists() else None,
+                    env=env,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            finally:
+                lf.close()
+            server_pid_entries.append({"pid": proc.pid, "pgid": proc.pid, "port": p_num})
+            _save_server_pids(work_link, server_pid_entries)
             wave_procs[p_num] = (proc, lpath, gpu_idx)
             ports.append(p_num)
 
@@ -540,210 +845,270 @@ def main() -> None:
     ap.add_argument("--max-batch", type=int, default=0)
     ap.add_argument("--concurrency", type=int, default=0)
     ap.add_argument("--ffmpeg-workers", type=int, default=0)
+    ap.add_argument("--resume", action="store_true", help="Resume an interrupted shard preserving existing progress")
     args = ap.parse_args()
 
     base_dir = _parse_base_dir(args.base_dir)
     work_link, voices_dir, srv_dir, hf_cache, out_dir = _ensure_work_symlink(base_dir)
 
-    hf_token = _read_hf_token(base_dir)
-    py_prefix, model_ckpt = bootstrap_env(base_dir, srv_dir, hf_cache, hf_token=hf_token)
     if args.bootstrap_only:
+        hf_token = _read_hf_token(base_dir)
+        bootstrap_env(base_dir, srv_dir, hf_cache, hf_token=hf_token)
         print("RPGV_AUTODL_BOOTSTRAP_OK", flush=True)
         return
 
-    # Decode any uploaded Opus voice files if present
-    opus_dir = base_dir / "voices_opus"
-    if opus_dir.exists() and any(opus_dir.glob("*.opus")):
-        _decode_opus_dir_to_wav(opus_dir, voices_dir, workers=min(16, max(4, os.cpu_count() or 8)))
-
-    # Fallback: extract raw voices.tar if present and voices dir still sparse
-    vtar = Path(args.voices_tar) if args.voices_tar else (base_dir / "voices.tar")
-    if vtar.exists() and len(list(voices_dir.glob("*.wav"))) < 10:
-        t_v0 = time.time()
-        with tarfile.open(vtar, "r") as tf:
-            tf.extractall(voices_dir)
-        print(f"[autodl-worker] Extracted {len(list(voices_dir.glob('*.wav')))} voices in {time.time() - t_v0:.1f}s", flush=True)
-
-    for fn in ("fast_runtime_patch.py", "remote_synth_chunk.py"):
-        src = base_dir / fn
-        if src.exists():
-            shutil.copy2(src, work_link / fn)
-
-    payload_p = Path(args.payload) if args.payload else (base_dir / "shard_payload.json.gz")
-    if payload_p.suffix == ".gz":
-        with gzip.open(payload_p, "rt", encoding="utf-8") as f:
-            payload = json.load(f)
-    else:
-        payload = json.loads(payload_p.read_text(encoding="utf-8"))
-
-    items: list[dict] = list(payload.get("items") or [])
-    audio_quality = str(payload.get("audio_quality") or "balanced")
-    shard_id = str(payload.get("shard_id") or "autodl")
-    worker_id = str(payload.get("worker_id") or "autodl:gpu")
-    ref_pad_bucket = int(payload.get("ref_pad_bucket") or 128)
-
-    gpus = _detect_gpus()
-    prof = _auto_profile(gpus)
-    inst = args.instances_per_gpu or int(payload.get("instances_per_gpu") or prof["instances_per_gpu"])
-    max_batch = args.max_batch or int(payload.get("max_batch") or prof["max_batch"])
-    conc = args.concurrency or int(payload.get("concurrency") or prof["concurrency"])
-    ff = args.ffmpeg_workers or int(payload.get("ffmpeg_workers") or prof["ffmpeg_workers"])
-    ckpt_lines = max(200, int(args.checkpoint_lines or payload.get("checkpoint_lines") or 2000))
-
-    print(
-        f"[autodl-worker] shard={shard_id} worker={worker_id} items={len(items)} "
-        f"gpus={gpus} inst/gpu={inst} batch={max_batch} conc={conc} ffmpeg={ff} ckpt={ckpt_lines}",
-        flush=True,
-    )
-
-    api_key = secrets.token_hex(16)
-    ports = _start_servers(
-        py_prefix=py_prefix,
-        work_link=work_link,
-        voices_dir=voices_dir,
-        srv_dir=srv_dir,
-        hf_cache=hf_cache,
-        gpus=gpus,
-        model_ckpt=model_ckpt,
-        api_key=api_key,
-        instances_per_gpu=inst,
-        max_batch=max_batch,
-        batch_wait_ms=prof["batch_wait_ms"],
-        empty_cache_interval=prof["empty_cache_interval"],
-        ref_pad_bucket=ref_pad_bucket,
-    )
-    _warmup_ports(ports, api_key, items)
-
-    prog_path = out_dir / "autodl_progress.json"
-    done_parts: set[int] = set()
-    manifest: dict = {
-        "shard_id": shard_id,
-        "worker_id": worker_id,
-        "gpus": [f"{i}:{n}" for i, n, _, _ in gpus],
-        "ports": ports,
-        "total_items": len(items),
-        "total_parts": (len(items) + ckpt_lines - 1) // ckpt_lines,
-        "parts_done": [],
-        "ok": 0,
-        "fail": 0,
-        "total_audio_ms": 0,
-        "done": False,
-    }
-    if prog_path.exists():
-        try:
-            old = json.loads(prog_path.read_text(encoding="utf-8"))
-            if old.get("shard_id") == shard_id:
-                done_parts = {int(x) for x in (old.get("parts_done") or [])}
-                manifest["parts_done"] = sorted(done_parts)
-                manifest["ok"] = int(old.get("ok") or 0)
-                manifest["fail"] = int(old.get("fail") or 0)
-                manifest["total_audio_ms"] = int(old.get("total_audio_ms") or 0)
-                print(f"[autodl-worker] Resuming shard={shard_id}: {len(done_parts)} parts already done.", flush=True)
-        except Exception:
-            pass
-
-    t_synth0 = time.time()
-    session_done = 0
-    session_audio_ms = 0
-
+    _write_pidfile(base_dir)
     try:
-        for part_idx, off in enumerate(range(0, len(items), ckpt_lines)):
-            if part_idx in done_parts:
-                continue
-            batch_items = items[off : off + ckpt_lines]
-            chunk_in = work_link / "chunk_in.json"
-            out_tar = work_link / "chunk_out.tar"
-            out_tar.unlink(missing_ok=True)
-            for sp in work_link.glob("chunk_out.part*"):
-                sp.unlink(missing_ok=True)
+        hf_token = _read_hf_token(base_dir)
+        py_prefix, model_ckpt = bootstrap_env(base_dir, srv_dir, hf_cache, hf_token=hf_token)
 
-            spec = {
-                "api_key": api_key,
-                "tts_ports": ports,
-                "concurrency": conc,
-                "ffmpeg_workers": ff,
-                "audio_quality": audio_quality,
-                "dynamic_max_seconds": True,
-                "length_bucket_sort": True,
-                "items": batch_items,
-            }
-            chunk_in.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        for fn in ("fast_runtime_patch.py", "remote_synth_chunk.py"):
+            src = base_dir / fn
+            if src.exists():
+                shutil.copy2(src, work_link / fn)
 
-            t_ch0 = time.perf_counter()
-            proc = subprocess.Popen(
-                [*py_prefix, str(work_link / "remote_synth_chunk.py")],
-                cwd=str(srv_dir) if srv_dir.exists() else None,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+        payload_p = Path(args.payload) if args.payload else (base_dir / "shard_payload.json.gz")
+        if payload_p.suffix == ".gz":
+            with gzip.open(payload_p, "rt", encoding="utf-8") as f:
+                payload = json.load(f)
+        else:
+            payload = json.loads(payload_p.read_text(encoding="utf-8"))
+
+        items: list[dict] = list(payload.get("items") or [])
+        audio_quality = str(payload.get("audio_quality") or "balanced")
+        shard_id = str(payload.get("shard_id") or "autodl")
+        worker_id = str(payload.get("worker_id") or "autodl:gpu")
+        ref_pad_bucket = int(payload.get("ref_pad_bucket") or 128)
+        voice_manifest: dict = payload.get("voice_manifest") or {}
+        expected_hashes: dict[str, str] = {
+            str(k): str(v.get("sha256") or "")
+            for k, v in voice_manifest.items()
+            if isinstance(v, dict)
+        }
+        _write_pidfile(base_dir, shard_id=shard_id, worker_id=worker_id)
+
+        upload_hashes: dict[str, str] = {}
+        up_manifest_path = base_dir / "voices_upload_manifest.json"
+        if up_manifest_path.exists():
+            try:
+                raw_up = json.loads(up_manifest_path.read_text(encoding="utf-8"))
+                if isinstance(raw_up, dict):
+                    upload_hashes = {
+                        str(k): str(v.get("sha256") if isinstance(v, dict) else v or "")
+                        for k, v in raw_up.items()
+                    }
+            except Exception as exc:
+                raise RuntimeError(f"Corrupt voices_upload_manifest.json: {exc}") from exc
+
+        # Decode any uploaded Opus voice files with hash verification
+        opus_dir = base_dir / "voices_opus"
+        if opus_dir.exists() and any(opus_dir.glob("*.opus")):
+            _decode_opus_dir_to_wav(
+                opus_dir,
+                voices_dir,
+                workers=min(16, max(4, os.cpu_count() or 8)),
+                expected_hashes=expected_hashes,
+                upload_hashes=upload_hashes,
             )
-            assert proc.stdout is not None
-            chunk_res: dict = {}
-            for raw_ln in proc.stdout:
-                ln = raw_ln.rstrip("\r\n")
-                if ln and any(k in ln for k in ("RPGV_CHUNK_RESULT=", "[chunk]", "progress", "ERROR", "Error", "Traceback")):
-                    print(ln, flush=True)
-                if ln.strip().startswith("RPGV_CHUNK_RESULT="):
-                    chunk_res = json.loads(ln.strip().split("=", 1)[1])
-            rc = proc.wait()
-            ch_wall = round(time.perf_counter() - t_ch0, 2)
-            if rc != 0:
-                raise RuntimeError(f"remote_synth_chunk.py failed on part {part_idx} (rc={rc})")
 
-            part_name = f"autodl_part_{part_idx:04d}.tar"
-            tmp_dst = out_dir / f".{part_name}.tmp"
-            final_dst = out_dir / part_name
-            if out_tar.exists():
-                shutil.move(str(out_tar), str(tmp_dst))
-                tmp_dst.replace(final_dst)
-            for sp in work_link.glob("chunk_out.part*"):
-                sp.unlink(missing_ok=True)
+        # Fallback: extract raw voices.tar safely if present
+        vtar = Path(args.voices_tar) if args.voices_tar else (base_dir / "voices.tar")
+        if vtar.exists():
+            t_v0 = time.time()
+            with tarfile.open(vtar, "r") as tf:
+                extracted = _safe_extract_tar(tf, voices_dir)
+            stored_hashes = _load_voice_hashes(voices_dir)
+            for wp in extracted:
+                if wp.suffix.lower() != ".wav":
+                    continue
+                ckey = wp.stem
+                actual_sha = _sha256_file(wp)
+                exp_sha = expected_hashes.get(ckey) or upload_hashes.get(ckey) or ""
+                if exp_sha and actual_sha != exp_sha:
+                    wp.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"Voice WAV hash mismatch for {ckey}: got={actual_sha[:12]} expected={exp_sha[:12]}"
+                    )
+                stored_hashes[ckey] = {
+                    "sha256": actual_sha,
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+            _save_voice_hashes(voices_dir, stored_hashes)
+            vtar.unlink(missing_ok=True)
+            print(f"[autodl-worker] Extracted {len(extracted)} voices in {time.time() - t_v0:.1f}s", flush=True)
 
-            ok_n = int(chunk_res.get("ok") or 0)
-            fail_n = int(chunk_res.get("fail") or 0)
-            ms_n = int(chunk_res.get("total_audio_ms") or 0)
-            manifest["ok"] += ok_n
-            manifest["fail"] += fail_n
-            manifest["total_audio_ms"] += ms_n
-            manifest["parts_done"].append(part_idx)
-            session_done += ok_n + fail_n
-            session_audio_ms += ms_n
+        # Verify every required voice exists with matching expected content hash before starting servers
+        _verify_required_voices(voices_dir, voice_manifest)
+        if up_manifest_path.exists():
+            up_manifest_path.unlink(missing_ok=True)
 
-            elapsed = max(0.1, time.time() - t_synth0)
-            tot_done = manifest["ok"] + manifest["fail"]
-            rate = session_done / elapsed
-            part_rate = (ok_n + fail_n) / max(0.1, ch_wall)
-            rtf = (session_audio_ms / 1000.0) / elapsed
-            part_rtf = (ms_n / 1000.0) / max(0.1, ch_wall)
-            rem_items = max(0, len(items) - tot_done)
-            eta_min = rem_items / max(rate, 0.01) / 60.0
-            pct = 100.0 * tot_done / max(1, len(items))
-            telem = _gpu_telemetry_str()
+        gpus = _detect_gpus()
+        prof = _auto_profile(gpus)
+        inst = args.instances_per_gpu or int(payload.get("instances_per_gpu") or prof["instances_per_gpu"])
+        max_batch = args.max_batch or int(payload.get("max_batch") or prof["max_batch"])
+        conc = args.concurrency or int(payload.get("concurrency") or prof["concurrency"])
+        ff = args.ffmpeg_workers or int(payload.get("ffmpeg_workers") or prof["ffmpeg_workers"])
+        ckpt_lines = max(200, int(args.checkpoint_lines or payload.get("checkpoint_lines") or 2000))
 
-            manifest["rate_lines_s"] = round(rate, 2)
-            manifest["rtf"] = round(rtf, 2)
-            manifest["eta_min"] = round(eta_min, 1)
-            manifest["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            prog_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(
+            f"[autodl-worker] shard={shard_id} worker={worker_id} items={len(items)} resume={args.resume} "
+            f"gpus={gpus} inst/gpu={inst} batch={max_batch} conc={conc} ffmpeg={ff} ckpt={ckpt_lines}",
+            flush=True,
+        )
 
-            print(
-                f"[autodl-progress] part={part_idx+1}/{manifest['total_parts']} "
-                f"done={tot_done}/{len(items)} ({pct:.1f}%) ok={manifest['ok']} fail={manifest['fail']} | "
-                f"part={part_rate:.2f} l/s ({part_rtf:.1f}x RTF, {ch_wall:.1f}s) | "
-                f"avg={rate:.2f} l/s ({rtf:.1f}x RTF) | ETA={eta_min:.1f}m | {telem}",
-                flush=True,
-            )
+        api_key = secrets.token_hex(16)
+        ports = _start_servers(
+            py_prefix=py_prefix,
+            work_link=work_link,
+            voices_dir=voices_dir,
+            srv_dir=srv_dir,
+            hf_cache=hf_cache,
+            gpus=gpus,
+            model_ckpt=model_ckpt,
+            api_key=api_key,
+            instances_per_gpu=inst,
+            max_batch=max_batch,
+            batch_wait_ms=prof["batch_wait_ms"],
+            empty_cache_interval=prof["empty_cache_interval"],
+            ref_pad_bucket=ref_pad_bucket,
+        )
+        _warmup_ports(ports, api_key, items)
+
+        prog_path = out_dir / "autodl_progress.json"
+        done_path = out_dir / "autodl_done.json"
+        done_parts: set[int] = set()
+        manifest: dict = {
+            "shard_id": shard_id,
+            "worker_id": worker_id,
+            "gpus": [f"{i}:{n}" for i, n, _, _ in gpus],
+            "ports": ports,
+            "total_items": len(items),
+            "total_parts": (len(items) + ckpt_lines - 1) // ckpt_lines,
+            "parts_done": [],
+            "ok": 0,
+            "fail": 0,
+            "total_audio_ms": 0,
+            "done": False,
+        }
+        if prog_path.exists():
+            try:
+                old = json.loads(prog_path.read_text(encoding="utf-8"))
+                if old.get("shard_id") == shard_id:
+                    done_parts = {int(x) for x in (old.get("parts_done") or [])}
+                    manifest["parts_done"] = sorted(done_parts)
+                    manifest["ok"] = int(old.get("ok") or 0)
+                    manifest["fail"] = int(old.get("fail") or 0)
+                    manifest["total_audio_ms"] = int(old.get("total_audio_ms") or 0)
+                    print(f"[autodl-worker] Resuming shard={shard_id}: {len(done_parts)} parts already done.", flush=True)
+            except Exception:
+                pass
+        if args.resume and done_path.exists() and len(done_parts) < manifest["total_parts"]:
+            done_path.unlink(missing_ok=True)
+
+        t_synth0 = time.time()
+        session_done = 0
+        session_audio_ms = 0
+
+        try:
+            for part_idx, off in enumerate(range(0, len(items), ckpt_lines)):
+                if part_idx in done_parts:
+                    continue
+                batch_items = items[off : off + ckpt_lines]
+                chunk_in = work_link / "chunk_in.json"
+                out_tar = work_link / "chunk_out.tar"
+                out_tar.unlink(missing_ok=True)
+                for sp in work_link.glob("chunk_out.part*"):
+                    sp.unlink(missing_ok=True)
+
+                spec = {
+                    "api_key": api_key,
+                    "tts_ports": ports,
+                    "concurrency": conc,
+                    "ffmpeg_workers": ff,
+                    "audio_quality": audio_quality,
+                    "dynamic_max_seconds": True,
+                    "length_bucket_sort": True,
+                    "items": batch_items,
+                }
+                chunk_in.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+
+                t_ch0 = time.perf_counter()
+                proc = subprocess.Popen(
+                    [*py_prefix, str(work_link / "remote_synth_chunk.py")],
+                    cwd=str(srv_dir) if srv_dir.exists() else None,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                assert proc.stdout is not None
+                chunk_res: dict = {}
+                for raw_ln in proc.stdout:
+                    ln = raw_ln.rstrip("\r\n")
+                    if ln and any(k in ln for k in ("RPGV_CHUNK_RESULT=", "[chunk]", "progress", "ERROR", "Error", "Traceback")):
+                        print(ln, flush=True)
+                    if ln.strip().startswith("RPGV_CHUNK_RESULT="):
+                        chunk_res = json.loads(ln.strip().split("=", 1)[1])
+                rc = proc.wait()
+                ch_wall = round(time.perf_counter() - t_ch0, 2)
+                if rc != 0:
+                    raise RuntimeError(f"remote_synth_chunk.py failed on part {part_idx} (rc={rc})")
+
+                part_name = f"autodl_part_{part_idx:04d}.tar"
+                tmp_dst = out_dir / f".{part_name}.tmp"
+                final_dst = out_dir / part_name
+                if out_tar.exists():
+                    shutil.move(str(out_tar), str(tmp_dst))
+                    tmp_dst.replace(final_dst)
+                for sp in work_link.glob("chunk_out.part*"):
+                    sp.unlink(missing_ok=True)
+
+                ok_n = int(chunk_res.get("ok") or 0)
+                fail_n = int(chunk_res.get("fail") or 0)
+                ms_n = int(chunk_res.get("total_audio_ms") or 0)
+                manifest["ok"] += ok_n
+                manifest["fail"] += fail_n
+                manifest["total_audio_ms"] += ms_n
+                manifest["parts_done"].append(part_idx)
+                session_done += ok_n + fail_n
+                session_audio_ms += ms_n
+
+                elapsed = max(0.1, time.time() - t_synth0)
+                tot_done = manifest["ok"] + manifest["fail"]
+                rate = session_done / elapsed
+                part_rate = (ok_n + fail_n) / max(0.1, ch_wall)
+                rtf = (session_audio_ms / 1000.0) / elapsed
+                part_rtf = (ms_n / 1000.0) / max(0.1, ch_wall)
+                rem_items = max(0, len(items) - tot_done)
+                eta_min = rem_items / max(rate, 0.01) / 60.0
+                pct = 100.0 * tot_done / max(1, len(items))
+                telem = _gpu_telemetry_str()
+
+                manifest["rate_lines_s"] = round(rate, 2)
+                manifest["rtf"] = round(rtf, 2)
+                manifest["eta_min"] = round(eta_min, 1)
+                manifest["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                _atomic_write_json(prog_path, manifest)
+
+                print(
+                    f"[autodl-progress] part={part_idx+1}/{manifest['total_parts']} "
+                    f"done={tot_done}/{len(items)} ({pct:.1f}%) ok={manifest['ok']} fail={manifest['fail']} | "
+                    f"part={part_rate:.2f} l/s ({part_rtf:.1f}x RTF, {ch_wall:.1f}s) | "
+                    f"avg={rate:.2f} l/s ({rtf:.1f}x RTF) | ETA={eta_min:.1f}m | {telem}",
+                    flush=True,
+                )
+        finally:
+            _kill_servers(work_link)
+
+        manifest["done"] = True
+        manifest["synth_elapsed_s"] = round(time.time() - t_synth0, 2)
+        manifest["total_elapsed_s"] = round(time.time() - T_START, 2)
+        _atomic_write_json(prog_path, manifest)
+        _atomic_write_json(done_path, manifest)
+        print("RPGV_AUTODL_DONE=" + json.dumps(manifest, ensure_ascii=False), flush=True)
     finally:
-        _kill_servers()
-
-    manifest["done"] = True
-    manifest["synth_elapsed_s"] = round(time.time() - t_synth0, 2)
-    manifest["total_elapsed_s"] = round(time.time() - T_START, 2)
-    prog_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    (out_dir / "autodl_done.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    print("RPGV_AUTODL_DONE=" + json.dumps(manifest, ensure_ascii=False), flush=True)
+        _remove_pidfile(base_dir)
 
 
 if __name__ == "__main__":

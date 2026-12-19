@@ -8,7 +8,7 @@ import {
   User,
   Wand2,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, mediaUrl } from "../api";
 import { AudioPlayer } from "../components/AudioPlayer";
 import type { CloudStatus, JobRecord, LocalGpuHardware, Speaker } from "../types";
@@ -33,7 +33,7 @@ export function AuditionView({
   onNextStage,
 }: AuditionViewProps) {
   const [candidatesCount, setCandidatesCount] = useState(2);
-  const [busy, setBusy] = useState("");
+  const [busyActions, setBusyActions] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
   const [audioNonce, setAudioNonce] = useState(0);
   const [filterMode, setFilterMode] = useState<"ready" | "main" | "supporting" | "all">("ready");
@@ -42,12 +42,42 @@ export function AuditionView({
   const pageSize = 24;
   const [editingCaptions, setEditingCaptions] = useState<Record<string, { voice_caption: string; sample_text: string }>>({});
   const [localHw, setLocalHw] = useState<LocalGpuHardware | null>(null);
+  const slugRef = useRef(slug);
+  slugRef.current = slug;
+
+  const setActionBusy = useCallback((key: string, active: boolean) => {
+    setBusyActions((prev) => {
+      if (active) return { ...prev, [key]: true };
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  const isBusy = useCallback((key: string) => Boolean(busyActions[key]), [busyActions]);
+  const anyGlobalBusy = Boolean(busyActions.cloud || busyActions.local_cast || busyActions.gen_all);
 
   useEffect(() => {
+    setBusyActions({});
+    setError("");
+    setEditingCaptions({});
+    setSearchQuery("");
+    setPage(1);
+    setFilterMode("ready");
+  }, [slug]);
+
+  useEffect(() => {
+    let cancelled = false;
     api
       .detectLocalTts()
-      .then((res) => setLocalHw(res.hardware))
+      .then((res) => {
+        if (!cancelled) setLocalHw(res.hardware);
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const enabledSpeakers = useMemo(() => speakers.filter((s) => s.enabled), [speakers]);
@@ -77,89 +107,123 @@ export function AuditionView({
   );
 
   const startColabCast = async (reuse = false) => {
-    setBusy("cloud");
+    const targetSlug = slug;
+    if (anyGlobalBusy) return;
+    setActionBusy("cloud", true);
     setError("");
     try {
       const res = await api.startCloud({ mode: "cast", gpu: "L4", reuse });
+      if (slugRef.current !== targetSlug) return;
       onJobStarted(res.job);
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy("");
+      if (slugRef.current === targetSlug) setActionBusy("cloud", false);
     }
   };
 
   const startLocalCast = async () => {
-    setBusy("local_cast");
+    const targetSlug = slug;
+    if (anyGlobalBusy) return;
+    setActionBusy("local_cast", true);
     setError("");
     try {
       const res = await api.startLocalTts({ mode: "cast" });
+      if (slugRef.current !== targetSlug) return;
       onJobStarted(res.job);
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy("");
+      if (slugRef.current === targetSlug) setActionBusy("local_cast", false);
     }
   };
 
   const generateAll = async () => {
-    setBusy("gen_all");
+    const targetSlug = slug;
+    if (anyGlobalBusy) return;
+    setActionBusy("gen_all", true);
     setError("");
     try {
-      const res = await api.castGenerate(slug, { candidates: candidatesCount, force: false });
+      const res = await api.castGenerate(targetSlug, { candidates: candidatesCount, force: false });
+      if (slugRef.current !== targetSlug) return;
       setAudioNonce((n) => n + 1);
       onJobStarted(res.job);
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy("");
+      if (slugRef.current === targetSlug) setActionBusy("gen_all", false);
     }
   };
 
   const rerollSpeaker = async (sp: Speaker) => {
-    setBusy(`gen_${sp.speaker_id}`);
+    const targetSlug = slug;
+    const key = `gen_${sp.speaker_id}`;
+    if (isBusy(key)) return;
+    setActionBusy(key, true);
     setError("");
     try {
       const edit = editingCaptions[sp.speaker_id];
       if (edit) {
-        await api.patchSpeaker(slug, sp.speaker_id, {
+        await api.patchSpeaker(targetSlug, sp.speaker_id, {
           voice_caption: edit.voice_caption,
           sample_text: edit.sample_text,
         });
       }
-      const res = await api.castGenerate(slug, {
+      if (slugRef.current !== targetSlug) return;
+      const res = await api.castGenerate(targetSlug, {
         speaker_id: sp.speaker_id,
         candidates: candidatesCount,
         force: true,
       });
+      if (slugRef.current !== targetSlug) return;
       setAudioNonce((n) => n + 1);
       onJobStarted(res.job);
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy("");
+      if (slugRef.current === targetSlug) setActionBusy(key, false);
     }
   };
 
   const lockCandidate = async (speakerId: string, candIndex: number) => {
+    const targetSlug = slug;
+    const key = `lock_${speakerId}`;
+    if (isBusy(key) || isBusy(`upload_${speakerId}`)) return;
+    setActionBusy(key, true);
     setError("");
     try {
-      await api.castLock(slug, speakerId, candIndex);
+      await api.castLock(targetSlug, speakerId, candIndex);
+      if (slugRef.current !== targetSlug) return;
       setAudioNonce((n) => n + 1);
       onRefresh();
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (slugRef.current === targetSlug) setActionBusy(key, false);
     }
   };
 
   const uploadCustomWav = async (speakerId: string, file: File) => {
+    const targetSlug = slug;
+    const key = `upload_${speakerId}`;
+    if (isBusy(key) || isBusy(`lock_${speakerId}`)) return;
+    setActionBusy(key, true);
     setError("");
     try {
-      await api.castUploadRef(slug, speakerId, file);
+      await api.castUploadRef(targetSlug, speakerId, file);
+      if (slugRef.current !== targetSlug) return;
       setAudioNonce((n) => n + 1);
       onRefresh();
     } catch (err) {
+      if (slugRef.current !== targetSlug) return;
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (slugRef.current === targetSlug) setActionBusy(key, false);
     }
   };
 
@@ -194,7 +258,7 @@ export function AuditionView({
           {localHw?.available && localHw.server_installed && (
             <button
               type="button"
-              disabled={busy !== ""}
+              disabled={anyGlobalBusy}
               onClick={() => void startLocalCast()}
               className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3.5 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
             >
@@ -204,7 +268,7 @@ export function AuditionView({
           )}
           <button
             type="button"
-            disabled={busy !== ""}
+            disabled={anyGlobalBusy}
             onClick={() => void startColabCast(false)}
             className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
           >
@@ -214,9 +278,9 @@ export function AuditionView({
           {cloud.active && cloud.state?.backend === "colab" && !readyForCast && (
             <button
               type="button"
-              disabled={busy !== ""}
+              disabled={anyGlobalBusy}
               onClick={() => void startColabCast(true)}
-              className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+              className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
             >
               复用当前 L4 切回 Cast 模式
             </button>
@@ -239,12 +303,12 @@ export function AuditionView({
 
         <button
           type="button"
-          disabled={busy !== "" || !cloud.active}
+          disabled={anyGlobalBusy || !cloud.active}
           onClick={() => void generateAll()}
           className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
         >
           <Wand2 className="h-3.5 w-3.5" />
-          {busy === "gen_all" ? "提交生成中..." : "一键为全部未锁角色生成试听"}
+          {isBusy("gen_all") ? "提交生成中..." : "一键为全部未锁角色生成试听"}
         </button>
       </div>
 
@@ -381,18 +445,25 @@ export function AuditionView({
                       />
                       <button
                         type="button"
-                        disabled={!cloud.active || busy === `gen_${sp.speaker_id}` || !edit.voice_caption.trim()}
+                        disabled={!cloud.active || isBusy(`gen_${sp.speaker_id}`) || isBusy("gen_all") || !edit.voice_caption.trim()}
                         onClick={() => void rerollSpeaker(sp)}
                         className="flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
                       >
-                        <RefreshCw className={`h-3 w-3 ${busy === `gen_${sp.speaker_id}` ? "animate-spin" : ""}`} />
+                        <RefreshCw className={`h-3 w-3 ${isBusy(`gen_${sp.speaker_id}`) ? "animate-spin" : ""}`} />
                         重抽试听
                       </button>
-                      <label className="flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-700">
-                        <Upload className="h-3 w-3" /> 上传WAV
+                      <label
+                        className={`flex shrink-0 items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 ${
+                          isBusy(`upload_${sp.speaker_id}`) || isBusy(`lock_${sp.speaker_id}`)
+                            ? "cursor-not-allowed opacity-50"
+                            : "cursor-pointer hover:bg-zinc-700"
+                        }`}
+                      >
+                        <Upload className="h-3 w-3" /> {isBusy(`upload_${sp.speaker_id}`) ? "上传中..." : "上传WAV"}
                         <input
                           type="file"
                           accept=".wav,audio/wav"
+                          disabled={isBusy(`upload_${sp.speaker_id}`) || isBusy(`lock_${sp.speaker_id}`)}
                           className="hidden"
                           onChange={(e) => {
                             const f = e.target.files?.[0];
@@ -435,10 +506,11 @@ export function AuditionView({
                           </div>
                           <button
                             type="button"
+                            disabled={isBusy(`lock_${sp.speaker_id}`) || isBusy(`upload_${sp.speaker_id}`)}
                             onClick={() => void lockCandidate(sp.speaker_id, cand.index)}
-                            className="shrink-0 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25"
+                            className="shrink-0 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
                           >
-                            锁定此音色
+                            {isBusy(`lock_${sp.speaker_id}`) ? "锁定中..." : "锁定此音色"}
                           </button>
                         </div>
                       ))}

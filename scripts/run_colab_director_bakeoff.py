@@ -36,6 +36,22 @@ from rpgv.cloud.colab_ctl import (
 )
 from rpgv.cloud.gpu_sniper import is_in_hot_window, parse_hot_windows
 from scripts.eval_scene_director import evaluate_predictions
+from scripts.prepare_sft_dataset import (
+    CANONICAL_EVAL_MAX_NEW_TOKENS,
+    build_scoreboard_entry,
+    detect_bundle_version,
+    update_scoreboard_locked,
+)
+
+# TS-14: Pin core ML package versions for reproducible Colab bake-off runs.
+PINNED_ML_PACKAGES: tuple[str, ...] = (
+    "transformers==4.57.3",
+    "peft==0.17.1",
+    "accelerate==1.10.1",
+    "bitsandbytes==0.48.1",
+    "safetensors==0.6.2",
+    "huggingface_hub==0.35.3",
+)
 
 DISTILL_DIR = ROOT_DIR / "workspaces" / "director_distill"
 BUNDLE_DIR = DISTILL_DIR / "kaggle_bundle"
@@ -174,7 +190,7 @@ def _probe_remote_gpu(session: str) -> tuple[str, float]:
     return name, vram_gb
 
 
-def _build_remote_cfg(spec: dict[str, Any], vram_gb: float) -> dict[str, Any]:
+def _build_remote_cfg(spec: dict[str, Any], vram_gb: float, *, train_bundle: str = "v1") -> dict[str, Any]:
     is_small = float(spec.get("size_b", 4.0)) <= 2.2
     if vram_gb >= 70.0:
         per_dev = 8 if is_small else 4
@@ -209,6 +225,7 @@ def _build_remote_cfg(spec: dict[str, Any], vram_gb: float) -> dict[str, Any]:
     return {
         "model_id": spec["model_id"],
         "run_tag": spec["run_tag"],
+        "train_bundle": train_bundle,
         "epochs": int(spec.get("epochs", 3)),
         "lr": float(spec.get("lr", 1.5e-4)),
         "lora_r": int(spec.get("lora_r", 32)),
@@ -220,11 +237,24 @@ def _build_remote_cfg(spec: dict[str, Any], vram_gb: float) -> dict[str, Any]:
         "warmup_ratio": 0.06,
         "weight_decay": 0.01,
         "seed": 42,
-        "eval_max_new_tokens": 1024,
+        "eval_max_new_tokens": CANONICAL_EVAL_MAX_NEW_TOKENS,
         "eval_batch_size": eval_bs,
         "use_4bit": use_4bit,
         "gradient_checkpointing": use_gc,
     }
+
+
+def _parse_installed_versions(output: str) -> dict[str, str]:
+    for line in (output or "").splitlines():
+        if "INSTALLED_VERSIONS_JSON:" in line:
+            raw = line.split("INSTALLED_VERSIONS_JSON:", 1)[1].strip()
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return {str(k): str(v) for k, v in data.items()}
+            except Exception:
+                pass
+    return {}
 
 
 def _update_scoreboard(
@@ -234,24 +264,31 @@ def _update_scoreboard(
     metrics: dict[str, Any],
     train_summary: dict[str, Any],
     throughput: dict[str, Any],
+    *,
+    train_bundle: str = "v1",
+    epochs: float | int | None = None,
+    lr: float | None = None,
+    eval_max_new_tokens: int = CANONICAL_EVAL_MAX_NEW_TOKENS,
+    installed_versions: dict[str, str] | None = None,
 ) -> None:
     sb_path = DISTILL_DIR / "bakeoff_scoreboard.json"
-    board: dict[str, Any] = {}
-    if sb_path.exists():
-        try:
-            board = json.loads(sb_path.read_text(encoding="utf-8"))
-        except Exception:
-            board = {}
-
-    board[tag] = {
-        "model_id": model_id,
-        "trained_on": gpu_name,
-        "metrics": metrics,
-        "train_summary": train_summary,
-        "throughput": throughput,
-        "updated_at": _ts(),
-    }
-    sb_path.write_text(json.dumps(board, indent=2, ensure_ascii=False), encoding="utf-8")
+    cfg_d = train_summary.get("config") if isinstance(train_summary.get("config"), dict) else {}
+    entry = build_scoreboard_entry(
+        runner="colab",
+        model_id=model_id,
+        trained_on=gpu_name,
+        train_bundle=train_bundle,
+        epochs=epochs if epochs is not None else cfg_d.get("epochs"),
+        lr=lr if lr is not None else cfg_d.get("lr"),
+        eval_max_new_tokens=int(cfg_d.get("eval_max_new_tokens") or eval_max_new_tokens),
+        eval_metrics=metrics,
+        train_summary=train_summary,
+        eval_throughput=throughput,
+        adapter_sha256=str(train_summary.get("adapter_sha256") or throughput.get("adapter_sha256") or ""),
+        installed_versions=installed_versions,
+        updated_at=_ts(),
+    )
+    update_scoreboard_locked(sb_path, tag, entry)
 
 
 def main() -> None:
@@ -307,18 +344,32 @@ def main() -> None:
         _colab_upload(session, BUNDLE_DIR / "sft_train.jsonl.gz", "/tmp/rpgv_bakeoff/bundle/sft_train.jsonl.gz")
         _colab_upload(session, BUNDLE_DIR / "sft_eval.jsonl.gz", "/tmp/rpgv_bakeoff/bundle/sft_eval.jsonl.gz")
 
-        print(f"[{_ts()}] [setup] Installing modern transformers/peft/accelerate/bitsandbytes once...", flush=True)
+        print(f"[{_ts()}] [setup] Installing pinned ML packages: {list(PINNED_ML_PACKAGES)} ...", flush=True)
         dep_py = (
-            "import subprocess, sys\n"
-            "pkgs = ['transformers', 'peft', 'accelerate', 'bitsandbytes', 'safetensors', 'huggingface_hub']\n"
-            "cmd = [sys.executable, '-m', 'pip', 'install', '-q', '--upgrade', '--upgrade-strategy', 'only-if-needed', *pkgs]\n"
+            "import json, subprocess, sys\n"
+            f"pkgs = {list(PINNED_ML_PACKAGES)!r}\n"
+            "cmd = [sys.executable, '-m', 'pip', 'install', '-q', '--upgrade-strategy', 'only-if-needed', *pkgs]\n"
             "subprocess.check_call(cmd)\n"
-            "import transformers, peft, torch\n"
-            "print('DEPS_OK:', transformers.__version__, peft.__version__, torch.__version__, torch.cuda.get_device_name(0), flush=True)\n"
+            "import accelerate, bitsandbytes, huggingface_hub, peft, safetensors, torch, transformers\n"
+            "vers = {\n"
+            "    'torch': torch.__version__,\n"
+            "    'transformers': transformers.__version__,\n"
+            "    'peft': peft.__version__,\n"
+            "    'accelerate': accelerate.__version__,\n"
+            "    'bitsandbytes': bitsandbytes.__version__,\n"
+            "    'safetensors': safetensors.__version__,\n"
+            "    'huggingface_hub': huggingface_hub.__version__,\n"
+            "}\n"
+            "print('INSTALLED_VERSIONS_JSON:', json.dumps(vers), flush=True)\n"
+            "print('DEPS_OK:', vers, torch.cuda.get_device_name(0), flush=True)\n"
         )
-        r_dep = _colab_exec_py(session, dep_py, timeout=600, stream=True)
+        r_dep = _colab_exec_py(session, dep_py, timeout=600, stream=False)
+        if r_dep.stdout:
+            print(r_dep.stdout, end="", flush=True)
         if r_dep.returncode != 0:
-            raise RuntimeError(f"Remote dependency install failed with rc={r_dep.returncode}")
+            raise RuntimeError(f"Remote dependency install failed with rc={r_dep.returncode}: {r_dep.stderr}")
+        installed_versions = _parse_installed_versions(r_dep.stdout)
+        train_bundle = detect_bundle_version(BUNDLE_DIR)
 
         for idx, tag in enumerate(todo, 1):
             # Re-check right before starting in case concurrent Kaggle run just finished it
@@ -327,7 +378,7 @@ def main() -> None:
                 continue
 
             spec = CONTENDERS[tag]
-            cfg = _build_remote_cfg(spec, vram_gb)
+            cfg = _build_remote_cfg(spec, vram_gb, train_bundle=train_bundle)
             print(
                 f"\n[{_ts()}] ================ [{idx}/{len(todo)}] {tag} ({spec['model_id']}) ================\n"
                 f"cfg: max_seq={cfg['max_seq_len']} bs={cfg['per_device_batch']}x{cfg['grad_accum']} "
@@ -400,16 +451,32 @@ def main() -> None:
                     DISTILL_DIR / "eval_manifest.json",
                     DISTILL_DIR / "eval_teacher.jsonl",
                     pred_path,
+                    eval_split="eval_v1",
+                    adapter_train_bundle=train_bundle,
                 )
                 (local_run_dir / "eval_metrics.json").write_text(
                     json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8"
                 )
-                _update_scoreboard(tag, spec["model_id"], gpu_name, metrics, train_summary, throughput)
+                _update_scoreboard(
+                    tag,
+                    spec["model_id"],
+                    gpu_name,
+                    metrics,
+                    train_summary,
+                    throughput,
+                    train_bundle=train_bundle,
+                    epochs=cfg["epochs"],
+                    lr=cfg["lr"],
+                    eval_max_new_tokens=int(cfg["eval_max_new_tokens"]),
+                    installed_versions=installed_versions,
+                )
+                sfw_f1 = (metrics.get("sfw") or {}).get("mood_macro_f1", 0.0)
+                nsfw_f1 = (metrics.get("nsfw") or {}).get("mood_macro_f1", 0.0)
                 print(
                     f"[{_ts()}] [SCORE] {tag}: json={metrics['json_valid_rate']:.3f} cn0={metrics['zero_cn_leak_rate']:.3f} "
                     f"alias={metrics['alias_compliance_rate']:.3f} mood_f1={metrics['mood_tag_macro_f1']:.4f} "
                     f"bound_f1={metrics['beat_boundary_f1']:.4f} archaic={metrics['archaic_non_harsh_rate']:.3f} "
-                    f"sfw_f1={metrics['sfw_mood_macro_f1']:.4f} nsfw_f1={metrics['nsfw_mood_macro_f1']:.4f} "
+                    f"sfw_f1={sfw_f1:.4f} nsfw_f1={nsfw_f1:.4f} "
                     f"| tok/s={throughput.get('combined_tok_per_sec')} train_s={train_summary.get('train_elapsed_sec')}",
                     flush=True,
                 )

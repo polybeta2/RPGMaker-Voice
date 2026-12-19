@@ -124,7 +124,7 @@ def test_start_and_stop_local_tts_server_lifecycle(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("rpgv.cloud.local_tts.check_tts_health", lambda *a, **kw: {"status": "ok"})
 
     terminated = []
-    monkeypatch.setattr("rpgv.cloud.local_tts._terminate_pid", lambda pid: terminated.append(pid) or True)
+    monkeypatch.setattr("rpgv.cloud.local_tts._terminate_pid", lambda pid, **_kw: terminated.append(pid) or True)
 
     st = start_local_tts_server(
         mode="synth",
@@ -165,12 +165,13 @@ def test_server_api_local_tts_detect_and_connect(monkeypatch, tmp_path: Path):
         },
     )
     with TestClient(app) as client:
-        r = client.get("/api/tts/local/detect")
+        hdrs = {"X-RPGV-Token": app.state.auth_token}
+        r = client.get("/api/tts/local/detect", headers=hdrs)
         assert r.status_code == 200
         body = r.json()
         assert body["hardware"]["primary_name"] == "RTX 4090"
         assert body["hardware"]["recommended"]["max_batch"] == 12
 
-        rs = client.get("/api/style/local/status")
+        rs = client.get("/api/style/local/status", headers=hdrs)
         assert rs.status_code == 200
         assert "engine_label" in rs.json()

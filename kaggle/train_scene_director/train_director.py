@@ -22,6 +22,7 @@ Key Engineering Features:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import inspect
 import json
 import math
@@ -240,15 +241,54 @@ def _find_lora_target_modules(model: Any, *, is_vlm: bool = False) -> list[str] 
     return names
 
 
+def _compute_adapter_sha256(adapter_dir: Path) -> str:
+    """Compute a deterministic SHA-256 digest over files in a LoRA adapter directory."""
+    if not adapter_dir.exists() or not adapter_dir.is_dir():
+        return ""
+    h = hashlib.sha256()
+    for fp in sorted(p for p in adapter_dir.rglob("*") if p.is_file()):
+        rel = fp.relative_to(adapter_dir).as_posix().encode("utf-8")
+        h.update(rel)
+        h.update(b"\0")
+        with fp.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _count_split_windows_and_scenes(split_path: Path) -> tuple[int, int]:
+    """Return `(expected_windows, expected_scenes)` from an eval JSONL(.gz) split file."""
+    n_win = 0
+    scenes: set[str] = set()
+    with _open_text_auto(split_path) as f:
+        for raw in f:
+            raw = raw.strip()
+            if not raw:
+                continue
+            rec = json.loads(raw)
+            n_win += 1
+            uid = str(rec.get("scene_uid") or "")
+            if uid:
+                scenes.add(uid)
+    return n_win, len(scenes)
+
+
 def _build_tokenized_samples(
     jsonl_gz: Path,
     tokenizer: Any,
     max_seq_len: int,
+    *,
+    stats_out: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Tokenize samples with strict assistant-only loss masking (-100 on system+user prompt tokens)."""
+    """Tokenize samples with strict assistant-only loss masking (-100 on system+user prompt tokens).
+
+    TS-07: Never silently truncate training samples mid-JSON without EOS; skip over-long samples
+    instead and record exact `truncated_or_skipped_count` so labels never teach broken JSON.
+    """
     items: list[dict[str, Any]] = []
-    truncated_cnt = 0
-    skipped_cnt = 0
+    skipped_overlong_cnt = 0
+    skipped_empty_cnt = 0
 
     with _open_text_auto(jsonl_gz) as f:
         for raw in f:
@@ -272,27 +312,36 @@ def _build_tokenized_samples(
                 f_ids.append(int(tokenizer.eos_token_id))
 
             if len(f_ids) > max_seq_len:
-                # Skip ultra-long scenes only if even prompt exceeds budget; otherwise truncate safely
-                if len(p_ids) >= max_seq_len - 128:
-                    skipped_cnt += 1
-                    continue
-                f_ids = f_ids[:max_seq_len]
-                truncated_cnt += 1
+                # TS-07: Do NOT truncate mid-JSON or drop EOS — skip over-long sample cleanly.
+                skipped_overlong_cnt += 1
+                continue
 
             prompt_len = min(len(p_ids), len(f_ids))
             labels = [-100] * prompt_len + f_ids[prompt_len:]
             if all(x == -100 for x in labels):
-                skipped_cnt += 1
+                skipped_empty_cnt += 1
                 continue
             items.append({"input_ids": f_ids, "labels": labels})
+
+    truncated_or_skipped_count = skipped_overlong_cnt + skipped_empty_cnt
+    if stats_out is not None:
+        stats_out.update({
+            "kept": len(items),
+            "truncated": 0,
+            "skipped_overlong": skipped_overlong_cnt,
+            "skipped_empty_labels": skipped_empty_cnt,
+            "truncated_or_skipped_count": truncated_or_skipped_count,
+        })
 
     if int(os.environ.get("LOCAL_RANK", "0")) == 0:
         lens = sorted(len(x["input_ids"]) for x in items)
         p50 = lens[len(lens) // 2] if lens else 0
         p95 = lens[int(len(lens) * 0.95)] if lens else 0
         print(
-            f"[data] Tokenized {jsonl_gz.name}: kept={len(items)} truncated={truncated_cnt} "
-            f"skipped={skipped_cnt} | seq_len p50={p50} p95={p95} max={lens[-1] if lens else 0}",
+            f"[data] Tokenized {jsonl_gz.name}: kept={len(items)} truncated=0 "
+            f"skipped_overlong={skipped_overlong_cnt} skipped_empty={skipped_empty_cnt} "
+            f"truncated_or_skipped_count={truncated_or_skipped_count} | "
+            f"seq_len p50={p50} p95={p95} max={lens[-1] if lens else 0}",
             flush=True,
         )
     return items
@@ -431,8 +480,14 @@ def run_ddp_train() -> None:
     if is_main:
         model.print_trainable_parameters()
 
-    train_items = _build_tokenized_samples(_resolve_split_file(bundle_dir, "sft_train"), tok, int(cfg["max_seq_len"]))
-    eval_items = _build_tokenized_samples(_resolve_split_file(bundle_dir, "sft_eval"), tok, int(cfg["max_seq_len"]))
+    train_tok_stats: dict[str, int] = {}
+    eval_tok_stats: dict[str, int] = {}
+    train_items = _build_tokenized_samples(
+        _resolve_split_file(bundle_dir, "sft_train"), tok, int(cfg["max_seq_len"]), stats_out=train_tok_stats
+    )
+    eval_items = _build_tokenized_samples(
+        _resolve_split_file(bundle_dir, "sft_eval"), tok, int(cfg["max_seq_len"]), stats_out=eval_tok_stats
+    )
 
     class _ListDS(Dataset):
         def __init__(self, data: list[dict[str, Any]]) -> None:
@@ -671,12 +726,16 @@ def run_ddp_train() -> None:
         train_meta = {
             "model_id": cfg["model_id"],
             "run_tag": cfg["run_tag"],
+            "train_bundle": str(cfg.get("train_bundle") or ""),
             "train_windows": len(train_items),
             "eval_windows": len(eval_items),
+            "train_truncated_or_skipped_count": train_tok_stats.get("truncated_or_skipped_count", 0),
+            "eval_truncated_or_skipped_count": eval_tok_stats.get("truncated_or_skipped_count", 0),
             "train_loss": round(float(train_res.training_loss), 4),
             "eval_loss": round(float(eval_res.get("eval_loss", 0.0)), 4),
             "train_elapsed_sec": round(time.monotonic() - t0, 1),
             "lora_targets": target_modules,
+            "adapter_sha256": _compute_adapter_sha256(adapter_dir),
             "config": cfg,
         }
         (OUT_DIR / "train_summary.json").write_text(
@@ -753,17 +812,30 @@ def _salvage_truncated_beat_json(raw: str) -> dict[str, Any] | None:
     return {"scene_mood": scene_mood, "beats": beats}
 
 
-def _extract_json_obj(raw: str) -> dict[str, Any]:
+def _extract_json_strict(raw: str) -> dict[str, Any]:
+    """Strict runtime-compatible JSON object extractor (mirrors `rpgv.ai.provider.extract_json_object`).
+
+    Does NOT accept truncated/salvaged JSON fragments.
+    """
     s = (raw or "").strip()
-    m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", s, re.IGNORECASE)
-    if m:
-        s = m.group(1).strip()
+    if not s:
+        raise ValueError("Empty JSON output")
     try:
         obj = json.loads(s)
         if isinstance(obj, dict):
             return obj
     except json.JSONDecodeError:
         pass
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", s, re.IGNORECASE)
+    if m:
+        fenced = m.group(1).strip()
+        try:
+            obj = json.loads(fenced)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    # Outermost {...} strict parse (matching provider.py)
     i, j = s.find("{"), s.rfind("}")
     if i >= 0 and j > i:
         try:
@@ -772,9 +844,36 @@ def _extract_json_obj(raw: str) -> dict[str, Any]:
                 return obj
         except json.JSONDecodeError:
             pass
+    raise ValueError("Invalid JSON")
+
+
+def _extract_json_obj_with_meta(raw: str) -> tuple[dict[str, Any] | None, bool, bool]:
+    """Return `(parsed_obj, parse_ok_strict, salvaged)` distinguishing strict runtime-valid JSON from salvage."""
+    try:
+        obj = _extract_json_strict(raw)
+        return obj, True, False
+    except ValueError:
+        pass
+    s = (raw or "").strip()
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", s, re.IGNORECASE)
+    if m:
+        s = m.group(1).strip()
     salvaged = _salvage_truncated_beat_json(s)
     if salvaged is not None:
-        return salvaged
+        return salvaged, False, True
+    return None, False, False
+
+
+def _extract_json_obj(raw: str, *, allow_salvage: bool = False) -> dict[str, Any]:
+    """Extract JSON object strictly by default (aligned with production runtime).
+
+    Pass `allow_salvage=True` only for diagnostic recovery inspection.
+    """
+    parsed, strict_ok, is_salvaged = _extract_json_obj_with_meta(raw)
+    if strict_ok and parsed is not None:
+        return parsed
+    if allow_salvage and is_salvaged and parsed is not None:
+        return parsed
     raise ValueError("Invalid JSON")
 
 
@@ -838,23 +937,25 @@ def _run_eval_split_with_loaded_model(
                 gen_toks = int((out_ids != tok.pad_token_id).sum().item())
                 total_gen_tokens += gen_toks
                 raw_text = tok.decode(out_ids, skip_special_tokens=True)
-                parsed = None
-                parse_ok = False
-                try:
-                    parsed = _extract_json_obj(raw_text)
-                    parse_ok = isinstance(parsed, dict) and bool(parsed.get("beats"))
-                except Exception:
-                    pass
-                out_rows.append({
+                parsed, strict_ok, is_salvaged = _extract_json_obj_with_meta(raw_text)
+                has_beats = isinstance(parsed, dict) and bool(parsed.get("beats"))
+                parse_ok_strict = bool(strict_ok and has_beats)
+                salvaged_flag = bool(is_salvaged and has_beats)
+                row: dict[str, Any] = {
                     "scene_uid": it["scene_uid"],
                     "window_idx": it["window_idx"],
                     "is_r18": it["is_r18"],
                     "n_lines": it["n_lines"],
                     "alias_to_spk": it["alias_to_spk"],
-                    "parse_ok": parse_ok,
-                    "assistant_json": parsed if parse_ok else {},
+                    "parse_ok": parse_ok_strict,
+                    "parse_ok_strict": parse_ok_strict,
+                    "salvaged": salvaged_flag,
+                    "assistant_json": parsed if parse_ok_strict else {},
                     "gen_tokens": gen_toks,
-                })
+                }
+                if salvaged_flag and parsed is not None:
+                    row["salvaged_json"] = parsed
+                out_rows.append(row)
 
             done_w = min(len(my_items), i + len(batch))
             el_ev = max(0.1, time.monotonic() - t0)
@@ -866,13 +967,17 @@ def _run_eval_split_with_loaded_model(
             )
 
     elapsed = max(0.1, time.monotonic() - t0)
+    strict_cnt = sum(1 for r in out_rows if r["parse_ok_strict"])
+    salvaged_cnt = sum(1 for r in out_rows if r["salvaged"])
     shard_out = TMP_DIR / f"{out_prefix}_shard_{shard_idx}.json"
     shard_out.write_text(
         json.dumps(
             {
                 "gpu_idx": gpu_idx,
                 "windows": len(out_rows),
-                "parse_ok": sum(1 for r in out_rows if r["parse_ok"]),
+                "parse_ok": strict_cnt,
+                "parse_ok_strict": strict_cnt,
+                "salvaged": salvaged_cnt,
                 "gen_tokens": total_gen_tokens,
                 "elapsed_sec": round(elapsed, 2),
                 "tok_per_sec": round(total_gen_tokens / elapsed, 1),
@@ -883,10 +988,32 @@ def _run_eval_split_with_loaded_model(
         encoding="utf-8",
     )
     print(
-        f"[{out_prefix}-gpu{gpu_idx}] windows={len(out_rows)} parse_ok={sum(1 for r in out_rows if r['parse_ok'])}/{len(out_rows)} "
-        f"gen_tok={total_gen_tokens} elapsed={elapsed:.1f}s ({total_gen_tokens/elapsed:.1f} tok/s)",
+        f"[{out_prefix}-gpu{gpu_idx}] windows={len(out_rows)} strict={strict_cnt}/{len(out_rows)} "
+        f"salvaged={salvaged_cnt} gen_tok={total_gen_tokens} elapsed={elapsed:.1f}s ({total_gen_tokens/elapsed:.1f} tok/s)",
         flush=True,
     )
+
+
+def _resolve_eval_adapter_dir(cfg: dict[str, Any]) -> Path:
+    """Resolve and validate the LoRA adapter directory for evaluation (TS-10)."""
+    eval_only = bool(cfg.get("eval_only", False))
+    res_dir_raw = str(cfg.get("resume_adapter_dir") or "").strip()
+    if eval_only:
+        if not res_dir_raw:
+            raise ValueError("eval_only=True requires `resume_adapter_dir` to be set.")
+        res_dir = Path(res_dir_raw)
+        if not (res_dir / "adapter_config.json").exists():
+            raise FileNotFoundError(
+                f"eval_only=True adapter missing adapter_config.json: {res_dir}"
+            )
+        return res_dir
+
+    adapter_dir = OUT_DIR / "adapter"
+    if (adapter_dir / "adapter_config.json").exists():
+        return adapter_dir
+    if res_dir_raw and (Path(res_dir_raw) / "adapter_config.json").exists():
+        return Path(res_dir_raw)
+    raise FileNotFoundError(f"Could not find LoRA adapter_config.json in {adapter_dir} or resume_adapter_dir={res_dir_raw!r}")
 
 
 def run_eval_shard(gpu_idx: int, shard_idx: int, num_shards: int) -> None:
@@ -896,11 +1023,7 @@ def run_eval_shard(gpu_idx: int, shard_idx: int, num_shards: int) -> None:
 
     bundle_dir = _find_bundle_dir()
     cfg = _load_config(bundle_dir)
-    adapter_dir = OUT_DIR / "adapter"
-    if not (adapter_dir / "adapter_config.json").exists():
-        res_dir = str(cfg.get("resume_adapter_dir") or "").strip()
-        if res_dir and (Path(res_dir) / "adapter_config.json").exists():
-            adapter_dir = Path(res_dir)
+    adapter_dir = _resolve_eval_adapter_dir(cfg)
 
     torch.cuda.set_device(gpu_idx)
     cc_major, _ = torch.cuda.get_device_capability(gpu_idx)
@@ -944,56 +1067,121 @@ def run_eval_shard(gpu_idx: int, shard_idx: int, num_shards: int) -> None:
         )
 
 
-def _merge_eval_shards(num_shards: int, *, out_prefix: str = "eval") -> None:
+def _merge_eval_shards(
+    num_shards: int,
+    *,
+    out_prefix: str = "eval",
+    expected_windows: int | None = None,
+    expected_scenes: int | None = None,
+    adapter_sha256: str = "",
+) -> dict[str, Any]:
+    """Merge eval shards 0..num_shards-1 strictly.
+
+    TS-01: Preserve per-record `gen_tokens`, `salvaged`, and `parse_ok_strict` flags; align primary
+    `ok` / `parse_ok_rate` / `json_valid_rate` with runtime strict JSON extraction.
+    TS-05: Fail loudly if ANY expected shard is missing, duplicate windows exist, or merged counts
+    mismatch the eval split manifest.
+    """
+    missing_shards = [
+        str(TMP_DIR / f"{out_prefix}_shard_{si}.json")
+        for si in range(num_shards)
+        if not (TMP_DIR / f"{out_prefix}_shard_{si}.json").exists()
+    ]
+    if missing_shards:
+        raise FileNotFoundError(
+            f"Missing expected eval shard(s) for '{out_prefix}' (expected {num_shards}): {missing_shards}"
+        )
+
     by_scene: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_keys: set[tuple[str, int]] = set()
     total_tok = 0
     max_elapsed = 0.0
     total_win = 0
-    ok_win = 0
+    strict_ok_win = 0
+    salvaged_win = 0
 
     for si in range(num_shards):
         sp = TMP_DIR / f"{out_prefix}_shard_{si}.json"
-        if not sp.exists():
-            return
         d = json.loads(sp.read_text(encoding="utf-8"))
-        total_tok += int(d["gen_tokens"])
-        max_elapsed = max(max_elapsed, float(d["elapsed_sec"]))
-        total_win += int(d["windows"])
-        ok_win += int(d["parse_ok"])
-        for r in d["rows"]:
-            by_scene[r["scene_uid"]].append(r)
+        total_tok += int(d.get("gen_tokens") or 0)
+        max_elapsed = max(max_elapsed, float(d.get("elapsed_sec") or 0.0))
+        rows = d.get("rows") or []
+        total_win += len(rows)
+        for r in rows:
+            key = (str(r["scene_uid"]), int(r["window_idx"]))
+            if key in seen_keys:
+                raise ValueError(f"Duplicate eval window across shards for '{out_prefix}': {key}")
+            seen_keys.add(key)
+            r_strict = bool(r["parse_ok_strict"]) if "parse_ok_strict" in r else bool(r.get("parse_ok"))
+            r_salvaged = bool(r.get("salvaged", False))
+            if r_strict:
+                strict_ok_win += 1
+            if r_salvaged:
+                salvaged_win += 1
+            by_scene[key[0]].append(r)
+
+    if expected_windows is not None and total_win != expected_windows:
+        raise ValueError(
+            f"Eval shard merge window count mismatch for '{out_prefix}': got={total_win} expected={expected_windows}"
+        )
+    if expected_scenes is not None and len(by_scene) != expected_scenes:
+        raise ValueError(
+            f"Eval shard merge scene count mismatch for '{out_prefix}': got={len(by_scene)} expected={expected_scenes}"
+        )
 
     pred_path = OUT_DIR / f"{out_prefix}_pred.jsonl"
     with pred_path.open("w", encoding="utf-8") as f:
         for uid, wins in sorted(by_scene.items()):
-            wins.sort(key=lambda w: w["window_idx"])
-            all_ok = all(w["parse_ok"] for w in wins)
+            wins.sort(key=lambda w: int(w["window_idx"]))
+            win_out: list[dict[str, Any]] = []
+            for w in wins:
+                w_strict = bool(w["parse_ok_strict"]) if "parse_ok_strict" in w else bool(w.get("parse_ok"))
+                w_salvaged = bool(w.get("salvaged", False))
+                w_item: dict[str, Any] = {
+                    "window_idx": w["window_idx"],
+                    "n_lines": w["n_lines"],
+                    "alias_to_spk": w["alias_to_spk"],
+                    "gen_tokens": int(w.get("gen_tokens") or 0),
+                    "parse_ok": w_strict,
+                    "parse_ok_strict": w_strict,
+                    "salvaged": w_salvaged,
+                    "assistant_json": w["assistant_json"] if w_strict else {},
+                }
+                if w_salvaged and w.get("salvaged_json"):
+                    w_item["salvaged_json"] = w["salvaged_json"]
+                win_out.append(w_item)
+            all_strict_ok = all(w["parse_ok_strict"] for w in win_out)
+            salvaged_any = any(w["salvaged"] for w in win_out)
             rec = {
                 "scene_uid": uid,
-                "ok": all_ok,
-                "windows": [
-                    {
-                        "window_idx": w["window_idx"],
-                        "n_lines": w["n_lines"],
-                        "alias_to_spk": w["alias_to_spk"],
-                        "assistant_json": w["assistant_json"],
-                    }
-                    for w in wins
-                ],
+                "ok": all_strict_ok,
+                "parse_ok_strict": all_strict_ok,
+                "salvaged_any": salvaged_any,
+                "windows": win_out,
             }
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    bench = {
+    strict_rate = round(strict_ok_win / max(1, total_win), 4)
+    bench: dict[str, Any] = {
         "total_windows": total_win,
-        "parse_ok_windows": ok_win,
-        "parse_ok_rate": round(ok_win / max(1, total_win), 4),
+        "total_scenes": len(by_scene),
+        "parse_ok_windows": strict_ok_win,
+        "parse_ok_strict_windows": strict_ok_win,
+        "salvaged_windows": salvaged_win,
+        "parse_ok_rate": strict_rate,
+        "parse_ok_strict_rate": strict_rate,
+        "json_valid_rate": strict_rate,
+        "salvaged_rate": round(salvaged_win / max(1, total_win), 4),
         "total_gen_tokens": total_tok,
         "wall_elapsed_sec": round(max_elapsed, 2),
         "combined_tok_per_sec": round(total_tok / max(0.1, max_elapsed), 1),
         "windows_per_sec": round(total_win / max(0.1, max_elapsed), 3),
     }
+    if adapter_sha256:
+        bench["adapter_sha256"] = adapter_sha256
     (OUT_DIR / f"{out_prefix}_throughput.json").write_text(json.dumps(bench, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"[{out_prefix}] MERGED: {json.dumps(bench, ensure_ascii=False)}", flush=True)
+    return bench
 
 
 def main() -> None:
@@ -1037,9 +1225,13 @@ def main() -> None:
             cmd = [sys.executable, "-u", __file__]
         subprocess.check_call(cmd, env=train_env)
     else:
-        print(f"[orchestrator] eval_only=True -> skipping training, evaluating {cfg.get('resume_adapter_dir')}", flush=True)
+        # TS-10: Fail fast before spawning eval workers if resume_adapter_dir is missing/invalid.
+        eval_adapter = _resolve_eval_adapter_dir(cfg)
+        print(f"[orchestrator] eval_only=True -> skipping training, evaluating {eval_adapter}", flush=True)
 
     # 2. Launch parallel FP16/BF16 held-out evaluation across all GPUs
+    eval_adapter_dir = _resolve_eval_adapter_dir(cfg)
+    adapter_sha = _compute_adapter_sha256(eval_adapter_dir)
     procs = []
     for gi in range(n_gpus):
         ev_env = dict(os.environ)
@@ -1056,9 +1248,25 @@ def main() -> None:
         if rc != 0:
             raise RuntimeError(f"Eval shard failed with rc={rc}")
 
-    _merge_eval_shards(n_gpus, out_prefix="eval")
-    if _try_resolve_optional_split(bundle_dir, "sft_eval_v2") is not None:
-        _merge_eval_shards(n_gpus, out_prefix="eval_v2")
+    ev1_path = _resolve_split_file(bundle_dir, "sft_eval")
+    ev1_win, ev1_scenes = _count_split_windows_and_scenes(ev1_path)
+    _merge_eval_shards(
+        n_gpus,
+        out_prefix="eval",
+        expected_windows=ev1_win,
+        expected_scenes=ev1_scenes,
+        adapter_sha256=adapter_sha,
+    )
+    ev2_path = _try_resolve_optional_split(bundle_dir, "sft_eval_v2")
+    if ev2_path is not None:
+        ev2_win, ev2_scenes = _count_split_windows_and_scenes(ev2_path)
+        _merge_eval_shards(
+            n_gpus,
+            out_prefix="eval_v2",
+            expected_windows=ev2_win,
+            expected_scenes=ev2_scenes,
+            adapter_sha256=adapter_sha,
+        )
     print(f"[orchestrator] ALL DONE in {time.monotonic() - t_all:.1f}s -> {OUT_DIR}", flush=True)
 
 

@@ -128,14 +128,60 @@ def _load_actors(data_dir: Path, overrides: dict[str, str] | None = None) -> dic
     return actors
 
 
+_RE_RUBY_ESCAPE = re.compile(
+    r"\\(?:"
+    r"u\{([0-9a-fA-F]+(?:\s+[0-9a-fA-F]+)*)\}"
+    r"|u([0-9a-fA-F]{4})"
+    r"|((?:x[0-9a-fA-F]{1,2})(?:\\x[0-9a-fA-F]{1,2})*)"
+    r"|([0-7]{1,3})"
+    r"|([\\abefnrstv\"'0])"
+    r"|(.)"
+    r")"
+)
+_RUBY_SIMPLE_ESCAPES = {
+    "\\": "\\",
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "s": " ",
+    "t": "\t",
+    "v": "\v",
+    '"': '"',
+    "'": "'",
+    "0": "\x00",
+}
+
+
 def _unescape_ruby_double_quoted(s: str) -> str:
-    return (
-        s.replace("\\r\\n", "\n")
-        .replace("\\n", "\n")
-        .replace('\\"', '"')
-        .replace("\\t", "\t")
-        .replace("\\\\", "\\")
-    )
+    """Single-pass unescaper for Ruby double-quoted string literals."""
+    def _repl(m: re.Match[str]) -> str:
+        u_brace, u_hex, x_run, oct_run, simple, other = m.groups()
+        if u_brace is not None:
+            chars: list[str] = []
+            for part in u_brace.split():
+                cp = int(part, 16)
+                if 0 <= cp <= 0x10FFFF:
+                    chars.append(chr(cp))
+            return "".join(chars)
+        if u_hex is not None:
+            cp = int(u_hex, 16)
+            return chr(cp) if 0 <= cp <= 0x10FFFF else m.group(0)
+        if x_run is not None:
+            raw_bytes = bytes(int(h, 16) for h in re.findall(r"x([0-9a-fA-F]{1,2})", x_run))
+            try:
+                return raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                return raw_bytes.decode("latin-1")
+        if oct_run is not None:
+            return chr(int(oct_run, 8) & 0xFF)
+        if simple is not None:
+            return _RUBY_SIMPLE_ESCAPES.get(simple, simple)
+        return other if other is not None else m.group(0)
+
+    return _RE_RUBY_ESCAPE.sub(_repl, s)
 
 
 def extract_rgss_script_words(
@@ -206,7 +252,7 @@ def extract_rgss_script_words(
                     raw_speaker=inline_speaker,
                     raw_text=raw_text,
                     clean_text=clean_text,
-                    text_hash=fnv1a_djb2_hash(clean_text or raw_text),
+                    text_hash=fnv1a_djb2_hash(raw_text),
                     skip_reason=None,
                 )
             )

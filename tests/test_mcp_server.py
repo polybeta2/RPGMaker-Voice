@@ -93,7 +93,7 @@ def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch):
         ])
         db.refresh_speaker_counts()
 
-    listed = json.loads(mcp_server.workspace_manage(action="list"))
+    listed = json.loads(asyncio.run(mcp_server.workspace_manage(action="list")))
     assert any(w["slug"] == "mcp_demo" for w in listed["workspaces"])
 
     # Merge duplicate speaker + update profile + disable low-line NPC

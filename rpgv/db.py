@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS speakers (
     ref_audio_path  TEXT,
     ref_text        TEXT,
     line_count      INTEGER NOT NULL DEFAULT 0,
-    enabled         INTEGER NOT NULL DEFAULT 1
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    voice_rev       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS lines (
@@ -118,6 +119,7 @@ _SPEAKER_MIGRATIONS: list[tuple[str, str]] = [
     ("portrait_path", "TEXT"),
     ("portraits_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("analysis_status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("voice_rev", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 _LINE_MIGRATIONS: list[tuple[str, str]] = [
@@ -125,6 +127,11 @@ _LINE_MIGRATIONS: list[tuple[str, str]] = [
     ("bgm_name", "TEXT NOT NULL DEFAULT ''"),
     ("scene_cues", "TEXT NOT NULL DEFAULT ''"),
 ]
+
+
+def _escape_like(s: str) -> str:
+    """Escape SQL LIKE wildcard characters (\\, %, _) for ESCAPE '\\'."""
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _utc_now() -> str:
@@ -187,14 +194,16 @@ class ProjectDB:
             return 0
 
     def bump_rev(self, *, commit: bool = True) -> int:
-        rev = self.get_data_rev() + 1
-        self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('data_rev', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (str(rev),),
-        )
+        row = self.conn.execute(
+            """
+            INSERT INTO meta (key, value) VALUES ('data_rev', '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            RETURNING value
+            """
+        ).fetchone()
         if commit:
             self.conn.commit()
-        return rev
+        return int(row[0]) if row else 0
 
     def upsert_speaker(
         self,
@@ -215,6 +224,9 @@ class ProjectDB:
         ref_text: str | None = None,
         line_count: int = 0,
         enabled: bool = True,
+        force_enabled: bool = False,
+        commit: bool = True,
+        bump_rev: bool = True,
     ) -> None:
         aliases_json = json.dumps(aliases or [], ensure_ascii=False)
         portraits_json = json.dumps(portraits or [], ensure_ascii=False)
@@ -242,7 +254,7 @@ class ProjectDB:
                 ref_audio_path = COALESCE(excluded.ref_audio_path, speakers.ref_audio_path),
                 ref_text = COALESCE(excluded.ref_text, speakers.ref_text),
                 line_count = CASE WHEN excluded.line_count > 0 THEN excluded.line_count ELSE speakers.line_count END,
-                enabled = excluded.enabled
+                enabled = CASE WHEN ? THEN excluded.enabled ELSE speakers.enabled END
             """,
             (
                 speaker_id,
@@ -261,10 +273,13 @@ class ProjectDB:
                 ref_text,
                 line_count,
                 1 if enabled else 0,
+                1 if force_enabled else 0,
             ),
         )
-        self.bump_rev(commit=False)
-        self.conn.commit()
+        if bump_rev:
+            self.bump_rev(commit=False)
+        if commit:
+            self.conn.commit()
 
     def get_speaker(self, speaker_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -297,55 +312,81 @@ class ProjectDB:
         ref_audio_path: str | None = None,
         ref_text: str | None = None,
         enabled: bool | None = None,
+        voice_rev: int | None = None,
+        clear_fields: Iterable[str] | None = None,
+        commit: bool = True,
     ) -> None:
         sets: list[str] = []
         vals: list[Any] = []
+        clear_set = set(clear_fields or ())
         if display_name is not None:
             sets.append("display_name = ?")
             vals.append(display_name)
-        if aliases is not None:
+        if "aliases" in clear_set or "aliases_json" in clear_set:
+            sets.append("aliases_json = '[]'")
+        elif aliases is not None:
             sets.append("aliases_json = ?")
             vals.append(json.dumps(aliases, ensure_ascii=False))
         if role_tier is not None:
             tier = role_tier if role_tier in VALID_ROLE_TIERS else "unknown"
             sets.append("role_tier = ?")
             vals.append(tier)
-        if persona_summary is not None:
+        if "persona_summary" in clear_set:
+            sets.append("persona_summary = ''")
+        elif persona_summary is not None:
             sets.append("persona_summary = ?")
             vals.append(persona_summary)
-        if ai_reason is not None:
+        if "ai_reason" in clear_set:
+            sets.append("ai_reason = ''")
+        elif ai_reason is not None:
             sets.append("ai_reason = ?")
             vals.append(ai_reason)
-        if portrait_path is not None:
+        if "portrait_path" in clear_set:
+            sets.append("portrait_path = NULL")
+        elif portrait_path is not None:
             sets.append("portrait_path = ?")
-            vals.append(portrait_path)
-        if portraits is not None:
+            vals.append(portrait_path if portrait_path != "" else None)
+        if "portraits" in clear_set or "portraits_json" in clear_set:
+            sets.append("portraits_json = '[]'")
+        elif portraits is not None:
             sets.append("portraits_json = ?")
             vals.append(json.dumps(portraits, ensure_ascii=False))
         if analysis_status is not None:
             sets.append("analysis_status = ?")
             vals.append(analysis_status)
-        if voice_caption is not None:
+        if "voice_caption" in clear_set:
+            sets.append("voice_caption = ''")
+        elif voice_caption is not None:
             sets.append("voice_caption = ?")
             vals.append(voice_caption)
-        if sample_text is not None:
+        if "sample_text" in clear_set:
+            sets.append("sample_text = ''")
+        elif sample_text is not None:
             sets.append("sample_text = ?")
             vals.append(sample_text)
-        if ref_audio_path is not None:
+        if "ref_audio_path" in clear_set:
+            sets.append("ref_audio_path = NULL")
+        elif ref_audio_path is not None:
             sets.append("ref_audio_path = ?")
-            vals.append(ref_audio_path)
-        if ref_text is not None:
+            vals.append(ref_audio_path if ref_audio_path != "" else None)
+        if "ref_text" in clear_set:
+            sets.append("ref_text = NULL")
+        elif ref_text is not None:
             sets.append("ref_text = ?")
-            vals.append(ref_text)
+            vals.append(ref_text if ref_text != "" else None)
         if enabled is not None:
             sets.append("enabled = ?")
             vals.append(1 if enabled else 0)
+        if voice_rev is not None:
+            sets.append("voice_rev = ?")
+            vals.append(int(voice_rev))
         if not sets:
             return
         vals.append(speaker_id)
         self.conn.execute(f"UPDATE speakers SET {', '.join(sets)} WHERE speaker_id = ?", vals)
         self.bump_rev(commit=False)
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def bulk_update_speakers(
         self,
@@ -413,6 +454,7 @@ class ProjectDB:
         portraits: list[str] = list(json.loads(target.get("portraits_json") or "[]"))
         portrait_path = target.get("portrait_path")
         face_key = target.get("face_key")
+        target_voice_rev = int(target.get("voice_rev") or 0)
 
         merged_sources: list[str] = []
         lines_moved = 0
@@ -437,22 +479,51 @@ class ProjectDB:
                 if not face_key and sp.get("face_key"):
                     face_key = sp["face_key"]
 
-                # Reassign lines & recompute dedup_key if tts_text is present
+                # Reassign lines & recompute dedup_key unconditionally (NULL when tts empty);
+                # invalidate done status & stale audio whenever dedup_key changes.
                 rows = self.conn.execute(
-                    "SELECT line_id, tts_text, style_caption FROM lines WHERE speaker_id = ?",
+                    "SELECT line_id, tts_text, style_caption, dedup_key, status FROM lines WHERE speaker_id = ?",
                     (sid,),
                 ).fetchall()
-                updates: list[tuple[str, str | None, int]] = []
+                updates: list[tuple[str, str | None, str, int, int, int, int, int]] = []
                 for r in rows:
                     tts = (r["tts_text"] or "").strip()
-                    dk = compute_dedup_key(target_id, tts, r["style_caption"] or "") if tts else None
-                    updates.append((target_id, dk, int(r["line_id"])))
+                    old_dk = r["dedup_key"]
+                    new_dk = (
+                        compute_dedup_key(target_id, tts, r["style_caption"] or "", voice_rev=target_voice_rev)
+                        if tts
+                        else None
+                    )
+                    dk_changed = new_dk != old_dk
+                    old_status = r["status"]
+                    if dk_changed and old_status == "done":
+                        new_status = "prepared" if new_dk is not None else "pending"
+                    elif new_dk is None and old_status == "prepared":
+                        new_status = "pending"
+                    else:
+                        new_status = old_status
+                    clear_audio = 1 if dk_changed else 0
+                    updates.append((
+                        target_id,
+                        new_dk,
+                        new_status,
+                        clear_audio,
+                        clear_audio,
+                        clear_audio,
+                        clear_audio,
+                        int(r["line_id"]),
+                    ))
                 if updates:
                     self.conn.executemany(
                         """
                         UPDATE lines
                         SET speaker_id = ?,
-                            dedup_key = COALESCE(?, dedup_key),
+                            dedup_key = ?,
+                            status = ?,
+                            audio_relpath = CASE WHEN ? THEN NULL ELSE audio_relpath END,
+                            duration_ms = CASE WHEN ? THEN NULL ELSE duration_ms END,
+                            model_used = CASE WHEN ? THEN NULL ELSE model_used END,
+                            error_msg = CASE WHEN ? THEN NULL ELSE error_msg END,
                             updated_at = datetime('now')
                         WHERE line_id = ?
                         """,
@@ -531,6 +602,8 @@ class ProjectDB:
                 if not sid:
                     h = hashlib.sha1(f"{source_id}|{dname}|{','.join(sorted(fnames))}".encode("utf-8")).hexdigest()[:8]
                     sid = f"{source_id}_f_{h}"
+                from rpgv.config import validate_slug
+                sid = validate_slug(sid)
 
                 primary_fk = f"{fnames[0]}:0"
                 self.conn.execute(
@@ -573,13 +646,28 @@ class ProjectDB:
                 for r in rows:
                     tts = r["tts_text"] or ""
                     style = r["style_caption"] or ""
-                    new_dk = compute_dedup_key(sid, tts, style) if tts else r["dedup_key"]
-                    new_status = "prepared" if (r["status"] == "done" and new_dk != r["dedup_key"]) else r["status"]
-                    updates.append((sid, new_dk, new_status, r["line_id"]))
+                    new_dk = compute_dedup_key(sid, tts, style) if tts else None
+                    dk_changed = new_dk != r["dedup_key"]
+                    new_status = "prepared" if (r["status"] == "done" and dk_changed and new_dk is not None) else (
+                        "pending" if (r["status"] in ("done", "prepared") and new_dk is None) else r["status"]
+                    )
+                    clear_audio = 1 if dk_changed else 0
+                    updates.append((sid, new_dk, new_status, clear_audio, clear_audio, clear_audio, clear_audio, r["line_id"]))
 
                 if updates:
                     self.conn.executemany(
-                        "UPDATE lines SET speaker_id = ?, dedup_key = ?, status = ?, updated_at = datetime('now') WHERE line_id = ?",
+                        """
+                        UPDATE lines
+                        SET speaker_id = ?,
+                            dedup_key = ?,
+                            status = ?,
+                            audio_relpath = CASE WHEN ? THEN NULL ELSE audio_relpath END,
+                            duration_ms = CASE WHEN ? THEN NULL ELSE duration_ms END,
+                            model_used = CASE WHEN ? THEN NULL ELSE model_used END,
+                            error_msg = CASE WHEN ? THEN NULL ELSE error_msg END,
+                            updated_at = datetime('now')
+                        WHERE line_id = ?
+                        """,
                         updates,
                     )
                     moved_lines += len(updates)
@@ -617,7 +705,7 @@ class ProjectDB:
             "moved_lines": moved_lines,
         }
 
-    def refresh_speaker_counts(self) -> None:
+    def refresh_speaker_counts(self, *, commit: bool = True) -> None:
         self.conn.execute(
             """
             UPDATE speakers SET line_count = (
@@ -626,9 +714,16 @@ class ProjectDB:
             )
             """
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
-    def insert_lines(self, rows: Iterable[dict[str, Any]]) -> int:
+    def insert_lines(
+        self,
+        rows: Iterable[dict[str, Any]],
+        *,
+        prune_missing: bool = False,
+        known_loc_keys: Iterable[str] | None = None,
+    ) -> int:
         cols = [
             "loc_key", "source_file", "map_id", "event_id", "page_index", "cmd_index",
             "face_name", "face_index", "picture_name", "bgm_name", "scene_cues",
@@ -638,6 +733,7 @@ class ProjectDB:
             "audio_relpath", "duration_ms", "model_used",
         ]
         placeholders = ",".join("?" for _ in cols)
+        changed_expr = "(lines.clean_text != excluded.clean_text OR lines.raw_text != excluded.raw_text)"
         sql = f"""
         INSERT INTO lines ({",".join(cols)})
         VALUES ({placeholders})
@@ -651,6 +747,19 @@ class ProjectDB:
             bgm_name = CASE WHEN excluded.bgm_name != '' THEN excluded.bgm_name ELSE lines.bgm_name END,
             scene_cues = CASE WHEN excluded.scene_cues != '' THEN excluded.scene_cues ELSE lines.scene_cues END,
             raw_speaker = excluded.raw_speaker,
+            alt_text_hash = CASE WHEN {changed_expr} THEN excluded.alt_text_hash ELSE lines.alt_text_hash END,
+            jp_text = CASE WHEN {changed_expr} THEN excluded.jp_text ELSE lines.jp_text END,
+            jp_source = CASE WHEN {changed_expr} THEN excluded.jp_source ELSE lines.jp_source END,
+            style_caption = CASE WHEN {changed_expr} THEN excluded.style_caption ELSE lines.style_caption END,
+            tts_text = CASE WHEN {changed_expr} THEN excluded.tts_text ELSE lines.tts_text END,
+            dedup_key = CASE WHEN {changed_expr} THEN excluded.dedup_key ELSE lines.dedup_key END,
+            status = CASE WHEN {changed_expr} THEN COALESCE(NULLIF(excluded.status, ''), 'pending') ELSE lines.status END,
+            skip_reason = CASE WHEN {changed_expr} THEN excluded.skip_reason ELSE lines.skip_reason END,
+            audio_relpath = CASE WHEN {changed_expr} THEN NULL ELSE lines.audio_relpath END,
+            duration_ms = CASE WHEN {changed_expr} THEN NULL ELSE lines.duration_ms END,
+            model_used = CASE WHEN {changed_expr} THEN NULL ELSE lines.model_used END,
+            error_msg = CASE WHEN {changed_expr} THEN NULL ELSE lines.error_msg END,
+            attempts = CASE WHEN {changed_expr} THEN 0 ELSE lines.attempts END,
             updated_at = datetime('now')
         """
         data = []
@@ -685,7 +794,39 @@ class ProjectDB:
                 r.get("model_used"),
             ))
         with self.conn:
-            self.conn.executemany(sql, data)
+            if data:
+                self.conn.executemany(sql, data)
+            if prune_missing or known_loc_keys is not None:
+                keep_keys = (
+                    [(str(k),) for k in known_loc_keys if k]
+                    if known_loc_keys is not None
+                    else [(str(d[0]),) for d in data if d[0]]
+                )
+                self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS _rpgv_keep_keys (loc_key TEXT PRIMARY KEY)")
+                self.conn.execute("DELETE FROM _rpgv_keep_keys")
+                if keep_keys:
+                    self.conn.executemany(
+                        "INSERT OR IGNORE INTO _rpgv_keep_keys (loc_key) VALUES (?)",
+                        keep_keys,
+                    )
+                self.conn.execute(
+                    """
+                    UPDATE lines
+                    SET status = 'skipped',
+                        skip_reason = 'removed_on_reextract',
+                        dedup_key = NULL,
+                        audio_relpath = NULL,
+                        duration_ms = NULL,
+                        model_used = NULL,
+                        error_msg = NULL,
+                        updated_at = datetime('now')
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM _rpgv_keep_keys k WHERE k.loc_key = lines.loc_key
+                    )
+                    AND NOT (status = 'skipped' AND skip_reason = 'removed_on_reextract')
+                    """
+                )
+                self.conn.execute("DROP TABLE IF EXISTS _rpgv_keep_keys")
             self.bump_rev(commit=False)
         return len(data)
 
@@ -737,13 +878,14 @@ class ProjectDB:
         if enabled_only:
             clauses.append("COALESCE(s.enabled, 1) = 1")
         if source_file:
-            clauses.append("l.source_file LIKE ?")
-            params.append(f"%{source_file}%")
+            clauses.append("l.source_file LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(source_file)}%")
         if search:
             clauses.append(
-                "(l.clean_text LIKE ? OR COALESCE(l.jp_text, '') LIKE ? OR COALESCE(l.tts_text, '') LIKE ? OR l.loc_key LIKE ?)"
+                "(l.clean_text LIKE ? ESCAPE '\\' OR COALESCE(l.jp_text, '') LIKE ? ESCAPE '\\' "
+                "OR COALESCE(l.tts_text, '') LIKE ? ESCAPE '\\' OR l.loc_key LIKE ? ESCAPE '\\')"
             )
-            like = f"%{search}%"
+            like = f"%{_escape_like(search)}%"
             params.extend([like, like, like, like])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -770,59 +912,120 @@ class ProjectDB:
         items = [dict(r) for r in rows]
 
         if with_context and items:
+            # Batch-fetch prev/next 2 lines per item with window functions (no N+1).
+            line_ids = [int(it["line_id"]) for it in items]
+            src_files = list(dict.fromkeys(str(it["source_file"]) for it in items))
+            sf_ph = ",".join("?" for _ in src_files)
+            lid_ph = ",".join("?" for _ in line_ids)
+            ctx_rows = self.conn.execute(
+                f"""
+                WITH ctx AS (
+                    SELECT
+                        line_id,
+                        LAG(COALESCE(speaker_id, '') || ': ' || COALESCE(jp_text, clean_text, ''), 2) OVER w AS prev2,
+                        LAG(COALESCE(speaker_id, '') || ': ' || COALESCE(jp_text, clean_text, ''), 1) OVER w AS prev1,
+                        LEAD(COALESCE(speaker_id, '') || ': ' || COALESCE(jp_text, clean_text, ''), 1) OVER w AS next1,
+                        LEAD(COALESCE(speaker_id, '') || ': ' || COALESCE(jp_text, clean_text, ''), 2) OVER w AS next2
+                    FROM lines
+                    WHERE status != 'skipped' AND source_file IN ({sf_ph})
+                    WINDOW w AS (PARTITION BY source_file ORDER BY line_id ASC)
+                )
+                SELECT line_id, prev2, prev1, next1, next2
+                FROM ctx
+                WHERE line_id IN ({lid_ph})
+                """,
+                [*src_files, *line_ids],
+            ).fetchall()
+            ctx_map = {int(r["line_id"]): r for r in ctx_rows}
             for it in items:
-                lid = int(it["line_id"])
-                sf = it["source_file"]
-                prev_rows = self.conn.execute(
-                    """
-                    SELECT speaker_id, COALESCE(jp_text, clean_text) AS txt
-                    FROM lines
-                    WHERE source_file = ? AND line_id < ? AND status != 'skipped'
-                    ORDER BY line_id DESC LIMIT 2
-                    """,
-                    (sf, lid),
-                ).fetchall()
-                next_rows = self.conn.execute(
-                    """
-                    SELECT speaker_id, COALESCE(jp_text, clean_text) AS txt
-                    FROM lines
-                    WHERE source_file = ? AND line_id > ? AND status != 'skipped'
-                    ORDER BY line_id ASC LIMIT 2
-                    """,
-                    (sf, lid),
-                ).fetchall()
-                it["prev_context"] = [f"{r['speaker_id']}: {r['txt']}" for r in reversed(prev_rows)]
-                it["next_context"] = [f"{r['speaker_id']}: {r['txt']}" for r in next_rows]
+                cr = ctx_map.get(int(it["line_id"]))
+                if cr is not None:
+                    it["prev_context"] = [v for v in (cr["prev2"], cr["prev1"]) if v is not None]
+                    it["next_context"] = [v for v in (cr["next1"], cr["next2"]) if v is not None]
+                else:
+                    it["prev_context"] = []
+                    it["next_context"] = []
 
         return {"total": total, "offset": safe_offset, "limit": safe_limit, "items": items}
 
-    def patch_lines(self, updates: list[dict[str, Any]]) -> dict[str, Any]:
+    def patch_lines(
+        self,
+        updates: list[dict[str, Any]],
+        *,
+        allow_force_done: bool = False,
+    ) -> dict[str, Any]:
         """Validate and batch-update lines (enforcing validate_irodori_tags on tts_text)."""
+        from rpgv.extract.common import fnv1a_djb2_hash
         from rpgv.script.chunks import compute_dedup_key, validate_irodori_tags
 
         updated = 0
         errors: list[str] = []
         changed_speakers = False
 
+        # Batch-preload affected rows and speaker voice_revs (avoid N+1).
+        requested_ids: list[int] = []
+        for idx, item in enumerate(updates):
+            if not isinstance(item, dict):
+                continue
+            raw_lid = item.get("line_id")
+            if raw_lid is None or isinstance(raw_lid, bool):
+                continue
+            try:
+                requested_ids.append(int(raw_lid))
+            except (TypeError, ValueError):
+                continue
+
+        row_map: dict[int, sqlite3.Row] = {}
+        unique_ids = list(dict.fromkeys(requested_ids))
+        for off in range(0, len(unique_ids), 500):
+            chunk = unique_ids[off : off + 500]
+            ph = ",".join("?" for _ in chunk)
+            for r in self.conn.execute(f"SELECT * FROM lines WHERE line_id IN ({ph})", chunk).fetchall():
+                row_map[int(r["line_id"])] = r
+
+        speaker_voice_revs: dict[str, int] = {
+            str(r["speaker_id"]): int(r["voice_rev"] or 0)
+            for r in self.conn.execute("SELECT speaker_id, voice_rev FROM speakers").fetchall()
+        }
+
+        batch_sql_params: list[tuple[Any, ...]] = []
         with self.conn:
             for idx, item in enumerate(updates):
-                line_id = item.get("line_id")
-                if line_id is None:
-                    errors.append(f"item[{idx}]: missing line_id")
+                if not isinstance(item, dict):
+                    errors.append(f"item[{idx}]: must be an object")
                     continue
-                row = self.conn.execute("SELECT * FROM lines WHERE line_id = ?", (int(line_id),)).fetchone()
+                raw_lid = item.get("line_id")
+                if raw_lid is None or isinstance(raw_lid, bool):
+                    errors.append(f"item[{idx}]: missing or invalid line_id")
+                    continue
+                try:
+                    line_id = int(raw_lid)
+                except (TypeError, ValueError):
+                    errors.append(f"item[{idx}]: invalid line_id={raw_lid!r}")
+                    continue
+                row = row_map.get(line_id)
                 if row is None:
                     errors.append(f"item[{idx}]: unknown line_id={line_id}")
                     continue
 
-                speaker_id = str(item["speaker_id"]) if item.get("speaker_id") else (row["speaker_id"] or "narrator")
+                if item.get("speaker_id"):
+                    cand_spk = str(item["speaker_id"])
+                    if cand_spk not in speaker_voice_revs:
+                        errors.append(f"line_id={line_id}: unknown speaker_id={cand_spk!r}")
+                        continue
+                    speaker_id = cand_spk
+                else:
+                    speaker_id = row["speaker_id"] or "narrator"
+
                 if speaker_id != row["speaker_id"]:
                     changed_speakers = True
 
                 jp_text = row["jp_text"]
                 jp_source = row["jp_source"]
+                alt_text_hash = row["alt_text_hash"]
                 if "jp_text" in item and item["jp_text"] is not None:
                     jp_text = str(item["jp_text"]).strip()
+                    alt_text_hash = fnv1a_djb2_hash(jp_text) if jp_text else None
                     if jp_text and not jp_source:
                         jp_source = "ai_translated"
 
@@ -844,54 +1047,74 @@ class ProjectDB:
                         errors.append(f"line_id={line_id}: {'; '.join(tag_errs)}")
                         continue
 
+                voice_rev = speaker_voice_revs.get(speaker_id, 0)
                 dedup_key = (
-                    compute_dedup_key(speaker_id, tts_text, style_caption)
+                    compute_dedup_key(speaker_id, tts_text, style_caption, voice_rev=voice_rev)
                     if tts_text
-                    else row["dedup_key"]
+                    else None
                 )
+                dk_changed = dedup_key != row["dedup_key"]
 
-                new_status = row["status"]
-                if item.get("status"):
-                    new_status = str(item["status"])
+                old_status = row["status"]
+                new_status = old_status
+                req_status = item.get("status")
+                if req_status:
+                    req_status_s = str(req_status)
+                    if req_status_s == "done" and not allow_force_done and old_status != "done":
+                        errors.append(f"line_id={line_id}: forcing status='done' is not permitted")
+                        continue
+                    new_status = req_status_s
                 elif tts_text and new_status in ("pending", "failed"):
                     new_status = "prepared"
-                elif dedup_key != row["dedup_key"] and new_status == "done":
-                    # Text/style changed after previous synthesis -> mark ready for re-synth
-                    new_status = "prepared"
+                elif dk_changed and new_status == "done":
+                    # Text/style/speaker changed after previous synthesis -> mark ready for re-synth
+                    new_status = "prepared" if dedup_key is not None else "pending"
+                elif not tts_text and new_status == "prepared":
+                    new_status = "pending"
 
-                self.conn.execute(
+                clear_audio = 1 if (dk_changed and old_status == "done" and new_status != "done") else 0
+                batch_sql_params.append((
+                    speaker_id,
+                    jp_text,
+                    jp_source,
+                    alt_text_hash,
+                    style_caption,
+                    tts_text,
+                    dedup_key,
+                    new_status,
+                    clear_audio,
+                    clear_audio,
+                    clear_audio,
+                    1 if new_status == "prepared" else 0,
+                    line_id,
+                ))
+                updated += 1
+
+            if batch_sql_params:
+                self.conn.executemany(
                     """
                     UPDATE lines
                     SET speaker_id = ?,
                         jp_text = ?,
                         jp_source = ?,
+                        alt_text_hash = ?,
                         style_caption = ?,
                         tts_text = ?,
                         dedup_key = ?,
                         status = ?,
-                        error_msg = CASE WHEN ? = 'prepared' THEN NULL ELSE error_msg END,
+                        audio_relpath = CASE WHEN ? THEN NULL ELSE audio_relpath END,
+                        duration_ms = CASE WHEN ? THEN NULL ELSE duration_ms END,
+                        model_used = CASE WHEN ? THEN NULL ELSE model_used END,
+                        error_msg = CASE WHEN ? THEN NULL ELSE error_msg END,
                         updated_at = datetime('now')
                     WHERE line_id = ?
                     """,
-                    (
-                        speaker_id,
-                        jp_text,
-                        jp_source,
-                        style_caption,
-                        tts_text,
-                        dedup_key,
-                        new_status,
-                        new_status,
-                        int(line_id),
-                    ),
+                    batch_sql_params,
                 )
-                updated += 1
-
+            if changed_speakers:
+                self.refresh_speaker_counts(commit=False)
             if updated > 0:
                 self.bump_rev(commit=False)
-
-        if changed_speakers:
-            self.refresh_speaker_counts()
 
         return {"updated": updated, "errors": len(errors), "error_details": errors[:30]}
 
@@ -942,31 +1165,11 @@ class ProjectDB:
         cte_sql = ""
         join_r18 = ""
         if scene_filter in ("r18", "non_r18"):
-            cte_sql = """
-            WITH r18_events AS (
-                SELECT DISTINCT source_file, event_id
-                FROM lines
-                WHERE event_id IS NOT NULL
-                  AND source_file NOT LIKE 'Scripts.%'
-                  AND (
-                      LOWER(COALESCE(picture_name, '')) LIKE 'ev_%'
-                      OR LOWER(COALESCE(picture_name, '')) LIKE 'cg_%'
-                      OR LOWER(COALESCE(picture_name, '')) LIKE '%_h%'
-                      OR COALESCE(clean_text, '') LIKE '%♡%'
-                      OR COALESCE(clean_text, '') LIKE '%♥%'
-                      OR COALESCE(jp_text, '') LIKE '%♡%'
-                      OR COALESCE(jp_text, '') LIKE '%♥%'
-                  )
-            )
-            """
+            from rpgv.ai.r18 import r18_events_cte_sql, r18_predicate_sql
+
+            cte_sql = r18_events_cte_sql()
             join_r18 = "LEFT JOIN r18_events re ON re.source_file = l.source_file AND re.event_id = l.event_id"
-            is_r18_expr = (
-                "(re.event_id IS NOT NULL "
-                "OR COALESCE(l.clean_text, '') LIKE '%♡%' "
-                "OR COALESCE(l.clean_text, '') LIKE '%♥%' "
-                "OR COALESCE(l.jp_text, '') LIKE '%♡%' "
-                "OR COALESCE(l.jp_text, '') LIKE '%♥%')"
-            )
+            is_r18_expr = f"(re.event_id IS NOT NULL OR {r18_predicate_sql('l')})"
             if scene_filter == "r18":
                 clauses.append(is_r18_expr)
             else:
@@ -1018,6 +1221,21 @@ class ProjectDB:
         with self.conn:
             self.conn.execute("DELETE FROM synth_leases WHERE expires_at <= datetime('now')")
             for dk in keys:
+                # Skip dedup_keys where all lines are already done
+                all_done = self.conn.execute(
+                    """
+                    SELECT 1 FROM lines
+                    WHERE dedup_key = ? AND status = 'done'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM lines l2
+                          WHERE l2.dedup_key = ? AND l2.status IN ('prepared', 'failed')
+                      )
+                    LIMIT 1
+                    """,
+                    (dk, dk),
+                ).fetchone()
+                if all_done is not None:
+                    continue
                 row = self.conn.execute(
                     "SELECT worker_id FROM synth_leases WHERE dedup_key = ?",
                     (dk,),
@@ -1091,38 +1309,103 @@ class ProjectDB:
         audio_relpath: str,
         duration_ms: int,
         model_used: str,
+        *,
+        worker_id: str | None = None,
     ) -> int:
-        cur = self.conn.execute(
-            """
-            UPDATE lines
-            SET status = 'done',
-                audio_relpath = ?,
-                duration_ms = ?,
-                model_used = ?,
-                error_msg = NULL,
-                updated_at = datetime('now')
-            WHERE dedup_key = ?
-            """,
-            (audio_relpath, duration_ms, model_used, dedup_key),
-        )
-        self.conn.execute("DELETE FROM synth_leases WHERE dedup_key = ?", (dedup_key,))
-        self.conn.commit()
-        return cur.rowcount
+        with self.conn:
+            if worker_id is not None:
+                cur = self.conn.execute(
+                    """
+                    UPDATE lines
+                    SET status = 'done',
+                        audio_relpath = ?,
+                        duration_ms = ?,
+                        model_used = ?,
+                        error_msg = NULL,
+                        updated_at = datetime('now')
+                    WHERE dedup_key = ?
+                      AND status != 'done'
+                      AND EXISTS (
+                          SELECT 1 FROM synth_leases sl
+                          WHERE sl.dedup_key = lines.dedup_key
+                            AND sl.worker_id = ?
+                            AND sl.expires_at > datetime('now')
+                      )
+                    """,
+                    (audio_relpath, duration_ms, model_used, dedup_key, worker_id),
+                )
+                # Delete only this worker's lease so a late worker never wipes another owner's lease
+                self.conn.execute(
+                    "DELETE FROM synth_leases WHERE dedup_key = ? AND worker_id = ?",
+                    (dedup_key, worker_id),
+                )
+            else:
+                cur = self.conn.execute(
+                    """
+                    UPDATE lines
+                    SET status = 'done',
+                        audio_relpath = ?,
+                        duration_ms = ?,
+                        model_used = ?,
+                        error_msg = NULL,
+                        updated_at = datetime('now')
+                    WHERE dedup_key = ? AND status != 'done'
+                    """,
+                    (audio_relpath, duration_ms, model_used, dedup_key),
+                )
+                self.conn.execute("DELETE FROM synth_leases WHERE dedup_key = ?", (dedup_key,))
+            changed = int(cur.rowcount or 0)
+            if changed > 0:
+                self.bump_rev(commit=False)
+            return changed
 
-    def mark_dedup_failed(self, dedup_key: str, error_msg: str) -> int:
-        cur = self.conn.execute(
-            """
-            UPDATE lines
-            SET status = 'failed',
-                attempts = attempts + 1,
-                error_msg = ?,
-                updated_at = datetime('now')
-            WHERE dedup_key = ?
-            """,
-            (error_msg[:500], dedup_key),
-        )
-        self.conn.commit()
-        return cur.rowcount
+    def mark_dedup_failed(
+        self,
+        dedup_key: str,
+        error_msg: str,
+        *,
+        worker_id: str | None = None,
+    ) -> int:
+        with self.conn:
+            if worker_id is not None:
+                cur = self.conn.execute(
+                    """
+                    UPDATE lines
+                    SET status = 'failed',
+                        attempts = attempts + 1,
+                        error_msg = ?,
+                        updated_at = datetime('now')
+                    WHERE dedup_key = ?
+                      AND status != 'done'
+                      AND EXISTS (
+                          SELECT 1 FROM synth_leases sl
+                          WHERE sl.dedup_key = lines.dedup_key
+                            AND sl.worker_id = ?
+                            AND sl.expires_at > datetime('now')
+                      )
+                    """,
+                    (error_msg[:500], dedup_key, worker_id),
+                )
+                self.conn.execute(
+                    "DELETE FROM synth_leases WHERE dedup_key = ? AND worker_id = ?",
+                    (dedup_key, worker_id),
+                )
+            else:
+                cur = self.conn.execute(
+                    """
+                    UPDATE lines
+                    SET status = 'failed',
+                        attempts = attempts + 1,
+                        error_msg = ?,
+                        updated_at = datetime('now')
+                    WHERE dedup_key = ? AND status != 'done'
+                    """,
+                    (error_msg[:500], dedup_key),
+                )
+            changed = int(cur.rowcount or 0)
+            if changed > 0:
+                self.bump_rev(commit=False)
+            return changed
 
     def get_done_lines_for_manifest(self) -> list[dict[str, Any]]:
         sql = """
@@ -1134,83 +1417,76 @@ class ProjectDB:
         return [dict(r) for r in self.conn.execute(sql).fetchall()]
 
     def get_status_summary(self) -> dict[str, Any]:
-        by_status = {
-            row["status"]: row["cnt"]
-            for row in self.conn.execute("SELECT status, COUNT(*) AS cnt FROM lines GROUP BY status")
-        }
-        by_jp_source = {
-            (row["jp_source"] or "none"): row["cnt"]
-            for row in self.conn.execute(
-                "SELECT jp_source, COUNT(*) AS cnt FROM lines WHERE status != 'skipped' GROUP BY jp_source"
-            )
-        }
-        total_lines = sum(by_status.values())
-        unique_prepared = self.conn.execute(
-            """
-            SELECT COUNT(DISTINCT l.dedup_key) FROM lines l
-            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
-            WHERE l.status IN ('prepared', 'failed') AND l.dedup_key IS NOT NULL
-              AND (s.enabled IS NULL OR s.enabled = 1)
-            """
-        ).fetchone()[0]
-        unique_done = self.conn.execute(
-            "SELECT COUNT(DISTINCT dedup_key) FROM lines WHERE status = 'done' AND dedup_key IS NOT NULL"
-        ).fetchone()[0]
-        speaker_count = self.conn.execute("SELECT COUNT(*) FROM speakers").fetchone()[0]
-        enabled_speakers = self.conn.execute("SELECT COUNT(*) FROM speakers WHERE enabled = 1").fetchone()[0]
-        analyzed_speakers = self.conn.execute(
-            "SELECT COUNT(*) FROM speakers WHERE analysis_status = 'done'"
-        ).fetchone()[0]
-        locked_speakers = self.conn.execute(
-            "SELECT COUNT(*) FROM speakers WHERE enabled = 1 AND ref_audio_path IS NOT NULL AND ref_audio_path != ''"
-        ).fetchone()[0]
-        enabled_missing_jp = self.conn.execute(
-            """
-            SELECT COUNT(*) FROM lines l
-            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
-            WHERE l.status != 'skipped' AND (s.enabled IS NULL OR s.enabled = 1)
-              AND (l.jp_text IS NULL OR l.jp_text = '')
-            """
-        ).fetchone()[0]
-        enabled_pending_jp = self.conn.execute(
-            """
-            SELECT COUNT(*) FROM lines l
-            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
-            WHERE l.status = 'pending' AND (s.enabled IS NULL OR s.enabled = 1)
-              AND l.jp_text IS NOT NULL AND l.jp_text != ''
-            """
-        ).fetchone()[0]
-        enabled_styled = self.conn.execute(
-            """
-            SELECT COUNT(*) FROM lines l
-            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
-            WHERE l.status != 'skipped' AND (s.enabled IS NULL OR s.enabled = 1)
-              AND l.style_caption != ''
-            """
-        ).fetchone()[0]
-        enabled_total_lines = self.conn.execute(
-            """
-            SELECT COUNT(*) FROM lines l
-            LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
-            WHERE l.status != 'skipped' AND (s.enabled IS NULL OR s.enabled = 1)
-            """
-        ).fetchone()[0]
-        return {
-            "total_lines": total_lines,
-            "by_status": by_status,
-            "by_jp_source": by_jp_source,
-            "unique_pending_synth": unique_prepared,
-            "unique_done": unique_done,
-            "speaker_count": speaker_count,
-            "enabled_speakers": enabled_speakers,
-            "analyzed_speakers": analyzed_speakers,
-            "locked_speakers": locked_speakers,
-            "enabled_total_lines": enabled_total_lines,
-            "enabled_missing_jp": enabled_missing_jp,
-            "enabled_pending_jp": enabled_pending_jp,
-            "enabled_styled": enabled_styled,
-            "data_rev": self.get_data_rev(),
-        }
+        started_tx = not self.conn.in_transaction
+        if started_tx:
+            self.conn.execute("BEGIN")
+        try:
+            by_status = {
+                row["status"]: row["cnt"]
+                for row in self.conn.execute("SELECT status, COUNT(*) AS cnt FROM lines GROUP BY status")
+            }
+            by_jp_source = {
+                (row["jp_source"] or "none"): row["cnt"]
+                for row in self.conn.execute(
+                    "SELECT jp_source, COUNT(*) AS cnt FROM lines WHERE status != 'skipped' GROUP BY jp_source"
+                )
+            }
+            total_lines = sum(by_status.values())
+            unique_prepared = self.conn.execute(
+                """
+                SELECT COUNT(DISTINCT l.dedup_key) FROM lines l
+                LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+                WHERE l.status IN ('prepared', 'failed') AND l.dedup_key IS NOT NULL
+                  AND (s.enabled IS NULL OR s.enabled = 1)
+                """
+            ).fetchone()[0]
+            unique_done = self.conn.execute(
+                "SELECT COUNT(DISTINCT dedup_key) FROM lines WHERE status = 'done' AND dedup_key IS NOT NULL"
+            ).fetchone()[0]
+            speaker_count = self.conn.execute("SELECT COUNT(*) FROM speakers").fetchone()[0]
+            enabled_speakers = self.conn.execute("SELECT COUNT(*) FROM speakers WHERE enabled = 1").fetchone()[0]
+            analyzed_speakers = self.conn.execute(
+                "SELECT COUNT(*) FROM speakers WHERE analysis_status = 'done'"
+            ).fetchone()[0]
+            locked_speakers = self.conn.execute(
+                "SELECT COUNT(*) FROM speakers WHERE enabled = 1 AND ref_audio_path IS NOT NULL AND ref_audio_path != ''"
+            ).fetchone()[0]
+            line_agg = self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS enabled_total_lines,
+                    SUM(CASE WHEN l.jp_text IS NULL OR l.jp_text = '' THEN 1 ELSE 0 END) AS enabled_missing_jp,
+                    SUM(CASE WHEN l.status = 'pending' AND l.jp_text IS NOT NULL AND l.jp_text != '' THEN 1 ELSE 0 END) AS enabled_pending_jp,
+                    SUM(CASE WHEN l.style_caption != '' THEN 1 ELSE 0 END) AS enabled_styled
+                FROM lines l
+                LEFT JOIN speakers s ON s.speaker_id = l.speaker_id
+                WHERE l.status != 'skipped' AND (s.enabled IS NULL OR s.enabled = 1)
+                """
+            ).fetchone()
+            rev_row = self.conn.execute("SELECT value FROM meta WHERE key = 'data_rev'").fetchone()
+            try:
+                data_rev = int(rev_row["value"]) if rev_row else 0
+            except (TypeError, ValueError):
+                data_rev = 0
+            return {
+                "total_lines": total_lines,
+                "by_status": by_status,
+                "by_jp_source": by_jp_source,
+                "unique_pending_synth": unique_prepared,
+                "unique_done": unique_done,
+                "speaker_count": speaker_count,
+                "enabled_speakers": enabled_speakers,
+                "analyzed_speakers": analyzed_speakers,
+                "locked_speakers": locked_speakers,
+                "enabled_total_lines": int(line_agg["enabled_total_lines"] or 0),
+                "enabled_missing_jp": int(line_agg["enabled_missing_jp"] or 0),
+                "enabled_pending_jp": int(line_agg["enabled_pending_jp"] or 0),
+                "enabled_styled": int(line_agg["enabled_styled"] or 0),
+                "data_rev": data_rev,
+            }
+        finally:
+            if started_tx and self.conn.in_transaction:
+                self.conn.rollback()
 
     def start_run(self, phase: str, model_name: str, gpu_type: str) -> int:
         cur = self.conn.execute(

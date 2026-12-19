@@ -25,6 +25,7 @@ import argparse
 import json
 import re
 import sys
+import warnings
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ if str(ROOT) not in sys.path:
 
 from rpgv.ai.scene_director import VALID_MOOD_TAGS
 from scripts.distill_scene_director import _has_cn_leak
+from scripts.prepare_sft_dataset import is_v2_bundle_name
 
 _WARM_TAGS = frozenset({"affectionate", "playful", "gentle", "comedic"})
 _HARSH_TAGS = frozenset({"angry", "serious"})
@@ -135,21 +137,84 @@ def _alias_ok(windows: list[dict[str, Any]]) -> bool:
     return True
 
 
+def is_bundle_compatible_with_split(train_bundle: str | None, eval_split: str | None) -> bool:
+    """Return False when a non-v2 adapter is evaluated against `eval_v2*` (train/eval leakage)."""
+    split_s = (eval_split or "").strip().lower()
+    if "eval_v2" not in split_s:
+        return True
+    if not train_bundle:
+        return False
+    return is_v2_bundle_name(train_bundle)
+
+
+def _record_is_strict_ok(p_rec: dict[str, Any] | None) -> bool:
+    if not p_rec or not p_rec.get("ok") or not p_rec.get("windows"):
+        return False
+    if p_rec.get("parse_ok_strict") is False:
+        return False
+    for w in p_rec["windows"]:
+        if w.get("parse_ok_strict") is False or w.get("salvaged") is True:
+            return False
+    return True
+
+
 def evaluate_predictions(
     manifest_path: Path,
     gold_jsonl: Path,
     pred_jsonl: Path,
+    *,
+    strict_coverage: bool = False,
+    eval_split: str | None = None,
+    adapter_train_bundle: str | None = None,
+    allow_bundle_mismatch: bool = False,
 ) -> dict[str, Any]:
+    split_label = (eval_split or "").strip()
+    if not split_label and "eval_v2" in manifest_path.name.lower():
+        split_label = "eval_v2_r18"
+
+    contaminated_eval = False
+    if split_label and "eval_v2" in split_label.lower() and adapter_train_bundle is not None:
+        if not is_bundle_compatible_with_split(adapter_train_bundle, split_label):
+            msg = (
+                f"Train/eval bundle mismatch: adapter trained on '{adapter_train_bundle}' "
+                f"cannot be cleanly evaluated on '{split_label}' (potential leakage)."
+            )
+            if not allow_bundle_mismatch:
+                raise ValueError(msg)
+            warnings.warn(msg, UserWarning, stacklevel=2)
+            print(f"[eval-warn] {msg}", file=sys.stderr, flush=True)
+            contaminated_eval = True
+    elif split_label and "eval_v2" in split_label.lower() and adapter_train_bundle is None:
+        warn_msg = (
+            f"Evaluating on '{split_label}' without --adapter-train-bundle metadata; "
+            "cannot verify zero train/eval_v2 leakage."
+        )
+        warnings.warn(warn_msg, UserWarning, stacklevel=2)
+        print(f"[eval-warn] {warn_msg}", file=sys.stderr, flush=True)
+
     manifest = {s["scene_uid"]: s for s in json.loads(manifest_path.read_text(encoding="utf-8"))}
     gold_map = _load_records(gold_jsonl)
     pred_map = _load_records(pred_jsonl)
 
+    eval_scenes_expected = len(manifest)
     common_uids = [uid for uid in manifest.keys() if uid in gold_map and gold_map[uid].get("ok")]
-    total = len(common_uids)
+    eval_scenes_scored = len(common_uids)
+    eval_scenes_skipped = eval_scenes_expected - eval_scenes_scored
+    total = eval_scenes_scored
     if total == 0:
         raise ValueError("No valid gold scenes found to evaluate against.")
+    if eval_scenes_skipped > 0:
+        skip_msg = (
+            f"Held-out eval coverage incomplete: expected={eval_scenes_expected} "
+            f"scored={eval_scenes_scored} skipped={eval_scenes_skipped} ({manifest_path.name})"
+        )
+        if strict_coverage:
+            raise ValueError(skip_msg)
+        warnings.warn(skip_msg, UserWarning, stacklevel=2)
+        print(f"[eval-warn] {skip_msg}", file=sys.stderr, flush=True)
 
     valid_cnt = 0
+    salvaged_scene_cnt = 0
     cn_clean_cnt = 0
     alias_ok_cnt = 0
     coverages: list[float] = []
@@ -184,8 +249,12 @@ def evaluate_predictions(
         else:
             sfw_total += 1
 
-        if not p_rec or not p_rec.get("ok") or not p_rec.get("windows"):
+        if p_rec and (p_rec.get("salvaged_any") or any(w.get("salvaged") for w in (p_rec.get("windows") or []))):
+            salvaged_scene_cnt += 1
+
+        if not _record_is_strict_ok(p_rec):
             continue
+        assert p_rec is not None
         valid_cnt += 1
         if is_r18:
             r18_valid += 1
@@ -256,9 +325,14 @@ def evaluate_predictions(
     bnd_r = bnd_tp / max(1, bnd_tp + bnd_fn)
     bnd_f1 = (2 * bnd_p * bnd_r / (bnd_p + bnd_r)) if (bnd_p + bnd_r) > 0 else 0.0
 
-    return {
+    res: dict[str, Any] = {
         "eval_scenes": total,
+        "eval_scenes_expected": eval_scenes_expected,
+        "eval_scenes_scored": eval_scenes_scored,
+        "eval_scenes_skipped": eval_scenes_skipped,
         "valid_scenes": valid_cnt,
+        "salvaged_scenes": salvaged_scene_cnt,
+        "parse_ok_strict_rate": round(valid_cnt / max(1, total), 4),
         "json_valid_rate": round(valid_cnt / max(1, total), 4),
         "zero_cn_leak_rate": round(cn_clean_cnt / max(1, valid_cnt), 4),
         "alias_compliance_rate": round(alias_ok_cnt / max(1, valid_cnt), 4),
@@ -279,6 +353,12 @@ def evaluate_predictions(
             "mood_accuracy": round(acc_r18, 4),
         },
     }
+    if split_label:
+        res["eval_split"] = split_label
+    if adapter_train_bundle is not None:
+        res["adapter_train_bundle"] = adapter_train_bundle
+        res["contaminated_eval"] = contaminated_eval
+    return res
 
 
 def main() -> None:
@@ -287,8 +367,20 @@ def main() -> None:
     ap.add_argument("--gold", type=Path, required=True)
     ap.add_argument("--pred", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--strict-coverage", action="store_true", help="Fail if any manifest gold scene is skipped")
+    ap.add_argument("--eval-split", type=str, default=None, help="Eval split name (e.g. eval_v1, eval_v2_r18)")
+    ap.add_argument("--adapter-train-bundle", type=str, default=None, help="Adapter's training bundle version for leakage guard")
+    ap.add_argument("--allow-bundle-mismatch", action="store_true", help="Warn instead of failing on train/eval bundle mismatch")
     args = ap.parse_args()
-    res = evaluate_predictions(args.manifest, args.gold, args.pred)
+    res = evaluate_predictions(
+        args.manifest,
+        args.gold,
+        args.pred,
+        strict_coverage=args.strict_coverage,
+        eval_split=args.eval_split,
+        adapter_train_bundle=args.adapter_train_bundle,
+        allow_bundle_mismatch=args.allow_bundle_mismatch,
+    )
     txt = json.dumps(res, indent=2, ensure_ascii=False)
     print(txt)
     if args.out:

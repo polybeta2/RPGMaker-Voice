@@ -96,6 +96,7 @@ def process_wav_to_ogg(
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".ogg", dir=str(out_ogg.parent))
     os.close(fd)
     tmp_ogg = Path(tmp_name)
+    tmp_m4a: Path | None = None
 
     af = (
         "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-50dB,"
@@ -156,37 +157,38 @@ def process_wav_to_ogg(
                 check=True,
             )
         dur_ms, max_db = probe_audio_stats(tmp_ogg)
-        tmp_ogg.replace(out_ogg)
 
+        out_m4a = out_ogg.with_suffix(".m4a")
         if also_m4a:
-            out_m4a = out_ogg.with_suffix(".m4a")
             fd2, tmp2 = tempfile.mkstemp(prefix=".tmp_", suffix=".m4a", dir=str(out_ogg.parent))
             os.close(fd2)
             tmp_m4a = Path(tmp2)
-            try:
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-i",
-                        str(out_ogg),
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "128k",
-                        str(tmp_m4a),
-                    ],
-                    check=True,
-                )
-                tmp_m4a.replace(out_m4a)
-            finally:
-                if tmp_m4a.exists():
-                    tmp_m4a.unlink(missing_ok=True)
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(tmp_ogg),
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    str(tmp_m4a),
+                ],
+                check=True,
+            )
+            tmp_m4a.replace(out_m4a)
+            tmp_m4a = None
+
+        # Replace OGG last so M4A and OGG are never left mixed on encode failure
+        tmp_ogg.replace(out_ogg)
         return dur_ms, max_db
     finally:
+        if tmp_m4a is not None and tmp_m4a.exists():
+            tmp_m4a.unlink(missing_ok=True)
         if tmp_ogg.exists():
             tmp_ogg.unlink(missing_ok=True)
 
@@ -205,6 +207,7 @@ def generate_mock_ogg(
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".ogg", dir=str(out_ogg.parent))
     os.close(fd)
     tmp_ogg = Path(tmp_name)
+    tmp_m4a: Path | None = None
     try:
         subprocess.run(
             [
@@ -233,9 +236,11 @@ def generate_mock_ogg(
             check=True,
         )
         dur_ms, _ = probe_audio_stats(tmp_ogg)
-        tmp_ogg.replace(out_ogg)
         if also_m4a:
             out_m4a = out_ogg.with_suffix(".m4a")
+            fd2, tmp2 = tempfile.mkstemp(prefix=".tmp_", suffix=".m4a", dir=str(out_ogg.parent))
+            os.close(fd2)
+            tmp_m4a = Path(tmp2)
             subprocess.run(
                 [
                     ffmpeg,
@@ -244,16 +249,21 @@ def generate_mock_ogg(
                     "-loglevel",
                     "error",
                     "-i",
-                    str(out_ogg),
+                    str(tmp_ogg),
                     "-c:a",
                     "aac",
                     "-b:a",
                     "96k",
-                    str(out_m4a),
+                    str(tmp_m4a),
                 ],
                 check=True,
             )
+            tmp_m4a.replace(out_m4a)
+            tmp_m4a = None
+        tmp_ogg.replace(out_ogg)
         return dur_ms
     finally:
+        if tmp_m4a is not None and tmp_m4a.exists():
+            tmp_m4a.unlink(missing_ok=True)
         if tmp_ogg.exists():
             tmp_ogg.unlink(missing_ok=True)
