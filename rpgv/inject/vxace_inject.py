@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import re
 import shutil
 import zlib
@@ -14,6 +13,7 @@ from rubymarshal.classes import RubyString, Symbol
 from rpgv.config import WorkspaceConfig
 from rpgv.db import ProjectDB
 from rpgv.extract.marshal_safe import BinarySafeReader, BinarySafeWriter, marshal_dumps, marshal_loads
+from rpgv.inject.audio_sync import sync_done_audio
 from rpgv.inject.manifest import build_manifest, write_manifest
 
 SCRIPT_NAME = "RPGVoicePlayer"
@@ -82,46 +82,15 @@ def _copy_done_audio(
     workspace_dir: Path,
     target_voice_dir: Path,
     *,
-    max_workers: int = 12,
+    max_workers: int = 2,
 ) -> int:
-    audio_src = workspace_dir / "audio"
-    done_rows = db.get_done_lines_for_manifest()
-    unique_rels = sorted({r["audio_relpath"] for r in done_rows if r.get("audio_relpath")})
-    if not unique_rels:
-        return 0
-
-    # Pre-create all unique target subdirectories once to avoid per-file mkdir contention
-    parent_dirs = {(target_voice_dir / rel).parent for rel in unique_rels}
-    for d in parent_dirs:
-        d.mkdir(parents=True, exist_ok=True)
-
-    def _copy_one(rel: str) -> int:
-        src = audio_src / rel
-        if not src.exists():
-            return 0
-        dst = target_voice_dir / rel
-        if dst.exists():
-            try:
-                if dst.stat().st_size == src.stat().st_size:
-                    return 1
-            except OSError:
-                pass
-        shutil.copy2(src, dst)
-        return 1
-
-    copied = 0
-    total = len(unique_rels)
-    if max_workers <= 1 or total < 64:
-        for rel in unique_rels:
-            copied += _copy_one(rel)
-        return copied
-
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        for i, res in enumerate(pool.map(_copy_one, unique_rels, chunksize=64), 1):
-            copied += res
-            if i % 25000 == 0 or i == total:
-                print(f"  [inject] synced {i}/{total} audio files ({i * 100.0 / total:.1f}%)...", flush=True)
-    return copied
+    return sync_done_audio(
+        db,
+        workspace_dir,
+        target_voice_dir,
+        max_workers=max_workers,
+        include_m4a_siblings=False,
+    )
 
 
 def inject_vxace(

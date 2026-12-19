@@ -1,4 +1,6 @@
 import type {
+  AutoDLProbeResponse,
+  AutoDLStatusResponse,
   CloudStatus,
   DialogueLine,
   DirEntry,
@@ -235,6 +237,40 @@ export const api = {
   kaggleDirectorCleanup: (slug: string) =>
     req<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(slug)}/kaggle/direct/cleanup`, {
       method: "POST",
+    }),
+  getAutoDLStatus: (slug?: string) =>
+    req<AutoDLStatusResponse>(slug ? `/api/autodl/status?slug=${encodeURIComponent(slug)}` : "/api/autodl/status"),
+  probeAutoDL: (payload: { ssh_command?: string; host?: string; port?: number; user?: string; password: string }) =>
+    req<AutoDLProbeResponse>("/api/autodl/probe", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  runAutoDLSynth: (
+    slug: string,
+    payload: {
+      ssh_command?: string;
+      host?: string;
+      port?: number;
+      user?: string;
+      password: string;
+      shard_size?: number;
+      order?: "asc" | "desc";
+      checkpoint_lines?: number;
+      audio_quality?: "balanced" | "high";
+      resume?: boolean;
+    }
+  ) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/autodl/synth`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  stopAutoDL: (
+    slug: string,
+    payload?: { ssh_command?: string; host?: string; port?: number; user?: string; password?: string }
+  ) =>
+    req<Record<string, unknown>>(`/api/workspaces/${encodeURIComponent(slug)}/autodl/stop`, {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
     }),
   prepareScript: (
     slug: string,

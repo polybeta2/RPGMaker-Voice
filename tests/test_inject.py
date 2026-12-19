@@ -242,3 +242,66 @@ def test_vxace_protagonist_speakers_manifest_and_prefs_cleanup(tmp_path: Path):
     uninstall_vxace(cfg)
     assert not prefs.exists()
     db.close()
+
+
+def test_sync_done_audio_incremental_and_robocopy_guard(tmp_path: Path, monkeypatch):
+    import rpgv.inject.audio_sync as audio_sync
+
+    ws = tmp_path / "ws"
+    db = _make_done_db(ws)
+    # Add a second done line whose audio only lives in target (simulating incremental re-synth)
+    db.insert_lines([
+        {
+            "loc_key": "map:001:ev:1:pg:0:idx:1",
+            "source_file": "Map001.json",
+            "map_id": 1, "event_id": 1, "page_index": 0, "cmd_index": 1,
+            "face_name": "Actor1", "face_index": 0, "raw_speaker": "アリス",
+            "raw_text": "ありがとう", "clean_text": "ありがとう",
+            "text_hash": fnv1a_djb2_hash("ありがとう"),
+            "alt_text_hash": "",
+            "speaker_id": "alice", "jp_text": "ありがとう", "jp_source": "native",
+            "style_caption": "", "tts_text": "ありがとう",
+            "dedup_key": "11223344aabbccdd", "status": "done",
+            "audio_relpath": "alice/11223344aabbccdd.ogg", "duration_ms": 600, "model_used": "old",
+        }
+    ])
+
+    target = tmp_path / "game_voice"
+    old_dst = target / "alice" / "11223344aabbccdd.ogg"
+    old_dst.parent.mkdir(parents=True, exist_ok=True)
+    old_dst.write_bytes(b"OggS_preexisting_old_voice")
+
+    # Add optional .m4a sibling for the locally present file
+    (ws / "audio" / "alice" / "aabbccdd11223344.m4a").write_bytes(b"M4Afake")
+
+    # 1. Incremental sync preserves preexisting target file and copies new .ogg + .m4a sibling
+    synced = audio_sync.sync_done_audio(db, ws, target, include_m4a_siblings=True, robocopy_threshold=100)
+    assert synced == 1
+    assert (target / "alice" / "aabbccdd11223344.ogg").read_bytes() == b"OggSfakeaudio"
+    assert (target / "alice" / "aabbccdd11223344.m4a").read_bytes() == b"M4Afake"
+    assert old_dst.read_bytes() == b"OggS_preexisting_old_voice"
+
+    # 2. Robocopy fast-path triggers ONLY when exact-set matches (no extra untracked files in audio_src)
+    calls: list[tuple[Path, Path, int]] = []
+
+    def _fake_robocopy(src: Path, dst: Path, expected: int, *, threads: int = 16) -> bool:
+        calls.append((src, dst, expected))
+        return True
+
+    monkeypatch.setattr(audio_sync.os, "name", "nt")
+    monkeypatch.setattr(audio_sync, "_try_robocopy_fast_path", _fake_robocopy)
+
+    # Extra untracked file blocks robocopy so unwanted files never leak into game dir
+    extra = ws / "audio" / "alice" / "untracked_draft.ogg"
+    extra.write_bytes(b"draft")
+    audio_sync.sync_done_audio(db, ws, target, include_m4a_siblings=True, robocopy_threshold=1)
+    assert calls == []
+    assert not (target / "alice" / "untracked_draft.ogg").exists()
+
+    # Removing extra file restores exact-set guarantee and triggers robocopy fast-path
+    extra.unlink()
+    res_rc = audio_sync.sync_done_audio(db, ws, target, include_m4a_siblings=True, robocopy_threshold=1)
+    assert res_rc == 1
+    assert len(calls) == 1
+    assert calls[0][2] == 2  # .ogg + .m4a
+    db.close()

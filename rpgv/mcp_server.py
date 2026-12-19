@@ -19,6 +19,11 @@ from rpgv.ai.dossier import (
 from rpgv.ai.provider import LLMClient, load_llm_config
 from rpgv.ai.scripter import script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets
+from rpgv.cloud.autodl_ctl import (
+    detect_ssh_backend,
+    get_autodl_job_status,
+    stop_autodl_worker,
+)
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
 from rpgv.cloud.kaggle_ctl import (
     cleanup_kaggle_director,
@@ -66,7 +71,9 @@ _MCP_INSTRUCTIONS = (
     "visual Web Studio (`rpgv ui` at http://127.0.0.1:8765), which stays live-synced with all MCP edits "
     "for portrait inspection, character curation, and audio auditioning. "
     "Follow all hard invariants: zero R18 data on Google Drive, never mutate original game maps/events, "
-    "validate all Irodori-TTS v5 tags, and always stop Colab GPU billing after casting/synthesis."
+    "validate all Irodori-TTS v5 tags, NEVER echo/store SSH passwords or API keys, and ALWAYS act as a "
+    "billing watchdog — stop Colab GPU billing immediately when done and alert the user to click 关机 in "
+    "AutoDL's web console the instant rented SSH GPU synthesis finishes."
 )
 
 mcp = FastMCP("rpgmaker-voice", instructions=_MCP_INSTRUCTIONS)
@@ -511,11 +518,12 @@ def cloud_control(
     order: str = "desc",
     cleanup_remote: bool = False,
 ) -> str:
-    """Manage Google Colab GPU sessions and free Kaggle Dual-T4 (T4x2) batch workers.
+    """Manage Google Colab GPU sessions, free Kaggle Dual-T4 (T4x2), and AutoDL/SSH GPU batch workers.
 
     Colab actions: `status` | `start` | `stop` (ALWAYS stop Colab GPU billing immediately when done).
     Kaggle T4x2 TTS actions: `kaggle_detect` | `kaggle_status` | `kaggle_submit` | `kaggle_pull` | `kaggle_cleanup`.
     Kaggle T4x2 Scene Director actions: `kaggle_direct_status` | `kaggle_direct_submit` | `kaggle_direct_pull` | `kaggle_direct_cleanup`.
+    AutoDL / SSH GPU actions: `autodl_detect` | `autodl_status` | `autodl_stop` (use `rpgv autodl synth` CLI or Web UI for live streaming synthesis).
     """
     act = action.strip().lower()
     if act == "status":
@@ -578,11 +586,25 @@ def cloud_control(
             return _dump({"ok": True, **res})
         finally:
             db.close()
+    if act == "autodl_detect":
+        return _dump({"ok": True, "ssh": detect_ssh_backend()})
+    if act in ("autodl_status", "autodl_stop"):
+        if not slug.strip():
+            return _dump({"error": f"slug is required for {act}"})
+        ws, _, db = _open(slug.strip())
+        try:
+            if act == "autodl_status":
+                return _dump({"ok": True, "ssh": detect_ssh_backend(), "job": get_autodl_job_status(ws, db=db)})
+            res = stop_autodl_worker(ws, db=db, release_leases=True)
+            return _dump({"ok": True, **res})
+        finally:
+            db.close()
     return _dump({
         "error": (
             f"Unknown action '{action}'. Expected status|start|stop|kaggle_detect|"
             "kaggle_status|kaggle_submit|kaggle_pull|kaggle_cleanup|"
-            "kaggle_direct_status|kaggle_direct_submit|kaggle_direct_pull|kaggle_direct_cleanup."
+            "kaggle_direct_status|kaggle_direct_submit|kaggle_direct_pull|kaggle_direct_cleanup|"
+            "autodl_detect|autodl_status|autodl_stop."
         )
     })
 

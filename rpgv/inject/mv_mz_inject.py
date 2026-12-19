@@ -10,6 +10,7 @@ from typing import Any
 
 from rpgv.config import WorkspaceConfig
 from rpgv.db import ProjectDB
+from rpgv.inject.audio_sync import sync_done_audio
 from rpgv.inject.manifest import build_manifest, write_manifest
 
 PLUGIN_NAME = "RPGVoicePlayer"
@@ -28,23 +29,13 @@ def _resolve_mv_mz_base(cfg: WorkspaceConfig) -> Path:
 
 
 def _copy_done_audio(db: ProjectDB, workspace_dir: Path, target_voice_dir: Path) -> int:
-    audio_src = workspace_dir / "audio"
-    done_rows = db.get_done_lines_for_manifest()
-    unique_rels = sorted({r["audio_relpath"] for r in done_rows if r.get("audio_relpath")})
-    copied = 0
-    for rel in unique_rels:
-        src = audio_src / rel
-        if not src.exists():
-            continue
-        dst = target_voice_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        copied += 1
-        # Also copy optional .m4a sibling if present
-        m4a_src = src.with_suffix(".m4a")
-        if m4a_src.exists():
-            shutil.copy2(m4a_src, dst.with_suffix(".m4a"))
-    return copied
+    return sync_done_audio(
+        db,
+        workspace_dir,
+        target_voice_dir,
+        max_workers=2,
+        include_m4a_siblings=True,
+    )
 
 
 def inject_mv_mz(

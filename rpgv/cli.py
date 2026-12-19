@@ -21,6 +21,14 @@ from rpgv.ai.scene_director import (
 )
 from rpgv.ai.scripter import audit_annotated_lines, script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets
+from rpgv.cloud.autodl_ctl import (
+    DEFAULT_REMOTE_BASE,
+    detect_ssh_backend,
+    get_autodl_job_status,
+    probe_autodl_host,
+    run_autodl_synthesis,
+    stop_autodl_worker,
+)
 from rpgv.cloud.colab_ctl import (
     cache_models_on_cpu,
     get_gpu_profile,
@@ -2052,6 +2060,144 @@ def cmd_prepare_import_director(slug: str, results_path: Path, fuse: bool, overw
             overwrite_lines=overwrite_lines,
             onnx_model_dir=onnx_dir if onnx_dir.exists() else None,
             model_path=r18_model if r18_model.exists() else None,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@main.group("autodl")
+def grp_autodl() -> None:
+    """Stream-synthesize on AutoDL or any rented/LAN SSH Linux NVIDIA GPU (RTX 4090/5090/3090/A100)."""
+
+
+@grp_autodl.command("probe")
+@click.option("--ssh", "ssh_cmd", default="", help="Paste AutoDL SSH command (e.g. 'ssh -p 12345 root@connect.xxx.seetacloud.com').")
+@click.option("--host", default="", help="SSH host (if not using --ssh).")
+@click.option("--port", default=22, show_default=True, type=int, help="SSH port.")
+@click.option("--user", default="root", show_default=True)
+@click.option("--password", default="", help="SSH password (or set AUTODL_SSH_PASSWORD env var).")
+@click.option("--remote-base", default=DEFAULT_REMOTE_BASE, show_default=True)
+def cmd_autodl_probe(ssh_cmd: str, host: str, port: int, user: str, password: str, remote_base: str) -> None:
+    """Test SSH connection, inspect remote GPU/VRAM/cache, and show tuned multi-instance profile."""
+    try:
+        info = probe_autodl_host(
+            ssh_command=ssh_cmd,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            remote_base=remote_base,
+        )
+        click.echo(json.dumps(info, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@grp_autodl.command("status")
+@click.argument("slug")
+def cmd_autodl_status(slug: str) -> None:
+    """Show AutoDL SSH backend availability, last shard progress, and active SQLite leases."""
+    ws, _, db = _load_ws(slug)
+    try:
+        payload = {
+            "ssh_backend": detect_ssh_backend(),
+            "job": get_autodl_job_status(ws, db=db),
+        }
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@grp_autodl.command("synth")
+@click.argument("slug")
+@click.option("--ssh", "ssh_cmd", default="", help="Paste AutoDL SSH command (e.g. 'ssh -p 12345 root@connect.xxx.seetacloud.com').")
+@click.option("--host", default="", help="SSH host (if not using --ssh).")
+@click.option("--port", default=22, show_default=True, type=int)
+@click.option("--user", default="root", show_default=True)
+@click.option("--password", default="", help="SSH password (or set AUTODL_SSH_PASSWORD env var).")
+@click.option("--shard-size", default=0, show_default=True, type=int, help="Lines to claim (0 = 100% of remaining unleased lines).")
+@click.option("--order", type=click.Choice(["asc", "desc"]), default="asc", show_default=True)
+@click.option("--checkpoint-lines", default=2000, show_default=True, type=int, help="Lines per streamed .tar checkpoint.")
+@click.option("--audio-quality", type=click.Choice(["balanced", "high"]), default="balanced", show_default=True)
+@click.option("--tier", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--speaker", default="", help="Optional speaker_id filter.")
+@click.option("--worker-id", default="", help="Optional SQLite lease worker_id override.")
+@click.option("--remote-base", default=DEFAULT_REMOTE_BASE, show_default=True)
+@click.option("--resume", is_flag=True, help="Re-attach to an already-running remote AutoDL worker without re-uploading.")
+@click.option("--require-locked-voice/--allow-unlocked", default=True, show_default=True)
+def cmd_autodl_synth(
+    slug: str,
+    ssh_cmd: str,
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    shard_size: int,
+    order: str,
+    checkpoint_lines: int,
+    audio_quality: str,
+    tier: str,
+    scene_filter: str,
+    speaker: str,
+    worker_id: str,
+    remote_base: str,
+    resume: bool,
+    require_locked_voice: bool,
+) -> None:
+    """High-speed streaming synthesis on AutoDL / SSH GPU (4-stream Opus voice sync + live 2,000-line checkpoint pull)."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = run_autodl_synthesis(
+            db,
+            ws,
+            ssh_command=ssh_cmd,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            shard_size=shard_size,
+            order=order,  # type: ignore[arg-type]
+            checkpoint_lines=checkpoint_lines,
+            audio_quality=audio_quality,  # type: ignore[arg-type]
+            tier_filter=tier,
+            scene_filter=scene_filter,
+            speaker_filter=speaker or None,
+            require_locked_voice=require_locked_voice,
+            worker_id=worker_id,
+            remote_base=remote_base,
+            resume=resume,
+            log_fn=click.echo,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        db.close()
+
+
+@grp_autodl.command("stop")
+@click.argument("slug")
+@click.option("--ssh", "ssh_cmd", default="", help="Optional AutoDL SSH command (defaults to last host/port in state).")
+@click.option("--host", default="")
+@click.option("--port", default=22, show_default=True, type=int)
+@click.option("--user", default="root", show_default=True)
+@click.option("--password", default="", help="SSH password (or set AUTODL_SSH_PASSWORD env var).")
+def cmd_autodl_stop(slug: str, ssh_cmd: str, host: str, port: int, user: str, password: str) -> None:
+    """Stop remote AutoDL worker/TTS servers and release SQLite leases (still shut down in AutoDL console!)."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = stop_autodl_worker(
+            ws,
+            db=db,
+            ssh_command=ssh_cmd,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            release_leases=True,
+            log_fn=click.echo,
         )
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
     finally:

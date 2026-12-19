@@ -26,6 +26,14 @@ from rpgv.ai.provider import LLMClient, LLMConfig, load_llm_config, masked_llm_c
 from rpgv.ai.scene_director import run_hybrid_scene_annotation
 from rpgv.ai.scripter import script_lines_with_llm
 from rpgv.assets.portraits import extract_workspace_assets, recommend_merge_candidates
+from rpgv.cloud.autodl_ctl import (
+    DEFAULT_REMOTE_BASE,
+    detect_ssh_backend,
+    get_autodl_job_status,
+    probe_autodl_host,
+    run_autodl_synthesis,
+    stop_autodl_worker,
+)
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
 from rpgv.cloud.kaggle_ctl import (
     cleanup_kaggle_director,
@@ -1484,6 +1492,135 @@ async def api_kaggle_director_cleanup(request: Request) -> JSONResponse:
     return JSONResponse(res)
 
 
+async def api_autodl_status(request: Request) -> JSONResponse:
+    ssh_info = detect_ssh_backend()
+    slug = (request.query_params.get("slug") or "").strip()
+    job_info: dict[str, Any] | None = None
+    if slug:
+        ws_root = _ws_root(request)
+
+        def _query() -> dict[str, Any] | None:
+            try:
+                ws, _, db = open_workspace(slug, ws_root)
+            except FileNotFoundError:
+                return None
+            try:
+                return get_autodl_job_status(ws, db=db)
+            finally:
+                db.close()
+
+        job_info = await asyncio.to_thread(_query)
+    return JSONResponse({"ssh": ssh_info, "job": job_info})
+
+
+async def api_autodl_probe(request: Request) -> JSONResponse:
+    body = await _json_body(request)
+    ssh_cmd = str(body.get("ssh_command") or "").strip()
+    host = str(body.get("host") or "").strip()
+    port = int(body.get("port") or 22)
+    user = str(body.get("user") or "root").strip() or "root"
+    password = str(body.get("password") or "")
+    remote_base = str(body.get("remote_base") or DEFAULT_REMOTE_BASE).strip() or DEFAULT_REMOTE_BASE
+    try:
+        res = await asyncio.to_thread(
+            probe_autodl_host,
+            ssh_command=ssh_cmd,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            remote_base=remote_base,
+        )
+        return JSONResponse(res)
+    except Exception as exc:
+        return _err(str(exc), status=400)
+
+
+async def api_autodl_synth(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    ssh_cmd = str(body.get("ssh_command") or "").strip()
+    host = str(body.get("host") or "").strip()
+    port = int(body.get("port") or 22)
+    user = str(body.get("user") or "root").strip() or "root"
+    password = str(body.get("password") or "")
+    shard_size = max(0, int(body.get("shard_size") or 0))
+    order = "desc" if str(body.get("order") or "asc").strip().lower() == "desc" else "asc"
+    checkpoint_lines = max(200, int(body.get("checkpoint_lines") or 2000))
+    audio_quality = "high" if str(body.get("audio_quality") or "balanced").strip().lower() == "high" else "balanced"
+    resume = bool(body.get("resume", False))
+    remote_base = str(body.get("remote_base") or DEFAULT_REMOTE_BASE).strip() or DEFAULT_REMOTE_BASE
+
+    try:
+        ws, _, db = open_workspace(slug, _ws_root(request))
+        db.close()
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        def _work() -> dict[str, Any]:
+            with ProjectDB(ws / "project.db") as d:
+                d.init_schema()
+                return run_autodl_synthesis(
+                    d,
+                    ws,
+                    ssh_command=ssh_cmd,
+                    host=host,
+                    port=port,
+                    user=user,
+                    password=password,
+                    shard_size=shard_size,
+                    order=order,  # type: ignore[arg-type]
+                    checkpoint_lines=checkpoint_lines,
+                    audio_quality=audio_quality,  # type: ignore[arg-type]
+                    remote_base=remote_base,
+                    resume=resume,
+                    cancel_event=ctx.cancel_event,
+                    on_progress=lambda done, total, lbl: (
+                        ctx.progress(done, total, lbl),
+                        _hub(request).publish("workspace_changed", {"slug": slug}),
+                    ),
+                    log_fn=ctx.log,
+                )
+
+        res = await asyncio.to_thread(_work)
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return res
+
+    job = _jobs(request).start(kind="autodl_synth", slug=slug, runner=_runner)
+    return JSONResponse({"job": job}, status_code=202)
+
+
+async def api_autodl_stop(request: Request) -> JSONResponse:
+    slug = request.path_params["slug"]
+    body = await _json_body(request)
+    ssh_cmd = str(body.get("ssh_command") or "").strip()
+    host = str(body.get("host") or "").strip()
+    port = int(body.get("port") or 22)
+    user = str(body.get("user") or "root").strip() or "root"
+    password = str(body.get("password") or "")
+    try:
+        ws, _, db = open_workspace(slug, _ws_root(request))
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+    try:
+        res = await asyncio.to_thread(
+            stop_autodl_worker,
+            ws,
+            db=db,
+            ssh_command=ssh_cmd,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            release_leases=True,
+        )
+        _hub(request).publish("workspace_changed", {"slug": slug})
+        return JSONResponse(res)
+    finally:
+        db.close()
+
+
 async def api_inject(request: Request) -> JSONResponse:
     slug = request.path_params["slug"]
     body = await _json_body(request)
@@ -1617,6 +1754,10 @@ def build_api_routes() -> list[Route]:
         Route("/api/workspaces/{slug}/kaggle/direct/run", api_kaggle_director_run, methods=["POST"]),
         Route("/api/workspaces/{slug}/kaggle/direct/pull", api_kaggle_director_pull, methods=["POST"]),
         Route("/api/workspaces/{slug}/kaggle/direct/cleanup", api_kaggle_director_cleanup, methods=["POST"]),
+        Route("/api/autodl/status", api_autodl_status, methods=["GET"]),
+        Route("/api/autodl/probe", api_autodl_probe, methods=["POST"]),
+        Route("/api/workspaces/{slug}/autodl/synth", api_autodl_synth, methods=["POST"]),
+        Route("/api/workspaces/{slug}/autodl/stop", api_autodl_stop, methods=["POST"]),
         Route("/api/style/local/status", api_local_style_status, methods=["GET"]),
         Route("/api/workspaces/{slug}/cast/generate", api_cast_generate, methods=["POST"]),
         Route("/api/workspaces/{slug}/cast/{speaker_id}/lock", api_cast_lock, methods=["POST"]),

@@ -50,6 +50,9 @@ export interface WorkspaceOverview {
     unique_pending_synth: number;
     est_minutes_l4: number;
     est_cu_l4: number;
+    est_minutes_4090?: number;
+    est_cny_4090?: number;
+    est_minutes_t4x2?: number;
   };
   stages: Record<string, boolean>;
   injected: boolean;
@@ -231,6 +234,50 @@ export interface KaggleDirectorStatusResponse {
       pulled?: boolean;
     } | null;
   } | null;
+}
+
+export interface AutoDLStatusResponse {
+  ssh: {
+    available: boolean;
+    version: string;
+    error: string;
+  };
+  job: {
+    active: boolean;
+    state: {
+      worker_id?: string;
+      host?: string;
+      port?: number;
+      user?: string;
+      phase?: string;
+      shard_id?: string;
+      shard_size?: number;
+      imported_ok?: number;
+      imported_fail?: number;
+      imported_audio_ms?: number;
+      updated_at?: string;
+    } | null;
+    active_leases: KaggleLeaseSummary[];
+  } | null;
+}
+
+export interface AutoDLProbeResponse {
+  ok: boolean;
+  host: string;
+  port: number;
+  user: string;
+  primary_gpu: string;
+  vram_gb: number;
+  cached_voices: number;
+  weights_cached: boolean;
+  recommended: {
+    tier: string;
+    instances_per_gpu: number;
+    max_batch: number;
+    concurrency: number;
+    est_lines_s: number;
+    est_rtf: number;
+  };
 }
 
 export interface LLMSettings {

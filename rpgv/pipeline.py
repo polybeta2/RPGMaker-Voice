@@ -88,9 +88,15 @@ def get_workspace_overview(slug: str, workspaces_root: Path | None = None) -> di
     try:
         s = _get_cached_status_summary(db)
         pending_u = int(s["unique_pending_synth"])
-        # L4 MeanFlow max_batch=12 target ~120 lines/min (conservative display: 80 lines/min)
-        est_minutes = round(pending_u / 80.0, 1) if pending_u > 0 else 0.0
+        # Empirically calibrated conservative throughput estimates:
+        # - Colab L4 (3x12 + fast_runtime_patch + fp16 DACVAE): ~5-6.6 lines/s (~300 l/min)
+        # - Kaggle T4x2 (4x12 FP16/FP16): ~4.7-5.9 lines/s (~280 l/min)
+        # - AutoDL / Local RTX 4090 (4x12): ~25-33 lines/s (~1500 l/min, ~2 CNY/hr)
+        est_minutes = round(pending_u / 300.0, 1) if pending_u > 0 else 0.0
         est_cu = round((est_minutes / 60.0) * 1.85, 2) if pending_u > 0 else 0.0
+        est_minutes_4090 = round(pending_u / 1500.0, 1) if pending_u > 0 else 0.0
+        est_cny_4090 = round((est_minutes_4090 / 60.0) * 2.0, 2) if pending_u > 0 else 0.0
+        est_minutes_t4x2 = round(pending_u / 280.0, 1) if pending_u > 0 else 0.0
 
         faces_dir = ws / "assets" / "faces"
         portraits_dir = ws / "assets" / "portraits"
@@ -126,6 +132,9 @@ def get_workspace_overview(slug: str, workspaces_root: Path | None = None) -> di
                 "unique_pending_synth": pending_u,
                 "est_minutes_l4": est_minutes,
                 "est_cu_l4": est_cu,
+                "est_minutes_4090": est_minutes_4090,
+                "est_cny_4090": est_cny_4090,
+                "est_minutes_t4x2": est_minutes_t4x2,
             },
             "stages": stages,
             "injected": injected,

@@ -17,6 +17,8 @@ import { useEffect, useState } from "react";
 import { api, mediaUrl } from "../api";
 import { AudioPlayer } from "../components/AudioPlayer";
 import type {
+  AutoDLProbeResponse,
+  AutoDLStatusResponse,
   CloudStatus,
   DialogueLine,
   JobRecord,
@@ -66,6 +68,14 @@ export function SynthInjectView({
   const [kaggleDirStatus, setKaggleDirStatus] = useState<KaggleDirectorStatusResponse | null>(null);
   const [kaggleShardSize, setKaggleShardSize] = useState(4000);
   const [kaggleOrder, setKaggleOrder] = useState<"asc" | "desc">("desc");
+
+  // AutoDL / SSH cloud GPU worker state
+  const [autodlStatus, setAutodlStatus] = useState<AutoDLStatusResponse | null>(null);
+  const [autodlProbe, setAutodlProbe] = useState<AutoDLProbeResponse | null>(null);
+  const [autodlSshCmd, setAutodlSshCmd] = useState("");
+  const [autodlPassword, setAutodlPassword] = useState("");
+  const [autodlShardSize, setAutodlShardSize] = useState(0);
+  const [autodlOrder, setAutodlOrder] = useState<"asc" | "desc">("asc");
 
   // Protagonist mute config for Stage 5C injection
   const [protagonistId, setProtagonistId] = useState<string>(
@@ -134,6 +144,10 @@ export function SynthInjectView({
     api
       .getKaggleDirectorStatus(slug)
       .then((res) => setKaggleDirStatus(res))
+      .catch(() => {});
+    api
+      .getAutoDLStatus(slug)
+      .then((res) => setAutodlStatus(res))
       .catch(() => {});
   };
 
@@ -282,6 +296,44 @@ export function SynthInjectView({
     }
   };
 
+  const runAutoDLAction = async (kind: "probe" | "synth" | "resume" | "stop") => {
+    setBusy(`autodl_${kind}`);
+    setMsg(null);
+    try {
+      if (kind === "probe") {
+        const res = await api.probeAutoDL({ ssh_command: autodlSshCmd, password: autodlPassword });
+        setAutodlProbe(res);
+        setMsg({
+          ok: true,
+          text: `连接成功：${res.primary_gpu} (${res.vram_gb} GB) · 推荐 ${res.recommended.instances_per_gpu}×${res.recommended.max_batch} (~${res.recommended.est_rtf}× RTF) · 远端已缓存 ${res.cached_voices} 个音色`,
+        });
+      } else if (kind === "stop") {
+        const res = await api.stopAutoDL(slug, { ssh_command: autodlSshCmd, password: autodlPassword });
+        setMsg({
+          ok: true,
+          text: String(res.billing_reminder || "已停止远端 AutoDL 进程并释放租约，请前往控制台关机！"),
+        });
+        onRefresh();
+        refreshKaggleStatus();
+      } else {
+        const res = await api.runAutoDLSynth(slug, {
+          ssh_command: autodlSshCmd,
+          password: autodlPassword,
+          shard_size: autodlShardSize,
+          order: autodlOrder,
+          checkpoint_lines: 2000,
+          audio_quality: "balanced",
+          resume: kind === "resume",
+        });
+        onJobStarted(res.job);
+      }
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy("");
+    }
+  };
+
   const runSynth = async (limit = 0) => {
     setBusy("synth");
     setMsg(null);
@@ -348,7 +400,7 @@ export function SynthInjectView({
       <div>
         <h2 className="text-lg font-semibold text-zinc-100">⑤ 可选台词润色、全量批量合成与游戏注入</h2>
         <p className="text-xs text-zinc-400">
-          所有操作仅针对已启用角色：先确认台词就绪 → 切 Colab <code className="text-amber-300">v5-Small-MF</code> 全量合成并自动停机 → 一键非破坏性注入游戏
+          所有操作仅针对已启用角色：先确认台词就绪 → 选择任意算力节点（本地 GPU / AutoDL 4090 / 免费 Kaggle T4×2 / Colab）<code className="text-amber-300">v5-Small-MF</code> 全量合成 → 一键非破坏性注入游戏
         </p>
       </div>
 
@@ -505,7 +557,9 @@ export function SynthInjectView({
             <p className="mt-0.5 text-xs text-zinc-400">
               去重待合成 <strong className="text-amber-300">{overview.estimate.unique_pending_synth.toLocaleString()}</strong> 句 ·
               已完成 <strong className="text-emerald-300">{s.unique_done.toLocaleString()}</strong> 句 ·
-              预估 L4 耗时 <strong className="text-zinc-200">~{overview.estimate.est_minutes_l4} 分钟</strong>（约 {overview.estimate.est_cu_l4} CU）
+              预估：RTX 4090 <strong className="text-orange-300">~{overview.estimate.est_minutes_4090 ?? Math.round((overview.estimate.unique_pending_synth / 1500) * 10) / 10} 分钟</strong>（AutoDL 约 ¥{overview.estimate.est_cny_4090 ?? 0}） ·
+              Kaggle T4×2 <strong className="text-cyan-300">~{overview.estimate.est_minutes_t4x2 ?? Math.round((overview.estimate.unique_pending_synth / 280) * 10) / 10} 分钟</strong>（免费） ·
+              Colab L4 <strong className="text-zinc-200">~{overview.estimate.est_minutes_l4} 分钟</strong>（~{overview.estimate.est_cu_l4} CU）
             </p>
           </div>
 
@@ -778,6 +832,142 @@ export function SynthInjectView({
               ))}
             </div>
           )}
+        </div>
+
+        {/* AutoDL / SSH Cloud GPU Streaming Worker (RTX 4090 / 5090 / 3090, 115x-169x RTF!) */}
+        <div className="space-y-2.5 rounded-lg border border-orange-500/25 bg-orange-950/15 p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-orange-200">
+                  AutoDL / SSH 云端高速显卡节点（RTX 4090 实测 115×–169× RTF · ~¥2/小时）
+                </span>
+                {autodlStatus?.ssh.available ? (
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                    SSH 就绪 (paramiko {autodlStatus.ssh.version})
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] text-rose-300">
+                    需安装 pip install -e ".[ssh]"
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-zinc-400">
+                支持粘贴 AutoDL / RunPod / 局域网 Linux GPU 的 SSH 登录指令：4 路 Opus 压缩秒传音色、自动复用缓存权重、每 2,000 句边算边拉入本地数据库（密码仅存内存不落盘）。
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={autodlSshCmd}
+              onChange={(e) => setAutodlSshCmd(e.target.value)}
+              placeholder="粘贴 SSH 登录指令，如: ssh -p 12345 root@connect.xxx.seetacloud.com"
+              className="min-w-[280px] flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100"
+            />
+            <input
+              type="password"
+              value={autodlPassword}
+              onChange={(e) => setAutodlPassword(e.target.value)}
+              placeholder="SSH 密码（不落盘）"
+              className="w-44 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100"
+            />
+            <button
+              type="button"
+              disabled={busy !== "" || !autodlStatus?.ssh.available || !autodlSshCmd.trim() || !autodlPassword}
+              onClick={() => void runAutoDLAction("probe")}
+              className="rounded-lg border border-orange-400/45 bg-orange-500/15 px-3 py-1.5 font-medium text-orange-200 hover:bg-orange-500/25 disabled:opacity-40"
+            >
+              探测显卡
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              分片句数 (0=全量)
+              <input
+                type="number"
+                min={0}
+                max={300000}
+                step={5000}
+                value={autodlShardSize}
+                onChange={(e) => setAutodlShardSize(Math.max(0, Number(e.target.value) || 0))}
+                className="w-24 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-center font-mono text-zinc-100"
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              顺序
+              <select
+                value={autodlOrder}
+                onChange={(e) => setAutodlOrder(e.target.value as "asc" | "desc")}
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-zinc-100"
+              >
+                <option value="asc">asc (正序·推荐)</option>
+                <option value="desc">desc (逆序)</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={
+                busy !== "" ||
+                !autodlStatus?.ssh.available ||
+                !autodlSshCmd.trim() ||
+                !autodlPassword ||
+                overview.estimate.unique_pending_synth === 0
+              }
+              onClick={() => void runAutoDLAction("synth")}
+              className="flex items-center gap-1.5 rounded-lg bg-orange-500 px-3.5 py-1.5 font-semibold text-zinc-950 hover:bg-orange-400 disabled:opacity-40"
+            >
+              <Zap className="h-3.5 w-3.5" /> 启动流式高速合成
+            </button>
+            <button
+              type="button"
+              disabled={busy !== "" || !autodlStatus?.ssh.available || !autodlSshCmd.trim() || !autodlPassword}
+              onClick={() => void runAutoDLAction("resume")}
+              className="rounded-lg border border-zinc-700 bg-zinc-800/80 px-2.5 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+              title="断线后重新挂载已在远端运行的 worker 继续拉取分片"
+            >
+              断点续传
+            </button>
+            {(autodlStatus?.job?.active || (autodlStatus?.job?.active_leases?.length || 0) > 0) && (
+              <button
+                type="button"
+                disabled={busy !== ""}
+                onClick={() => void runAutoDLAction("stop")}
+                className="rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+              >
+                停止并释放租约
+              </button>
+            )}
+          </div>
+
+          {autodlProbe && (
+            <div className="rounded bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-orange-200">
+              GPU: <strong>{autodlProbe.primary_gpu}</strong> ({autodlProbe.vram_gb} GB) ·
+              自动配置 <code>{autodlProbe.recommended.instances_per_gpu}×{autodlProbe.recommended.max_batch}</code> (预估 ~{autodlProbe.recommended.est_rtf}× RTF) ·
+              远端缓存音色 <strong>{autodlProbe.cached_voices}</strong> 个 ·
+              权重缓存 {autodlProbe.weights_cached ? "✅ 已就绪" : "首次自动拉取"}
+            </div>
+          )}
+
+          {autodlStatus?.job?.state?.shard_id && (
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
+              <span>
+                最近批次：<code className="text-zinc-200">{autodlStatus.job.state.shard_id}</code>
+              </span>
+              <span>
+                状态：<strong className="uppercase text-orange-300">{autodlStatus.job.state.phase}</strong>
+              </span>
+              <span>
+                已入库：{autodlStatus.job.state.imported_ok?.toLocaleString() ?? 0}/{autodlStatus.job.state.shard_size?.toLocaleString() ?? 0}
+              </span>
+            </div>
+          )}
+
+          <div className="text-[11px] text-amber-300/90">
+            ⚠️ <strong>计费提醒</strong>：AutoDL 等容器平台内关闭进程不会停止按时计费；全部合成完毕后请务必立即在 <strong>AutoDL 网页控制台点击【关机】</strong>（强烈建议搭配 AI Agent 托管值守防超时空转）。
+          </div>
         </div>
 
         {/* Live synthesis progress bar & recent audition strip */}
