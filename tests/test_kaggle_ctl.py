@@ -463,3 +463,69 @@ def test_kaggle_director_api_and_mcp_status(tmp_path: Path, monkeypatch):
         assert "base_model" in body["default_model"]
 
 
+def test_download_director_lora_and_release_url_fallback(tmp_path: Path, monkeypatch):
+    import hashlib
+    import httpx
+
+    # Build a tiny fake LoRA tar.gz in memory
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for fname, payload in [
+            ("adapter_config.json", b'{"base_model_name_or_path":"Qwen/Qwen3.5-4B"}'),
+            ("adapter_model.safetensors", b"fake-weights"),
+            ("director_meta.json", b'{"base_model":"Qwen/Qwen3.5-4B"}'),
+        ]:
+            ti = tarfile.TarInfo(fname)
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+    raw_tgz = buf.getvalue()
+    sha = hashlib.sha256(raw_tgz).hexdigest()
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_bytes(self, chunk_size=1024):
+            yield raw_tgz
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, method, url):
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    monkeypatch.setattr(kaggle_ctl, "MODELS_DIR", tmp_path)
+
+    # Before local install, default resolves to GitHub Release URL
+    base0, ref0 = kaggle_ctl.resolve_default_director_model()
+    assert base0 == "Qwen/Qwen3.5-4B"
+    assert ref0 == kaggle_ctl.DIRECTOR_RELEASE_ASSET_URL
+
+    # Bad SHA256 must be rejected
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        kaggle_ctl.download_director_lora(tmp_path / "scene_director_lora", expected_sha256="0" * 64, log_fn=lambda _: None)
+
+    # Good SHA256 installs cleanly & resolves locally thereafter
+    res = kaggle_ctl.download_director_lora(tmp_path / "scene_director_lora", expected_sha256=sha, log_fn=lambda _: None)
+    assert res["downloaded"] is True
+    assert (tmp_path / "scene_director_lora" / "adapter_model.safetensors").exists()
+    base1, ref1 = kaggle_ctl.resolve_default_director_model()
+    assert base1 == "Qwen/Qwen3.5-4B"
+    assert Path(ref1) == tmp_path / "scene_director_lora"
+
+
+

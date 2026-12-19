@@ -831,16 +831,100 @@ def run_kaggle_synthesis(
 # Kaggle Dual-T4 Cloud Scene Director + GPU Emotion Scoring (Stage 5A)
 # ---------------------------------------------------------------------------
 
+DIRECTOR_RELEASE_ASSET_URL = (
+    "https://github.com/polybeta2/RPGMaker-Voice/releases/download/"
+    "models-director-v2/scene_director_qwen3_5_4b_v2_lora.tar.gz"
+)
+DIRECTOR_RELEASE_SHA256 = "f759a6967a287915bd7c81db88b76bc98778135e561772b3f843779a46cffe0e"
+
 KAGGLE_DIRECTOR_DEFAULTS: dict[str, Any] = {
     "accelerator": "NvidiaTeslaT4",
     "base_model": "Qwen/Qwen3.5-4B",
-    "adapter_ref": "",  # Local `models/scene_director_lora` or HF repo id
+    "adapter_ref": "",  # Local `models/scene_director_lora`, HF repo id, or GitHub Release .tar.gz URL
     "batch_size": 4,
     "max_seq_len": 6144,
     "max_new_tokens": 2048,
     "checkpoint_scenes": 400,
     "max_runtime_sec": 39600,
 }
+
+
+def download_director_lora(
+    dest_dir: Path | None = None,
+    *,
+    url: str = DIRECTOR_RELEASE_ASSET_URL,
+    expected_sha256: str = DIRECTOR_RELEASE_SHA256,
+    force: bool = False,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Download and verify the pre-trained Scene Director LoRA archive from GitHub Releases."""
+    import hashlib
+    import httpx
+
+    def _emit(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+        else:
+            print(msg, flush=True)
+
+    target = Path(dest_dir) if dest_dir is not None else (MODELS_DIR / "scene_director_lora")
+    if not force and (target / "adapter_config.json").exists() and (target / "adapter_model.safetensors").exists():
+        return {
+            "downloaded": False,
+            "already_installed": True,
+            "path": str(target),
+            "base_model": resolve_default_director_model()[0],
+        }
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rpgv_lora_dl_", dir=str(target.parent)) as tmp_s:
+        tmp = Path(tmp_s)
+        tgz_path = tmp / "director_lora.tar.gz"
+        _emit(f"[director] Downloading Scene Director LoRA -> {url}")
+        h = hashlib.sha256()
+        total_bytes = 0
+        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(600.0, connect=30.0)) as client:
+            with client.stream("GET", url) as resp:
+                resp.raise_for_status()
+                with tgz_path.open("wb") as f:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                        if chunk:
+                            f.write(chunk)
+                            h.update(chunk)
+                            total_bytes += len(chunk)
+        got_sha = h.hexdigest()
+        if expected_sha256 and got_sha.lower() != expected_sha256.strip().lower():
+            raise ValueError(f"SHA256 mismatch for {url}: got {got_sha}, expected {expected_sha256}")
+
+        stage_dir = tmp / "extracted"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tgz_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                rel = Path(member.name)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"Unsafe path in LoRA archive: {member.name}")
+            tf.extractall(path=stage_dir)
+
+        if not (stage_dir / "adapter_config.json").exists():
+            # Handle optional single nested top-level folder
+            nested = next(stage_dir.rglob("adapter_config.json"), None)
+            if nested is None:
+                raise ValueError("Downloaded archive does not contain adapter_config.json")
+            stage_dir = nested.parent
+
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.move(str(stage_dir), str(target))
+
+    _emit(f"[director] Installed LoRA ({total_bytes / (1024 * 1024):.1f} MB, sha256={got_sha[:12]}...) -> {target}")
+    return {
+        "downloaded": True,
+        "already_installed": False,
+        "path": str(target),
+        "bytes": total_bytes,
+        "sha256": got_sha,
+        "url": url,
+    }
 
 
 def kaggle_director_state_path(workspace_dir: Path) -> Path:
@@ -865,7 +949,7 @@ def save_kaggle_director_state(workspace_dir: Path, state: dict[str, Any]) -> No
 
 
 def resolve_default_director_model() -> tuple[str, str]:
-    """Return `(base_model, adapter_ref)` preferring local `models/scene_director_lora/director_meta.json`."""
+    """Return `(base_model, adapter_ref)` preferring local `models/scene_director_lora/`, else GitHub Release URL."""
     local_lora = MODELS_DIR / "scene_director_lora"
     meta_file = local_lora / "director_meta.json"
     base_model = str(KAGGLE_DIRECTOR_DEFAULTS["base_model"])
@@ -881,6 +965,8 @@ def resolve_default_director_model() -> tuple[str, str]:
             pass
     if not adapter_ref and (local_lora / "adapter_config.json").exists():
         adapter_ref = str(local_lora)
+    if not adapter_ref:
+        adapter_ref = DIRECTOR_RELEASE_ASSET_URL
     return base_model, adapter_ref
 
 

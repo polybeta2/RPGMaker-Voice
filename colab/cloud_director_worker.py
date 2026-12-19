@@ -242,6 +242,35 @@ def _rolling_summary_from_obj(obj: dict[str, Any] | None) -> str:
     return s_mood or mja
 
 
+def _resolve_adapter_url(adapter_ref: str) -> str:
+    """If `adapter_ref` is an HTTP(S) .tar.gz URL (e.g. GitHub Release), download & extract once into TMP_DIR."""
+    ref = (adapter_ref or "").strip()
+    if not ref.startswith(("http://", "https://")):
+        return ref
+    dst = TMP_DIR / "downloaded_adapter"
+    if (dst / "adapter_config.json").exists():
+        return str(dst)
+    import tarfile
+    import urllib.request
+
+    dst.mkdir(parents=True, exist_ok=True)
+    tgz = TMP_DIR / "downloaded_adapter.tar.gz"
+    print(f"[cloud-director] Downloading LoRA archive from {ref} ...", flush=True)
+    urllib.request.urlretrieve(ref, str(tgz))
+    with tarfile.open(tgz, "r:gz") as tf:
+        for m in tf.getmembers():
+            mp = Path(m.name)
+            if mp.is_absolute() or ".." in mp.parts:
+                raise ValueError(f"Unsafe archive member: {m.name}")
+        tf.extractall(path=dst)
+    tgz.unlink(missing_ok=True)
+    if not (dst / "adapter_config.json").exists():
+        nested = next(dst.rglob("adapter_config.json"), None)
+        if nested is not None:
+            return str(nested.parent)
+    return str(dst)
+
+
 def _load_director_model(
     base_model: str,
     adapter_ref: str,
@@ -303,6 +332,7 @@ def _load_director_model(
         model = _try_load(load_kwargs)
 
     if adapter_ref:
+        adapter_ref = _resolve_adapter_url(adapter_ref)
         model = PeftModel.from_pretrained(model, adapter_ref)
         if not use_4bit:
             try:
@@ -648,7 +678,9 @@ def main() -> None:
     n_gpus = max(1, torch.cuda.device_count())
     print(f"[cloud-director] Starting on {n_gpus} GPU(s) | base={cfg['base_model']} adapter={cfg.get('adapter_ref')}", flush=True)
 
-    # Pre-warm HF cache once before spawning multi-GPU shard workers to avoid parallel download races
+    # Pre-warm HF cache & optional HTTP LoRA archive once before spawning multi-GPU shard workers
+    if cfg.get("adapter_ref"):
+        cfg["adapter_ref"] = _resolve_adapter_url(str(cfg["adapter_ref"]))
     from transformers import AutoTokenizer
 
     AutoTokenizer.from_pretrained(str(cfg["base_model"]), trust_remote_code=True)

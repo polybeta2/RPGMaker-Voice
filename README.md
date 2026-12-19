@@ -196,6 +196,10 @@ rpgv cloud stop
 | `Qwen/Qwen3-4B-Instruct-2507` (1 ep) | Apache 2.0 / 252 MB | 75.8% (79.2% / 72.3%) | 100.0% | 0.7687 | 0.3464 / 48.5% | 0.2931 / 49.2% | 260 tok/s |
 
 ```bash
+# （可选）一键从 GitHub Releases 下载并校验预训练好的 Qwen3.5-4B v2 导演 LoRA（233 MB，Apache 2.0）
+# 注：使用 Kaggle/Colab 云端模式时即使本地未下载，云端也会自动从 Release 直链拉取！
+rpgv prepare download-director
+
 # 使用免费 Kaggle 双卡 T4×2 一键跑完「蒸馏场景导演 SLM + 情感模型」并自动写回数据库（仅上传几 MB 文本！）
 rpgv kaggle director my_game --cleanup
 
@@ -203,7 +207,7 @@ rpgv kaggle director my_game --cleanup
 rpgv local director my_game
 ```
 
-- 蒸馏 LoRA 默认安装目录为 `models/scene_director_lora/`（附带 `director_meta.json` 自动识别底座模型）；训练与对比脚本位于 [kaggle/train_scene_director/train_director.py](kaggle/train_scene_director/train_director.py) 与 [scripts/run_autodl_director_bakeoff.py](scripts/run_autodl_director_bakeoff.py)。
+- 预训练 LoRA 权重已发布在 [GitHub Releases (`models-director-v2`)](https://github.com/polybeta2/RPGMaker-Voice/releases/tag/models-director-v2)（SHA256 校验，免费直链分发），默认安装目录为 `models/scene_director_lora/`（附带 `director_meta.json` 自动识别底座模型）；训练与对比脚本位于 [kaggle/train_scene_director/train_director.py](kaggle/train_scene_director/train_director.py) 与 [scripts/run_autodl_director_bakeoff.py](scripts/run_autodl_director_bakeoff.py)。
 - 本地小模型无需 PyTorch/GPU，默认内置日语韵律规则引擎即可直接运行；若安装 `pip install -e ".[local-style]"` 并放入 `models/universal_style_ja/model_int8.onnx`（训练脚本见 [kaggle/train_universal_style/train.py](kaggle/train_universal_style/train.py)），会自动启用 **ModernBERT-30m INT8 ONNX** 神经情感分类器。
 
 ---

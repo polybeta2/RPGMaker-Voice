@@ -39,6 +39,7 @@ from rpgv.cloud.kaggle_ctl import (
     cleanup_kaggle_director,
     cleanup_kaggle_resources,
     detect_kaggle_cli,
+    download_director_lora,
     get_kaggle_director_status,
     get_kaggle_job_status,
     pull_kaggle_director_results,
@@ -1991,6 +1992,19 @@ def cmd_prepare_export_director(
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
     finally:
         db.close()
+
+
+@grp_prepare.command("download-director")
+@click.option("--url", default="", help="Custom LoRA .tar.gz URL (defaults to official GitHub Release v2).")
+@click.option("--force", is_flag=True, help="Re-download even if models/scene_director_lora already exists.")
+def cmd_prepare_download_director(url: str, force: bool) -> None:
+    """Download the pre-trained Qwen3.5-4B v2 Scene Director LoRA from GitHub Releases."""
+    kwargs: dict[str, Any] = {"force": force, "log_fn": click.echo}
+    if url.strip():
+        kwargs["url"] = url.strip()
+        kwargs["expected_sha256"] = ""
+    res = download_director_lora(**kwargs)
+    click.echo(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 @grp_prepare.command("import-director")
