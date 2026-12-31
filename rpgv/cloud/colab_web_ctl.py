@@ -339,6 +339,27 @@ def probe_colab_web(
     }
 
 
+def _format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds <= 0:
+        return "0s"
+    sec = int(round(seconds))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m"
+    if m > 0:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def _format_progress_bar(done: int, total: int, width: int = 16) -> str:
+    if total <= 0:
+        return "[" + ("░" * width) + "]"
+    ratio = max(0.0, min(1.0, float(done) / float(total)))
+    filled = int(round(ratio * width))
+    return "[" + ("█" * filled) + ("░" * (width - filled)) + "]"
+
+
 def get_colab_web_job_status(workspace_dir: Path, *, db: ProjectDB | None = None) -> dict[str, Any]:
     st = _load_state(workspace_dir)
     active_leases = 0
@@ -350,6 +371,17 @@ def get_colab_web_job_status(workspace_dir: Path, *, db: ProjectDB | None = None
             active_leases = int(row[0]) if row else 0
         except Exception:
             active_leases = 0
+    done = int(st.get("done", 0))
+    total = int(st.get("total", 0))
+    rate_lps = float(st.get("rate_lps", 0.0))
+    progress_pct = round(min(100.0, (done * 100.0 / total)), 2) if total > 0 else 0.0
+    raw_eta = st.get("eta_s")
+    if raw_eta is not None:
+        eta_s: float | None = max(0.0, float(raw_eta))
+    elif total > done and rate_lps > 0 and st.get("state") == "running":
+        eta_s = round((total - done) / rate_lps, 1)
+    else:
+        eta_s = None
     return {
         "state": st.get("state", "idle"),
         "job_id": st.get("job_id", ""),
@@ -359,12 +391,19 @@ def get_colab_web_job_status(workspace_dir: Path, *, db: ProjectDB | None = None
         "urls_count": len(st.get("urls") or []),
         "urls": st.get("urls") or [],
         "gpu": st.get("gpu", ""),
-        "done": int(st.get("done", 0)),
+        "done": done,
         "ok": int(st.get("ok", 0)),
         "fail": int(st.get("fail", 0)),
-        "total": int(st.get("total", 0)),
-        "rate_lps": float(st.get("rate_lps", 0.0)),
+        "total": total,
+        "progress_pct": progress_pct,
+        "rate_lps": rate_lps,
         "rtf": float(st.get("rtf", 0.0)),
+        "eta_s": eta_s,
+        "started_at": st.get("started_at", ""),
+        "elapsed_s": float(st.get("elapsed_s", 0.0)),
+        "parts_ready": int(st.get("parts_ready", 0)),
+        "parts_bytes": int(st.get("parts_bytes", 0)),
+        "worker_alive": bool(st.get("worker_alive", st.get("state") == "running")),
         "drop_bundle_path": st.get("drop_bundle_path", ""),
         "drive_out_dir": st.get("drive_out_dir", DEFAULT_DRIVE_OUT_DIR),
         "drive_export_path": st.get("drive_export_path", ""),
@@ -1276,8 +1315,15 @@ def run_colab_web_synthesis(
         if sc_start != 200 or not start_res.get("ok"):
             raise RuntimeError(f"Failed to start Colab Web synthesis job ({sc_start}): {start_res}")
 
+        t_synth_start = time.monotonic()
         state_obj["state"] = "running"
-        state_obj["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        state_obj["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        state_obj["elapsed_s"] = 0.0
+        state_obj["eta_s"] = None
+        state_obj["parts_ready"] = 0
+        state_obj["parts_bytes"] = 0
+        state_obj["worker_alive"] = True
+        state_obj["updated_at"] = state_obj["started_at"]
         _save_state(workspace_dir, state_obj)
         _emit(
             f"[colab-web] Synthesis started on {probe.get('gpu')} "
@@ -1314,6 +1360,9 @@ def run_colab_web_synthesis(
         terminal_state = "running"
         terminal_error: str | None = None
         drive_export_meta: dict[str, Any] = {}
+        last_cli_log_t = 0.0
+        last_cli_done = -1
+        last_cli_parts = -1
         while True:
             if cancel_event and cancel_event.is_set():
                 _emit("[colab-web] Cancel requested — stopping remote worker...", log_fn)
@@ -1326,8 +1375,9 @@ def run_colab_web_synthesis(
                 time.sleep(poll_interval_sec)
                 continue
 
+            parts_list = jst.get("parts") or []
             if download_mode == "tunnel":
-                _drain_parts(jst.get("parts") or [])
+                _drain_parts(parts_list)
 
             r_state = str(jst.get("state") or "running")
             r_done = int(jst.get("done") or 0)
@@ -1336,20 +1386,46 @@ def run_colab_web_synthesis(
             r_total = int(jst.get("total") or len(groups))
             r_rate = float(jst.get("rate_lps") or 0.0)
             r_rtf = float(jst.get("rtf") or 0.0)
+            eff_done = max(r_done, imported_ok + imported_fail)
+            elapsed_s = round(max(0.0, time.monotonic() - t_synth_start), 1)
+            eta_s = round((r_total - eff_done) / r_rate, 1) if (r_rate > 0 and r_total > eff_done) else (0.0 if eff_done >= r_total else None)
+            parts_cnt = len(parts_list) if download_mode == "drive" else len(imported_parts)
+            parts_bytes = sum(int(p.get("size") or 0) for p in parts_list) if download_mode == "drive" else 0
             state_obj.update(
                 {
                     "state": r_state,
-                    "done": max(r_done, imported_ok + imported_fail),
+                    "done": eff_done,
                     "ok": imported_ok if download_mode == "tunnel" else r_ok,
                     "fail": imported_fail if download_mode == "tunnel" else r_fail,
                     "total": r_total,
                     "rate_lps": r_rate,
                     "rtf": r_rtf,
+                    "elapsed_s": elapsed_s,
+                    "eta_s": eta_s,
+                    "parts_ready": parts_cnt,
+                    "parts_bytes": parts_bytes,
+                    "worker_alive": bool(jst.get("worker_alive", r_state == "running")),
                     "error": jst.get("error"),
                     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 }
             )
             _save_state(workspace_dir, state_obj)
+
+            now_t = time.monotonic()
+            if (eff_done > last_cli_done and (now_t - last_cli_log_t >= 15.0 or parts_cnt > last_cli_parts)) or r_state in ("done", "failed", "stopped"):
+                pct = (eff_done * 100.0 / r_total) if r_total > 0 else 0.0
+                bar = _format_progress_bar(eff_done, r_total, width=16)
+                mb_str = f" ({parts_bytes / (1024 * 1024):.1f} MiB)" if parts_bytes > 0 else ""
+                eta_str = f" | ETA ~{_format_eta(eta_s)}" if eta_s is not None and r_state == "running" else ""
+                _emit(
+                    f"[colab-web] {bar} {pct:5.1f}% | {eff_done:,}/{r_total:,} "
+                    f"(ok={state_obj['ok']:,} fail={state_obj['fail']:,}) | "
+                    f"{r_rate:.2f} l/s | {r_rtf:.1f}x RTF | parts={parts_cnt}{mb_str}{eta_str}",
+                    log_fn,
+                )
+                last_cli_log_t = now_t
+                last_cli_done = eff_done
+                last_cli_parts = parts_cnt
 
             if on_progress:
                 mode_lbl = (
@@ -1357,10 +1433,11 @@ def run_colab_web_synthesis(
                     if download_mode == "tunnel"
                     else f"remote_ok={r_ok} fail={r_fail} (Drive offload)"
                 )
+                eta_lbl = f" | ETA ~{_format_eta(eta_s)}" if eta_s is not None else ""
                 on_progress(
-                    max(r_done, imported_ok + imported_fail),
+                    eff_done,
                     r_total,
-                    f"Colab Web {probe.get('gpu')} | {mode_lbl} | {r_rate:.1f} l/s ({r_rtf:.1f}x RTF)",
+                    f"Colab Web {probe.get('gpu')} | {mode_lbl} | {r_rate:.1f} l/s ({r_rtf:.1f}x RTF){eta_lbl}",
                 )
 
             if r_state in ("done", "failed", "stopped"):

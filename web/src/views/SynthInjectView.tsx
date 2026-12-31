@@ -17,6 +17,7 @@ import {
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, mediaUrl } from "../api";
 import { AudioPlayer } from "../components/AudioPlayer";
+import { LiveSynthMonitor } from "../components/LiveSynthMonitor";
 import { Modal } from "../components/Modal";
 import type {
   AutoDLProbeResponse,
@@ -69,8 +70,6 @@ function hasUsableSshCredentials(sshCmd: string, password: string): boolean {
   const tokens = trimmed.split(/\s+/).filter(Boolean);
   return tokens.some((tok) => !tok.startsWith("-") && tok !== "ssh" && (tok.includes("@") || tok.includes(".") || /^\w+$/.test(tok)));
 }
-
-const MAX_AUTODL_POLLS = 180; // bounded safety cap (~15 min at 5s interval)
 
 export function SynthInjectView({
   slug,
@@ -366,7 +365,7 @@ export function SynthInjectView({
     };
   }, [refreshWorkerStatuses, dataRev, workerJobsSig]);
 
-  // Bounded polling fallback while AutoDL or Colab Web worker is active.
+  // Continuous 4s polling while AutoDL or Colab Web worker is active (auto-cleans on stop/unmount/slug change).
   const isAutoDLActive = Boolean(autodlStatus?.job?.active || activeAutoDLJob);
   const isColabWebActive = Boolean(
     activeColabWebJob ||
@@ -378,10 +377,6 @@ export function SynthInjectView({
       return;
     }
     const id = window.setInterval(() => {
-      if (autodlPollCountRef.current >= MAX_AUTODL_POLLS) {
-        window.clearInterval(id);
-        return;
-      }
       autodlPollCountRef.current += 1;
       if (isAutoDLActive) {
         api
@@ -409,7 +404,7 @@ export function SynthInjectView({
             setCwStatusError(`Colab Web 轮询失败：${err instanceof Error ? err.message : String(err)}`);
           });
       }
-    }, 5000);
+    }, 4000);
     return () => window.clearInterval(id);
   }, [isAutoDLActive, isColabWebActive, slug]);
 
@@ -869,6 +864,16 @@ export function SynthInjectView({
 
       {/* 5B: Full Batch Synthesis Dashboard */}
       <div className="rounded-xl border border-amber-500/25 bg-[#141822] p-5 space-y-4">
+        <LiveSynthMonitor
+          slug={slug}
+          cwStatus={cwStatus}
+          autodlStatus={autodlStatus}
+          kaggleStatus={kaggleStatus}
+          activeSynthJob={activeSynthJob}
+          lastSynthJob={lastSynthJob}
+          onRefresh={refreshWorkerStatuses}
+        />
+
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-zinc-100">5B · 全量批量合成（v5-Small-MF 4-step MeanFlow）</h3>
@@ -1697,7 +1702,8 @@ export function SynthInjectView({
               </span>
               {cwStatus?.job && cwStatus.job.total > 0 && (
                 <span>
-                  已入库：{cwStatus.job.ok.toLocaleString()}/{cwStatus.job.total.toLocaleString()}
+                  {cwStatus.job.download_mode === "drive" && cwStatus.job.state !== "completed" ? "远端已合成" : "已入库"}：
+                  {cwStatus.job.ok.toLocaleString()}/{cwStatus.job.total.toLocaleString()}
                   {cwStatus.job.rate_lps > 0 ? ` · ${cwStatus.job.rate_lps} l/s (${cwStatus.job.rtf}× RTF)` : ""}
                 </span>
               )}

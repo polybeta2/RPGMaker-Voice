@@ -1942,11 +1942,80 @@ def main() -> None:
     print(f"DRIVE_OFFLOAD:    {'MOUNTED -> ' + str(state.drive_out_dir) if state.is_drive_mounted() else 'not mounted (optional)'}", flush=True)
     print("=" * 72, flush=True)
     print(">>> Copy COLAB_WEB_URLS & COLAB_WEB_TOKEN into `rpgv colab-web synth` or Web Studio!", flush=True)
-    print(">>> Keep this cell running. Stop Colab runtime when synthesis finishes to stop CU billing.", flush=True)
+    print(">>> Keep this cell running. Live synthesis progress will print below every 15s.", flush=True)
 
+    def _fmt_eta(sec: float | None) -> str:
+        if sec is None or sec <= 0:
+            return "0s"
+        s = int(round(sec))
+        h, rem = divmod(s, 3600)
+        m, r = divmod(rem, 60)
+        return f"{h}h{m:02d}m" if h > 0 else (f"{m}m{r:02d}s" if m > 0 else f"{r}s")
+
+    last_job_id = ""
+    last_state = ""
+    last_done_printed = -1
+    last_tick = 0.0
     try:
         while True:
-            time.sleep(10)
+            time.sleep(5)
+            try:
+                jst = state.get_job_status()
+            except Exception:
+                continue
+            jid = str(jst.get("job_id") or "")
+            st_name = str(jst.get("state") or "idle")
+            if not jid or st_name == "idle":
+                continue
+            done = int(jst.get("done") or 0)
+            ok = int(jst.get("ok") or 0)
+            fail = int(jst.get("fail") or 0)
+            total = int(jst.get("total") or 0)
+            rate = float(jst.get("rate_lps") or 0.0)
+            rtf = float(jst.get("rtf") or 0.0)
+            parts = jst.get("parts") or []
+            parts_mb = sum(int(p.get("size") or 0) for p in parts) / (1024 * 1024)
+            now = time.monotonic()
+
+            if jid != last_job_id:
+                last_job_id = jid
+                last_state = ""
+                last_done_printed = -1
+                last_tick = 0.0
+
+            if st_name == "running":
+                if (now - last_tick >= 15.0 and done != last_done_printed) or last_state != "running":
+                    pct = (done * 100.0 / total) if total > 0 else 0.0
+                    filled = int(round(max(0.0, min(1.0, pct / 100.0)) * 16))
+                    bar = "[" + ("#" * filled) + ("-" * (16 - filled)) + "]"
+                    eta_s = ((total - done) / rate) if (rate > 0 and total > done) else None
+                    eta_txt = f" | ETA ~{_fmt_eta(eta_s)}" if eta_s is not None else ""
+                    print(
+                        f"[colab-web] {bar} {pct:5.1f}% | {done:,}/{total:,} "
+                        f"(ok={ok:,} fail={fail:,}) | {rate:.2f} l/s | {rtf:.1f}x RTF | "
+                        f"parts={len(parts)} ({parts_mb:.1f} MiB){eta_txt}",
+                        flush=True,
+                    )
+                    last_tick = now
+                    last_done_printed = done
+                    last_state = st_name
+            elif st_name != last_state:
+                last_state = st_name
+                if st_name == "done":
+                    dpath = str(jst.get("drive_export_path") or "")
+                    dmb = int(jst.get("drive_export_bytes") or 0) / (1024 * 1024)
+                    print("=" * 72, flush=True)
+                    print(
+                        f"[colab-web] JOB DONE ({jid}): {ok:,}/{total:,} ok, {fail:,} fail | "
+                        f"{rate:.2f} l/s ({rtf:.1f}x RTF)",
+                        flush=True,
+                    )
+                    if dpath:
+                        print(f"[colab-web] DRIVE_EXPORT_OK: {dpath} ({dmb:.1f} MiB)", flush=True)
+                        print(">>> STOP & DELETE THIS COLAB RUNTIME NOW TO STOP CU BILLING! <<<", flush=True)
+                    print("=" * 72, flush=True)
+                elif st_name == "failed":
+                    print(f"[colab-web] JOB FAILED ({jid}): {jst.get('error')}", flush=True)
     except KeyboardInterrupt:
         pass
     finally:

@@ -224,9 +224,13 @@ rpgv cloud stop
 ### 方案 E：Google Colab Web 高速桥接 + Drive 算传解耦（🔥 网页端高优抢 A100 / G4 主力方案 · 全栈接入 CLI / REST / Web UI / MCP）
 
 网页端 Colab Web 抢 A100 / G4 的优先级显著高于 `colab-cli`（**实战技巧：选 G4 常自动回退到 A100 而非 L4**），但裸用单条 `trycloudflare.com` 上传原始 WAV 会撞 100 MB 上限，且回传 GB 级音频会被 Cloudflare 限速在 ~`0.11 MB/s` 导致昂贵 GPU 空转烧 CU。内置的 **`rpgv colab-web`**（方案 E）已实现 **CLI + REST + Web Studio UI + MCP 全栈打通**，彻底解决上传、算力与回传三大瓶颈：
-- **满血 GPU 自动调优**：检测到 A100-80GB / G4 自动启 **`8×32 conc=256 + IRODORI_FAST_BATCH_DECODE=1`**（实测 `39.9 GB` 显存、较 `4×16` 再提速 **`+24%`**）；A100-40GB 自动启 **`4×32 + BDec=1`**；L4/T4 保持 Pareto 最优配比。
+- **满血 GPU 自动调优**：检测到 A100-80GB / G4 自动启 **`8×32 conc=256 + IRODORI_FAST_BATCH_DECODE=1`**（实测 `39.9 GB` 显存、较 `4×16` 再提速 **`+24%`**）；A100-40GB 自动启 **`4×32 + BDec=1`**（配合长度分桶 LPT 排序实测 **`90×+ RTF`**）；L4/T4 保持 Pareto 最优配比。
 - **上传体积骤降 5.6×–10× + 浏览器直传兜底 (`browser-drop`)**：仅编码当前分片缺失的角色参考音为 48kHz 128kbps Opus（`<spk>_<sha12>` 哈希去重零重传）+ gzip 台词，经 **N 路 `cloudflared --protocol http2`** 4 MiB SHA256 分片断点续传；若隧道仍慢，可切 `--upload-mode browser-drop` 拖 1 个紧凑 `.tar` 进 `/content/rpgv_drop/` 直走 Google GCP 边缘。
 - **🔥 Google Drive 算传解耦（`--download-mode drive`，大任务强烈推荐省 CU）**：GPU 合成完毕后 **~15 秒直接打包成 `rpgv_export_<job_id>.tar` 写入 Google Drive → 立刻断开并删除 Colab 运行时停计费** → 本机浏览器满速拉回 → `rpgv colab-web import-bundle`（或 Web Studio / MCP）一键校验导入本地数据库与 `audio/`！
+- **📊 三端实时进度可视化（不再只能靠 AI Agent 查询）**：
+  - **Web Studio 实时合成监控台 (`rpgv ui`)**：第 5 步顶部与全局 TopBar 自动展示进度条、成功/失败数、实时速率（句/秒）、RTF 倍率、预计剩余时间（ETA）、已产分片体积与 **SVG 吞吐趋势折线图**；**即使任务由命令行或 AI Agent 发起，打开 `http://127.0.0.1:8765` 也会自动同步实时进度**，Drive 打包完成后弹出绿色停计费提示。
+  - **Colab Notebook 单元格直显**：桥接脚本每 15 秒在 Colab 单元格内打印进度条、速率、RTF、分片数与 ETA，完工输出醒目的 `DRIVE_EXPORT_OK` 与停计费提醒。
+  - **CLI 终端实时刷新**：`rpgv colab-web synth` 终端同步滚动输出进度条与 ETA。
 
 ```bash
 # 1. 打印（或在 Web Studio 一键复制）单单元格 Colab Web 启动代码（大任务推荐加 --drive-offload 自动挂载 Drive）

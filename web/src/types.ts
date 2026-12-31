@@ -304,8 +304,15 @@ export interface ColabWebStatusResponse {
     ok: number;
     fail: number;
     total: number;
+    progress_pct?: number;
     rate_lps: number;
     rtf: number;
+    eta_s?: number | null;
+    started_at?: string;
+    elapsed_s?: number;
+    parts_ready?: number;
+    parts_bytes?: number;
+    worker_alive?: boolean;
     drop_bundle_path: string;
     drive_out_dir?: string;
     drive_export_path?: string;

@@ -6,7 +6,15 @@ import { NewProjectModal } from "./components/NewProjectModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { TopBar } from "./components/TopBar";
 import { useStudioEvents } from "./hooks/useStudioEvents";
-import type { CloudStatus, JobRecord, Speaker, StageKey, WorkspaceListItem, WorkspaceOverview } from "./types";
+import type {
+  CloudStatus,
+  ColabWebStatusResponse,
+  JobRecord,
+  Speaker,
+  StageKey,
+  WorkspaceListItem,
+  WorkspaceOverview,
+} from "./types";
 import { AnalyzeView } from "./views/AnalyzeView";
 import { AuditionView } from "./views/AuditionView";
 import { CastRosterView } from "./views/CastRosterView";
@@ -23,6 +31,7 @@ export function App() {
   const [actionError, setActionError] = useState<string>("");
   const [stoppingCloud, setStoppingCloud] = useState(false);
   const [cloud, setCloud] = useState<CloudStatus>({ active: false, state: null });
+  const [cwLiveJob, setCwLiveJob] = useState<ColabWebStatusResponse["job"]>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [logsByJob, setLogsByJob] = useState<Record<string, string[]>>({});
   const [showNewModal, setShowNewModal] = useState(false);
@@ -259,6 +268,29 @@ export function App() {
 
   const runningJobsCount = jobs.filter((j) => j.status === "running" || j.status === "cancelling").length;
 
+  // Lightweight cross-stage Colab Web live status sync so TopBar displays CLI/Agent/UI progress on any stage.
+  useEffect(() => {
+    if (!activeSlug) {
+      setCwLiveJob(null);
+      return;
+    }
+    let cancelled = false;
+    const pollCw = () => {
+      api
+        .getColabWebStatus(activeSlug)
+        .then((res) => {
+          if (!cancelled) setCwLiveJob(res.job);
+        })
+        .catch(() => {});
+    };
+    pollCw();
+    const id = window.setInterval(pollCw, 6000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeSlug]);
+
   // Polling fallback when SSE is disconnected/reconnecting or while active jobs are running.
   useEffect(() => {
     if (sseStatus === "reconnecting") {
@@ -328,6 +360,7 @@ export function App() {
         overview={overview}
         stage={stage}
         cloud={cloud}
+        colabWebJob={cwLiveJob}
         runningJobsCount={runningJobsCount}
         onSelectWorkspace={handleSelectWorkspace}
         onSelectStage={setStage}

@@ -12,7 +12,7 @@ import {
   Users,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { CloudStatus, StageKey, WorkspaceListItem, WorkspaceOverview } from "../types";
+import type { CloudStatus, ColabWebStatusResponse, StageKey, WorkspaceListItem, WorkspaceOverview } from "../types";
 
 interface TopBarProps {
   workspaces: WorkspaceListItem[];
@@ -20,6 +20,7 @@ interface TopBarProps {
   overview: WorkspaceOverview | null;
   stage: StageKey;
   cloud: CloudStatus;
+  colabWebJob?: ColabWebStatusResponse["job"];
   runningJobsCount: number;
   onSelectWorkspace: (slug: string) => void;
   onSelectStage: (stage: StageKey) => void;
@@ -43,6 +44,7 @@ export function TopBar({
   overview,
   stage,
   cloud,
+  colabWebJob,
   runningJobsCount,
   onSelectWorkspace,
   onSelectStage,
@@ -107,6 +109,40 @@ export function TopBar({
         </div>
 
         <div className="flex items-center gap-2">
+          {/* Live Plan E Colab Web progress pill (works even for CLI / Agent launched runs!) */}
+          {colabWebJob &&
+            (["running", "uploading", "waiting_browser_drop", "awaiting_bundle_import"].includes(colabWebJob.state)) && (
+              <button
+                type="button"
+                onClick={() => onSelectStage("synth")}
+                title="点击直达第 5 步实时合成监控仪表盘"
+                className={`flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                  colabWebJob.state === "awaiting_bundle_import"
+                    ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                    : "border-violet-400/50 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25"
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    colabWebJob.state === "awaiting_bundle_import"
+                      ? "bg-emerald-400"
+                      : "animate-pulse bg-violet-400"
+                  }`}
+                />
+                {colabWebJob.state === "awaiting_bundle_import" ? (
+                  <span>Drive 离线包就绪 · 点击导入</span>
+                ) : (
+                  <span className="font-mono">
+                    Colab Web{" "}
+                    {colabWebJob.total > 0
+                      ? `${((colabWebJob.done / colabWebJob.total) * 100).toFixed(1)}%`
+                      : colabWebJob.state}
+                    {colabWebJob.rtf > 0 ? ` · ${colabWebJob.rtf.toFixed(0)}×` : ""}
+                  </span>
+                )}
+              </button>
+            )}
+
           {/* Persistent TTS GPU status pill (Colab / Local GPU / External) */}
           {cloud.active && cloud.state ? (
             <div className="flex items-center gap-2 rounded-full border border-emerald-500/35 bg-emerald-500/10 py-1 pr-1.5 pl-3 text-xs">
