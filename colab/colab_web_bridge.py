@@ -986,6 +986,8 @@ def main() -> None:
         raise
 
     lock = threading.Lock()
+    abort_event = threading.Event()
+    first_err_msg = [""]
     buf_results: list[dict] = []
     buf_files: list[tuple[str, bytes]] = []
     part_idx = 0
@@ -1022,6 +1024,8 @@ def main() -> None:
 
     def _synth_one(idx_item: tuple[int, dict]) -> None:
         nonlocal done_cnt, ok_cnt, fail_cnt, total_audio_ms
+        if abort_event.is_set():
+            return
         idx, it = idx_item
         port = ports[idx % len(ports)]
         dk = str(it["dedup_key"])
@@ -1068,6 +1072,14 @@ def main() -> None:
             ogg_bytes, dur_ms = _encode_wav_bytes_to_ogg(wav_bytes, quality)
             rec = {"dedup_key": dk, "ok": True, "relpath": rel, "duration_ms": dur_ms, "model": "v5-Small-MF"}
             file_entry = (rel, ogg_bytes)
+        except urllib.error.HTTPError as exc:
+            try:
+                ebody = exc.read().decode("utf-8", errors="replace")[:160].replace("\n", " ")
+            except Exception:
+                ebody = ""
+            rec = {"dedup_key": dk, "ok": False, "error": f"HTTPError {exc.code}: {ebody or exc.reason}"}
+            file_entry = None
+            dur_ms = 0
         except Exception as exc:
             rec = {"dedup_key": dk, "ok": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
             file_entry = None
@@ -1080,6 +1092,10 @@ def main() -> None:
                 total_audio_ms += dur_ms
             else:
                 fail_cnt += 1
+                if not first_err_msg[0]:
+                    first_err_msg[0] = str(rec.get("error") or "")
+                if done_cnt >= 32 and ok_cnt == 0 and not abort_event.is_set():
+                    abort_event.set()
             buf_results.append(rec)
             if file_entry is not None:
                 buf_files.append(file_entry)
@@ -1101,7 +1117,15 @@ def main() -> None:
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
-            list(pool.map(_synth_one, enumerate(items)))
+            futs = [pool.submit(_synth_one, pair) for pair in enumerate(items)]
+            for fut in futs:
+                if abort_event.is_set():
+                    for rem in futs:
+                        rem.cancel()
+                    raise RuntimeError(f"Fail-fast abort (0/{done_cnt} ok): {first_err_msg[0]}")
+                fut.result()
+        if abort_event.is_set():
+            raise RuntimeError(f"Fail-fast abort (0/{done_cnt} ok): {first_err_msg[0]}")
         with lock:
             _flush_part()
             el = max(0.01, time.monotonic() - t0)
@@ -1711,53 +1735,79 @@ def _bootstrap_irodori_servers(work_dir: Path, gpu_info: dict[str, Any], api_key
             if ln.startswith("MODEL_DIR="):
                 model_dir = ln.split("=", 1)[1].strip()
 
+    model_ckpt = str(Path(model_dir) / "model.safetensors")
+    tts_voices_dir = work_dir / "tts_voices"
+    tts_voices_dir.mkdir(parents=True, exist_ok=True)
+    use_model_fp16 = bool(gpu_info.get("model_fp16"))
+
     base_env = env_dl.copy()
+    base_env["HF_HUB_OFFLINE"] = "1"
+    base_env["IRODORI_HOST"] = "127.0.0.1"
     base_env["IRODORI_API_KEY"] = api_key
-    base_env["IRODORI_MODEL_DIR"] = model_dir
-    base_env["IRODORI_CHECKPOINT"] = "Aratako/Irodori-TTS-v5-Small-MF"
+    base_env["IRODORI_CHECKPOINT"] = model_ckpt
+    base_env["IRODORI_CODEC_REPO"] = "Aratako/Semantic-DACVAE-Japanese-32dim"
+    base_env["IRODORI_MODEL_PRECISION"] = "fp32" if use_model_fp16 else "bf16"
+    base_env["IRODORI_MODEL_FP16"] = "1" if use_model_fp16 else "0"
+    base_env["IRODORI_CODEC_PRECISION"] = "fp32"
+    base_env["IRODORI_CODEC_FP16"] = "1"
+    base_env["IRODORI_PRELOAD"] = "true"
+    base_env["IRODORI_VOICES_DIR"] = str(tts_voices_dir)
+    base_env["IRODORI_ALLOW_NO_REF_VOICE"] = "true"
     base_env["IRODORI_MAX_BATCH_SIZE"] = str(gpu_info["max_batch"])
     base_env["IRODORI_BATCH_WAIT_MS"] = "20" if int(gpu_info.get("vram_mib") or 0) >= 36000 else "30"
+    base_env["IRODORI_EMPTY_CACHE_INTERVAL"] = "400"
+    base_env["IRODORI_MAX_CONCURRENT_SYNTHESIS"] = "1"
+    base_env["IRODORI_DEFAULT_RESPONSE_FORMAT"] = "flac"
     base_env["IRODORI_FAST_RUNTIME"] = "1"
-    base_env["IRODORI_CODEC_PRECISION"] = "fp16"
+    base_env["IRODORI_FAST_BATCH_DP"] = "1"
+    base_env["IRODORI_FAST_REUSE_COND"] = "1"
+    base_env["IRODORI_FAST_BATCH_DECODE"] = "1" if gpu_info.get("fast_batch_decode") else "0"
     base_env["IRODORI_REF_PAD_BUCKET"] = "128"
-    if gpu_info.get("fast_batch_decode"):
-        base_env["IRODORI_FAST_BATCH_DECODE"] = "1"
+    base_env["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "1"
     base_env["NVIDIA_TF32_OVERRIDE"] = "1"
     base_env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-    if gpu_info.get("model_fp16"):
-        base_env["IRODORI_MODEL_FP16"] = "1"
-        base_env["IRODORI_CODEC_FP16"] = "1"
+
+    env_sig_src = json.dumps(
+        {k: base_env[k] for k in sorted(base_env) if k.startswith("IRODORI_")},
+        sort_keys=True,
+    )
+    env_sig = hashlib.sha256(env_sig_src.encode("utf-8")).hexdigest()[:16]
+    sig_file = work_dir / "tts_env_sig.txt"
+    prev_sig = sig_file.read_text(encoding="utf-8").strip() if sig_file.exists() else ""
 
     instances = int(gpu_info.get("instances") or 2)
     ports = [8088 + i for i in range(instances)]
-    # Reuse already-running loopback servers ONLY if authenticated /v1/audio/voices returns 200
+    # Reuse already-running loopback servers ONLY if env signature matches AND authenticated /v1/audio/voices returns 200
     already_up: list[int] = []
     stale_up: list[int] = []
-    for port in ports:
-        try:
-            r = subprocess.run(
-                [
-                    "curl", "-sS", "-m", "3", "-o", "/dev/null", "-w", "%{http_code}",
-                    "-H", f"Authorization: Bearer {api_key}",
-                    f"http://127.0.0.1:{port}/v1/audio/voices",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            code = (r.stdout or "").strip()
-            if r.returncode == 0 and code == "200":
-                already_up.append(port)
-            elif r.returncode == 0 and code in ("401", "403", "404", "405", "500"):
-                stale_up.append(port)
-        except Exception:
-            pass
-    if len(already_up) == len(ports):
-        print(f"[colab-web] Reusing {len(already_up)} authenticated Irodori-TTS server(s) on ports {already_up}", flush=True)
-        return already_up
+    if prev_sig == env_sig:
+        for port in ports:
+            try:
+                r = subprocess.run(
+                    [
+                        "curl", "-sS", "-m", "3", "-o", "/dev/null", "-w", "%{http_code}",
+                        "-H", f"Authorization: Bearer {api_key}",
+                        f"http://127.0.0.1:{port}/v1/audio/voices",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                code = (r.stdout or "").strip()
+                if r.returncode == 0 and code == "200":
+                    already_up.append(port)
+                elif r.returncode == 0 and code in ("401", "403", "404", "405", "500"):
+                    stale_up.append(port)
+            except Exception:
+                pass
+        if len(already_up) == len(ports):
+            print(f"[colab-web] Reusing {len(already_up)} preloaded authenticated Irodori-TTS server(s) on ports {already_up}", flush=True)
+            return already_up
+    else:
+        stale_up = list(ports)
     if stale_up or already_up:
-        print(f"[colab-web] Stopping stale Irodori-TTS server(s) (auth mismatch/partial: ok={already_up}, stale={stale_up})...", flush=True)
+        print(f"[colab-web] Stopping stale Irodori-TTS server(s) (sig_match={prev_sig == env_sig}, ok={already_up}, stale={stale_up})...", flush=True)
         subprocess.run(["pkill", "-f", "fast_runtime_patch.py"], capture_output=True, check=False)
-        for _ in range(15):
+        for _ in range(20):
             busy = False
             for port in ports:
                 rc = subprocess.run(["curl", "-sS", "-m", "1", f"http://127.0.0.1:{port}/health"], capture_output=True)
@@ -1767,9 +1817,11 @@ def _bootstrap_irodori_servers(work_dir: Path, gpu_info: dict[str, Any], api_key
             if not busy:
                 break
             time.sleep(0.5)
+    sig_file.write_text(env_sig, encoding="utf-8")
 
     log_dir = work_dir / "tts_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[colab-web] Preloading {len(ports)} Irodori-TTS instance(s) on ports {ports} (ckpt={Path(model_ckpt).name})...", flush=True)
     procs: dict[int, tuple[subprocess.Popen[Any], Path]] = {}
     for port in ports:
         env = base_env.copy()
@@ -1787,7 +1839,9 @@ def _bootstrap_irodori_servers(work_dir: Path, gpu_info: dict[str, Any], api_key
             )
         procs[port] = (pr, lp)
 
-    deadline = time.monotonic() + 360.0
+    t_boot = time.monotonic()
+    last_log = t_boot
+    deadline = t_boot + 360.0
     ready_ports: list[int] = []
     while time.monotonic() < deadline:
         ready_ports = []
@@ -1802,7 +1856,12 @@ def _bootstrap_irodori_servers(work_dir: Path, gpu_info: dict[str, Any], api_key
             except Exception:
                 pass
         if len(ready_ports) == len(ports):
+            print(f"[colab-web] All {len(ready_ports)}/{len(ports)} Irodori-TTS instance(s) preloaded in {time.monotonic() - t_boot:.1f}s!", flush=True)
             break
+        now = time.monotonic()
+        if now - last_log >= 10.0:
+            print(f"[colab-web] Waiting for preload: {len(ready_ports)}/{len(ports)} ready ({now - t_boot:.0f}s)...", flush=True)
+            last_log = now
         time.sleep(2.0)
     if not ready_ports:
         raise RuntimeError(f"Irodori-TTS loopback servers failed to start on ports {ports}; inspect {log_dir}")
