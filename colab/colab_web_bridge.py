@@ -765,9 +765,37 @@ def _write_bridge_worker_helper(script_path: Path) -> None:
     """Emit the lightweight loopback multi-instance TTS worker driven by the Colab Web bridge."""
     code = r'''"""Background multi-instance Irodori-TTS worker for Colab Web Bridge."""
 from __future__ import annotations
-import concurrent.futures, hashlib, io, json, os, subprocess, sys, tarfile, threading, time
+import array, concurrent.futures, hashlib, io, json, math, os, random, re, subprocess, sys, tarfile, threading, time, wave
 from pathlib import Path
 import urllib.request, urllib.error
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None
+
+_RE_INLINE_TAGS = re.compile(r"</?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>|\[[^\]]{1,80}\]")
+
+def _effective_char_len(tts_text: str) -> int:
+    plain = _RE_INLINE_TAGS.sub("", tts_text or "").strip()
+    return len(re.sub(r"\s+", "", plain))
+
+def _compute_max_seconds(tts_text: str) -> float:
+    char_len = max(1, _effective_char_len(tts_text))
+    return round(min(28.0, max(6.0, char_len * 0.50 + 4.0)), 2)
+
+def _sort_items_for_batching(items: list[dict], bucket_chars: int = 6) -> list[dict]:
+    bw = max(1, int(bucket_chars))
+    indexed = list(enumerate(items))
+    indexed.sort(
+        key=lambda pair: (
+            -(_effective_char_len(str(pair[1].get("tts_text") or "")) // bw),
+            str(pair[1].get("voice_cache_key") or pair[1].get("speaker_id") or ""),
+            -_effective_char_len(str(pair[1].get("tts_text") or "")),
+            pair[0],
+        )
+    )
+    return [it for _, it in indexed]
 
 def _atomic_json(path: Path, data: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -824,12 +852,94 @@ def _register_voice(ports: list[int], api_key: str, voice_id: str, wav_path: Pat
         if code2 not in ("200", "201", "409"):
             raise RuntimeError(f"Voice register failed on port {port} for {voice_id}: POST={code} PUT={code2}")
 
+def _trim_and_normalize_pcm16(wav_bytes: bytes) -> tuple[bytes, int, int] | None:
+    """In-memory PCM16 silence trim + -16 LUFS equivalent RMS/peak loudness match."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nch, sw, sr, nframes = wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()
+            if sw != 2 or sr <= 0 or nch <= 0 or nframes <= 0:
+                return None
+            raw_pcm = wf.readframes(nframes)
+    except Exception:
+        return None
+    if not raw_pcm:
+        return None
+    thresh = int(32767.0 * (10.0 ** (-50.0 / 20.0)))
+    lead_pad = max(1, int(sr * 0.02))
+    trail_pad = max(1, int(sr * 0.05))
+    target_rms = 10.0 ** (-17.5 / 20.0)
+    peak_ceil = 10.0 ** (-1.5 / 20.0)
+    if _np is not None:
+        samples = _np.frombuffer(raw_pcm, dtype="<i2")
+        if nch > 1:
+            samples = samples.reshape(-1, nch).mean(axis=1).astype(_np.int16)
+        if samples.size == 0:
+            return None
+        abs_s = _np.abs(samples.astype(_np.int32))
+        if int(abs_s.max()) == 0:
+            return samples.tobytes(), sr, max(100, int(round(samples.size * 1000.0 / sr)))
+        nz = _np.flatnonzero(abs_s >= thresh)
+        if nz.size > 0:
+            s_i = max(0, int(nz[0]) - lead_pad)
+            e_i = min(samples.size, int(nz[-1]) + 1 + trail_pad)
+            if e_i > s_i:
+                samples = samples[s_i:e_i]
+        f = samples.astype(_np.float32) / 32768.0
+        peak_f = float(_np.max(_np.abs(f)))
+        if peak_f < 1e-6:
+            return samples.tobytes(), sr, max(100, int(round(samples.size * 1000.0 / sr)))
+        rms_f = float(_np.sqrt(_np.mean(f * f)))
+        gain = min((target_rms / max(rms_f, 1e-5)) if rms_f > 1e-5 else 1.0, peak_ceil / peak_f, 6.0)
+        f_out = _np.clip(f * gain, -peak_ceil, peak_ceil)
+        return (f_out * 32767.0).astype("<i2").tobytes(), sr, max(100, int(round(f_out.size * 1000.0 / sr)))
+    arr = array.array("h")
+    arr.frombytes(raw_pcm)
+    if nch > 1:
+        arr = array.array("h", (int(sum(arr[i : i + nch]) / nch) for i in range(0, len(arr) - nch + 1, nch)))
+    n = len(arr)
+    if n == 0:
+        return None
+    s_i, e_i = 0, n
+    for i in range(n):
+        if abs(arr[i]) >= thresh:
+            s_i = max(0, i - lead_pad)
+            break
+    for i in range(n - 1, -1, -1):
+        if abs(arr[i]) >= thresh:
+            e_i = min(n, i + 1 + trail_pad)
+            break
+    if e_i > s_i:
+        arr = arr[s_i:e_i]
+    n = len(arr)
+    peak_i = max((abs(v) for v in arr), default=0)
+    if peak_i == 0:
+        return arr.tobytes(), sr, max(100, int(round(n * 1000.0 / sr)))
+    peak_f = peak_i / 32768.0
+    rms_f = math.sqrt(sum((v / 32768.0) ** 2 for v in arr) / max(1, n))
+    gain = min((target_rms / max(rms_f, 1e-5)), peak_ceil / peak_f, 6.0)
+    max_lim = int(peak_ceil * 32767.0)
+    out_arr = array.array("h", (max(-max_lim, min(max_lim, int(v * gain))) for v in arr))
+    return out_arr.tobytes(), sr, max(100, int(round(len(out_arr) * 1000.0 / sr)))
+
 def _encode_wav_bytes_to_ogg(wav_bytes: bytes, quality: str) -> tuple[bytes, int]:
     ar = "44100" if quality == "high" else "24000"
     q = "5" if quality == "high" else "3"
+    parsed = _trim_and_normalize_pcm16(wav_bytes)
+    if parsed is not None:
+        pcm_bytes, src_sr, dur_ms = parsed
+        p = subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+             "-f", "s16le", "-ar", str(src_sr), "-ac", "1", "-i", "pipe:0",
+             "-ar", ar, "-ac", "1", "-c:a", "libvorbis", "-q:a", q, "-f", "ogg", "pipe:1"],
+            input=pcm_bytes,
+            capture_output=True,
+            check=False,
+        )
+        if p.returncode == 0 and len(p.stdout) >= 256:
+            return p.stdout, dur_ms
     p = subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-f", "wav", "-i", "pipe:0",
-         "-af", "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05",
+        ["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0",
+         "-af", "silenceremove=start_periods=1:start_threshold=-50dB:start_duration=0.02,loudnorm=I=-16:TP=-1.5:LRA=11",
          "-ar", ar, "-ac", "1", "-c:a", "libvorbis", "-q:a", q, "-f", "ogg", "pipe:1"],
         input=wav_bytes,
         capture_output=True,
@@ -837,14 +947,13 @@ def _encode_wav_bytes_to_ogg(wav_bytes: bytes, quality: str) -> tuple[bytes, int
     )
     if p.returncode != 0 or len(p.stdout) < 256:
         raise RuntimeError(f"ffmpeg encode failed rc={p.returncode}")
-    # Rough duration estimate from PCM16 48kHz WAV header/data length
     dur_ms = max(100, int(max(0, len(wav_bytes) - 44) / (48000 * 2) * 1000))
     return p.stdout, dur_ms
 
 def main() -> None:
     cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     payload = json.loads(Path(cfg["payload_path"]).read_text(encoding="utf-8"))
-    items = payload["items"]
+    items = _sort_items_for_batching(payload["items"])
     voices_dir = Path(cfg["voices_dir"])
     parts_dir = Path(cfg["parts_dir"])
     prog_path = Path(cfg["progress_path"])
@@ -919,7 +1028,10 @@ def main() -> None:
         sid = str(it["speaker_id"])
         vk = str(it.get("voice_cache_key") or sid)
         rel = f"{sid}/{dk}.ogg"
-        irodori_opts: dict = {}
+        irodori_opts: dict = {
+            "seed": random.randint(1000, 9_999_999),
+            "max_seconds": _compute_max_seconds(it["tts_text"]),
+        }
         sc = str(it.get("style_caption") or "").strip()
         if sc:
             irodori_opts["style_caption"] = sc
@@ -930,15 +1042,29 @@ def main() -> None:
             "response_format": "wav",
             "irodori": irodori_opts,
         }, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/audio/speech",
-            data=body,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-            method="POST",
-        )
+        last_exc: Exception | None = None
+        wav_bytes = b""
+        for att in range(3):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{ports[(idx + att) % len(ports)]}/v1/audio/speech",
+                data=body,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    wav_bytes = resp.read()
+                if len(wav_bytes) >= 256:
+                    last_exc = None
+                    break
+                last_exc = RuntimeError("empty_response")
+            except Exception as exc:
+                last_exc = exc
+            if att < 2:
+                time.sleep(0.3 * (att + 1))
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                wav_bytes = resp.read()
+            if last_exc is not None:
+                raise last_exc
             ogg_bytes, dur_ms = _encode_wav_bytes_to_ogg(wav_bytes, quality)
             rec = {"dedup_key": dk, "ok": True, "relpath": rel, "duration_ms": dur_ms, "model": "v5-Small-MF"}
             file_entry = (rel, ogg_bytes)
@@ -1604,18 +1730,43 @@ def _bootstrap_irodori_servers(work_dir: Path, gpu_info: dict[str, Any], api_key
 
     instances = int(gpu_info.get("instances") or 2)
     ports = [8088 + i for i in range(instances)]
-    # Reuse already-running healthy loopback servers on restart (instant 0s boot!)
+    # Reuse already-running loopback servers ONLY if authenticated /v1/audio/voices returns 200
     already_up: list[int] = []
+    stale_up: list[int] = []
     for port in ports:
         try:
-            r = subprocess.run(["curl", "-sS", "-m", "2", f"http://127.0.0.1:{port}/health"], capture_output=True, text=True)
-            if r.returncode == 0 and r.stdout.strip().startswith("{"):
+            r = subprocess.run(
+                [
+                    "curl", "-sS", "-m", "3", "-o", "/dev/null", "-w", "%{http_code}",
+                    "-H", f"Authorization: Bearer {api_key}",
+                    f"http://127.0.0.1:{port}/v1/audio/voices",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            code = (r.stdout or "").strip()
+            if r.returncode == 0 and code == "200":
                 already_up.append(port)
+            elif r.returncode == 0 and code in ("401", "403", "404", "405", "500"):
+                stale_up.append(port)
         except Exception:
             pass
     if len(already_up) == len(ports):
-        print(f"[colab-web] Reusing {len(already_up)} live Irodori-TTS server(s) on ports {already_up}", flush=True)
+        print(f"[colab-web] Reusing {len(already_up)} authenticated Irodori-TTS server(s) on ports {already_up}", flush=True)
         return already_up
+    if stale_up or already_up:
+        print(f"[colab-web] Stopping stale Irodori-TTS server(s) (auth mismatch/partial: ok={already_up}, stale={stale_up})...", flush=True)
+        subprocess.run(["pkill", "-f", "fast_runtime_patch.py"], capture_output=True, check=False)
+        for _ in range(15):
+            busy = False
+            for port in ports:
+                rc = subprocess.run(["curl", "-sS", "-m", "1", f"http://127.0.0.1:{port}/health"], capture_output=True)
+                if rc.returncode == 0:
+                    busy = True
+                    break
+            if not busy:
+                break
+            time.sleep(0.5)
 
     log_dir = work_dir / "tts_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
