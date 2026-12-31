@@ -1,7 +1,7 @@
 # 🎙️ RPGMaker-Voice
 
 **面向 RPG Maker（XP / VX / VX Ace / MV / MZ）的全流程 AI 配音工作台、CLI 与 MCP 服务。**  
-基于 [Aratako/Irodori-TTS v5](https://github.com/Aratako/Irodori-TTS-Server)（`v5-Small` 选角锁声 + `v5-Small-MF` 4 步高速全量合成），**原生支持四大算力渠道并可多节点零重复并行**：**本地 NVIDIA 显卡**、**AutoDL / 任意 SSH 云端高速显卡（RTX 4090 实测 115×–169× RTF，~¥2/小时）**、**免费 Kaggle 双卡 T4×2（每周 30h 免费）**、以及 **Google Colab（L4 / A100 / G4）**；配套可视化 Web Studio、0-Token 蒸馏场景导演防跳戏语气标注、非破坏性游戏注入与 Galgame 风格主角独立静音开关。
+基于 [Aratako/Irodori-TTS v5](https://github.com/Aratako/Irodori-TTS-Server)（`v5-Small` 选角锁声 + `v5-Small-MF` 4 步高速全量合成），**原生支持五大算力渠道并可多节点零重复并行**：**本地 NVIDIA 显卡**、**AutoDL / 任意 SSH 云端高速显卡（RTX 4090 实测 115×–169× RTF，~¥2/小时）**、**免费 Kaggle 双卡 T4×2（每周 30h 免费）**、**Google Colab CLI（L4 / A100 / G4）**、以及 **Google Colab Web 高速桥接 + Drive 算传解耦（A100-80GB `8×32 + BDec=1` 满血实测提速 +24%）**；配套可视化 Web Studio、0-Token 蒸馏场景导演防跳戏语气标注、非破坏性游戏注入与 Galgame 风格主角独立静音开关。
 
 > **End-to-end AI voice-acting studio, CLI & MCP server for RPG Maker games.** Supports **Local NVIDIA GPUs (12GB+ VRAM)**, **AutoDL / Generic SSH Linux GPUs (RTX 4090 empirically 115×–169× RTF, ~¥2/hr)**, **Free Kaggle Dual-T4 (`T4×2`, 30h/week)**, and **Google Colab GPUs (L4 / A100 / G4)** running concurrently with zero duplicate synthesis via SQLite shard leasing, distilled 0-Token Scene Director emotion tagging, non-destructive MV/MZ/VX Ace injection, and an in-game protagonist voice mute toggle (`F5` + Sound Config UI).
 
@@ -105,7 +105,12 @@ python -m rpgv ui
 | **AutoDL / SSH RTX 4090** | **~¥2.0 / 小时** | **`25–33 句/秒`（`115×–169× RTF`）** | `4×12` 多实例 + `bf16/fp16` + 4 路 Opus 快传 + 流式拉包 | **🔥 万句~数十万句重型 RPG 首选（17万句≈2h / ¥4）** |
 | **Kaggle 双卡 T4×2** | **每周 30h 免费** | **`5.88 句/秒`（`34.1× RTF`）** | `4×12` 双卡原生 `fp16/fp16` Tensor Core | 零成本主力、合盖离线跑、免费场景导演 |
 | **Colab L4 (24GB)** | ~1.7 CU/hr | **`6.58 句/秒`（`38.0× RTF`）** | `3×12` + `bf16/fp16`（较上游基线 **2.79×**） | 交互式选角试听 + 中等规模合成 |
-| **Colab A100-40GB** | ~5.4 CU/hr | **`~10–15 句/秒`（`~62× RTF`）** | `3×16` + `bf16/fp16` | 注：Colab Web 端 Cloudflare 隧道限速 ~0.11 MiB/s，大批量拉取优先用 CLI / AutoDL |
+| **Colab A100-80GB** | ~10–15 CU/hr | **`14–19 句/秒`（`93×–115× RTF`）** | `8×32` + `BDec=1`（39.9GB 显存，较 `4×16` **+24%**） | 3.6万句实测 `93.3×` (`4×16`)；推荐「GPU 写 Drive → 秒关机 → 本地/低价 CPU 拉回」绕开隧道限速 |
+
+> [!TIP]
+> **Colab 高卡实用技巧（实测经验）**：
+> 1. **算传解耦省点数**：Colab Web 端的 Cloudflare 免费隧道出口限速 ~`0.11 MB/s`，切勿让昂贵的 A100 空等下载！推荐 **GPU 算完每片直接写入 Google Drive → 完工立刻断连 A100**，再由本地浏览器或并行挂载一个极低价 Colab CPU 实例（~`0.07 CU/hr`）同步拉回。
+> 2. **为什么 RTX 4090（`115–169×`）实测快过 A100-80GB（`93–115×`）？** `v5-Small-MF` 仅 0.5B 参数（`4×16` 只占 `15.4 GB`），Diffusion 多步小矩阵推理更吃高主频（4090 Ada `2.52 GHz` + `72 MB` L2 vs A100 Ampere `1.41 GHz` + `40 MB` L2）；开启 **`8×32 + IRODORI_FAST_BATCH_DECODE=1`** 可将 A100-80GB 显存利用推至 `39.9 GB` 并提速 **`+24%`**。
 
 ### 🎮 消费级显卡配音速度对照表（以 RTX 4090 实测为锚点）
 
@@ -215,6 +220,45 @@ rpgv cloud synth-remote my_game --gpu-chain L4 --order asc
 # 务必确认停机停止计费
 rpgv cloud stop
 ```
+
+### 方案 E：Google Colab Web 高速桥接 + Drive 算传解耦（🔥 网页端高优抢 A100 / G4 主力方案 · 全栈接入 CLI / REST / Web UI / MCP）
+
+网页端 Colab Web 抢 A100 / G4 的优先级显著高于 `colab-cli`（**实战技巧：选 G4 常自动回退到 A100 而非 L4**），但裸用单条 `trycloudflare.com` 上传原始 WAV 会撞 100 MB 上限，且回传 GB 级音频会被 Cloudflare 限速在 ~`0.11 MB/s` 导致昂贵 GPU 空转烧 CU。内置的 **`rpgv colab-web`**（方案 E）已实现 **CLI + REST + Web Studio UI + MCP 全栈打通**，彻底解决上传、算力与回传三大瓶颈：
+- **满血 GPU 自动调优**：检测到 A100-80GB / G4 自动启 **`8×32 conc=256 + IRODORI_FAST_BATCH_DECODE=1`**（实测 `39.9 GB` 显存、较 `4×16` 再提速 **`+24%`**）；A100-40GB 自动启 **`4×32 + BDec=1`**；L4/T4 保持 Pareto 最优配比。
+- **上传体积骤降 5.6×–10× + 浏览器直传兜底 (`browser-drop`)**：仅编码当前分片缺失的角色参考音为 48kHz 128kbps Opus（`<spk>_<sha12>` 哈希去重零重传）+ gzip 台词，经 **N 路 `cloudflared --protocol http2`** 4 MiB SHA256 分片断点续传；若隧道仍慢，可切 `--upload-mode browser-drop` 拖 1 个紧凑 `.tar` 进 `/content/rpgv_drop/` 直走 Google GCP 边缘。
+- **🔥 Google Drive 算传解耦（`--download-mode drive`，大任务强烈推荐省 CU）**：GPU 合成完毕后 **~15 秒直接打包成 `rpgv_export_<job_id>.tar` 写入 Google Drive → 立刻断开并删除 Colab 运行时停计费** → 本机浏览器满速拉回 → `rpgv colab-web import-bundle`（或 Web Studio / MCP）一键校验导入本地数据库与 `audio/`！
+
+```bash
+# 1. 打印（或在 Web Studio 一键复制）单单元格 Colab Web 启动代码（大任务推荐加 --drive-offload 自动挂载 Drive）
+rpgv colab-web cell --tunnels 3 --protocol http2 --drive-offload
+
+# 2. 把 Colab 输出的 COLAB_WEB_TOKEN 写入当前终端环境变量（不落盘）
+# PowerShell: $env:COLAB_WEB_TOKEN = "粘贴Token"
+# Bash:       export COLAB_WEB_TOKEN="粘贴Token"
+
+# 3. 探测 GPU、BDec 加速、Drive 挂载、缓存音色数与每条隧道延迟
+rpgv colab-web probe --urls "https://a.trycloudflare.com,https://b.trycloudflare.com,https://c.trycloudflare.com"
+
+# 4. 启动合成：
+#    方式 A（大任务省 CU 推荐）：--download-mode drive，GPU 算完即打包进 Drive 并提示立即关机
+rpgv colab-web synth my_game --urls "https://a.trycloudflare.com,https://b.trycloudflare.com,https://c.trycloudflare.com" --download-mode drive --shard-size 0 --order asc
+#    方式 B（中小任务全自动流式回传）：--download-mode tunnel（支持 Range 206 断点续传；如需浏览器直传上传加 --upload-mode browser-drop）
+rpgv colab-web synth my_game --urls "https://a.trycloudflare.com,https://b.trycloudflare.com,https://c.trycloudflare.com" --download-mode tunnel --shard-size 0 --order asc
+
+# 5. （可选应急逃生）若以 tunnel 模式启动但回传过慢，随时将远端已完成分片一键转存至 Drive 并关机
+rpgv colab-web export-drive my_game
+
+# 6. 从 Google Drive 浏览器高速下载 rpgv_export_xxx.tar 到本地后，一键校验导入数据库与 audio/（自动释放租约）
+rpgv colab-web import-bundle my_game "E:\Downloads\rpgv_export_xxx.tar"
+
+# 7. 中途安全停止（先确认杀死远端进程再释放租约；完成后务必在 Colab 网页断开并删除运行时停计费）
+rpgv colab-web stop my_game
+```
+
+> **全栈入口一览**：
+> - **Web Studio**：第 5 步「方案 E · Colab Web 高速桥接」卡片（一键复制带 Drive 挂载的 Cell、探测隧道、切换隧道/Drive 解耦回传、紧急转存 Drive、以及底部「离线包一键导入」）。
+> - **REST API**：`GET /api/colab-web/cell`、`GET /api/colab-web/status`、`POST /api/colab-web/probe`、`POST /api/workspaces/{slug}/colab-web/{pack,synth,export-drive,import-bundle,stop}`。
+> - **MCP (`cloud_control`)**：`colab_web_cell`、`colab_web_probe`、`colab_web_pack`、`colab_web_status`、`colab_web_export_drive`、`colab_web_import_bundle`、`colab_web_stop`。
 
 ---
 

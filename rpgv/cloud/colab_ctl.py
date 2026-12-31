@@ -28,12 +28,12 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
     "G4": {
         "colab_gpu": "G4",
         "high_mem": False,
-        "max_batch": 36,
-        "server_instances": 3,
-        "instance_batch": 28,
-        "batch_wait_ms": 30,
-        "empty_cache_interval": 300,
-        "synth_concurrency": 96,
+        "max_batch": 32,
+        "server_instances": 8,
+        "instance_batch": 32,
+        "batch_wait_ms": 20,
+        "empty_cache_interval": 400,
+        "synth_concurrency": 256,
         "cast_concurrency": 12,
         "chunk_size": 1200,
         "ffmpeg_workers": 12,
@@ -41,19 +41,21 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "micro_part_lines": 120,
         "codec_precision": "fp16",
         "fast_runtime": True,
+        "fast_batch_decode": True,
         "ref_pad_bucket": 128,
         "new_timeout": 180,
     },
     # NVIDIA A100 80GB SXM4 (80GB HBM2e, Colab `--gpu A100 --high-mem`)
+    # Empirically tuned on 600-line controlled sweep: 8x32 + fast_batch_decode=1 (+24% vs 4x16, 39.9GB VRAM, 0 fail)
     "A100-80GB": {
         "colab_gpu": "A100",
         "high_mem": True,
-        "max_batch": 40,
-        "server_instances": 2,
-        "instance_batch": 28,
-        "batch_wait_ms": 35,
-        "empty_cache_interval": 300,
-        "synth_concurrency": 80,
+        "max_batch": 32,
+        "server_instances": 8,
+        "instance_batch": 32,
+        "batch_wait_ms": 20,
+        "empty_cache_interval": 400,
+        "synth_concurrency": 256,
         "cast_concurrency": 12,
         "chunk_size": 1000,
         "ffmpeg_workers": 12,
@@ -61,19 +63,21 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "micro_part_lines": 120,
         "codec_precision": "fp16",
         "fast_runtime": True,
+        "fast_batch_decode": True,
         "ref_pad_bucket": 128,
         "new_timeout": 300,
     },
     # NVIDIA A100 40GB SXM4 (40GB HBM2e, Colab `--gpu A100` Standard)
+    # Empirically tuned: 4x32 + fast_batch_decode=1 (~20-24GB VRAM, +12-18% vs 4x16, low CPU load)
     "A100-40GB": {
         "colab_gpu": "A100",
         "high_mem": False,
-        "max_batch": 28,
-        "server_instances": 2,
-        "instance_batch": 20,
-        "batch_wait_ms": 40,
-        "empty_cache_interval": 200,
-        "synth_concurrency": 64,
+        "max_batch": 32,
+        "server_instances": 4,
+        "instance_batch": 32,
+        "batch_wait_ms": 20,
+        "empty_cache_interval": 400,
+        "synth_concurrency": 160,
         "cast_concurrency": 8,
         "chunk_size": 800,
         "ffmpeg_workers": 10,
@@ -81,6 +85,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "micro_part_lines": 100,
         "codec_precision": "fp16",
         "fast_runtime": True,
+        "fast_batch_decode": True,
         "ref_pad_bucket": 128,
         "new_timeout": 300,
     },
@@ -88,12 +93,12 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
     "A100": {
         "colab_gpu": "A100",
         "high_mem": False,
-        "max_batch": 28,
-        "server_instances": 2,
-        "instance_batch": 20,
-        "batch_wait_ms": 40,
-        "empty_cache_interval": 200,
-        "synth_concurrency": 64,
+        "max_batch": 32,
+        "server_instances": 4,
+        "instance_batch": 32,
+        "batch_wait_ms": 20,
+        "empty_cache_interval": 400,
+        "synth_concurrency": 160,
         "cast_concurrency": 8,
         "chunk_size": 800,
         "ffmpeg_workers": 10,
@@ -101,6 +106,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "micro_part_lines": 100,
         "codec_precision": "fp16",
         "fast_runtime": True,
+        "fast_batch_decode": True,
         "ref_pad_bucket": 128,
         "new_timeout": 300,
     },
@@ -384,6 +390,26 @@ def _require_colab() -> str:
 def _colab_env() -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
+    # On Windows, Python urllib3/websockets reads bare `host:port` from the registry as
+    # `https://host:port` (TLS-in-TLS -> SSLEOFError). Normalize to explicit `http://` when unset.
+    if os.name == "nt" and not (env.get("HTTPS_PROXY") or env.get("https_proxy")):
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as k:
+                enabled, _ = winreg.QueryValueEx(k, "ProxyEnable")
+                server, _ = winreg.QueryValueEx(k, "ProxyServer")
+                if int(enabled) == 1 and isinstance(server, str) and server.strip():
+                    raw = server.strip()
+                    if "=" not in raw:
+                        proxy_url = raw if "://" in raw else f"http://{raw}"
+                        for var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                            env.setdefault(var, proxy_url)
+        except Exception:
+            pass
     return env
 
 
@@ -760,7 +786,7 @@ def start_gpu_server(
             "codec_precision": eff_codec_prec,
             "model_fp16": bool(prof.get("model_fp16", False)) if mode == "synth" else False,
             "fast_runtime": use_fast_rt,
-            "fast_batch_decode": False,
+            "fast_batch_decode": bool(prof.get("fast_batch_decode", False)) if mode == "synth" else False,
             "ref_pad_bucket": int(prof.get("ref_pad_bucket", 128)),
             "skip_tunnel": skip_tunnel,
             "hf_token": _load_hf_token(),

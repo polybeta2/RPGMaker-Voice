@@ -45,6 +45,19 @@ from rpgv.cloud.colab_ctl import (
     stop_gpu_server,
     stop_single_session,
 )
+from rpgv.cloud.colab_web_ctl import (
+    DEFAULT_CHECKPOINT_LINES as COLAB_WEB_DEFAULT_CHECKPOINT_LINES,
+    DEFAULT_DRIVE_OUT_DIR as COLAB_WEB_DEFAULT_DRIVE_OUT_DIR,
+    _collect_required_voices as _cw_collect_voices,
+    export_colab_web_drive,
+    generate_colab_web_cell,
+    get_colab_web_job_status,
+    import_colab_web_bundle,
+    pack_browser_drop_bundle,
+    probe_colab_web,
+    run_colab_web_synthesis,
+    stop_colab_web_worker,
+)
 from rpgv.cloud.gpu_sniper import parse_gpu_chain, run_gpu_sniper
 from rpgv.cloud.kaggle_ctl import (
     cleanup_kaggle_director,
@@ -2294,6 +2307,293 @@ def cmd_autodl_stop(slug: str, ssh_cmd: str, host: str, port: int, user: str, pa
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         if isinstance(res, dict) and res.get("ok") is False:
             raise click.ClickException(str(res.get("error") or "Failed to stop remote AutoDL worker."))
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        db.close()
+
+
+@main.group("colab-web")
+def grp_colab_web() -> None:
+    """High-Speed Google Colab Web Bridge (Multi-Tunnel HTTP/2 + Chunked Opus Upload + Browser-Drop)."""
+
+
+@grp_colab_web.command("cell")
+@click.option("--tunnels", default=3, show_default=True, type=click.IntRange(1, 4), help="Number of parallel cloudflared HTTP/2 tunnels.")
+@click.option("--protocol", type=click.Choice(["http2", "quic"]), default="http2", show_default=True)
+@click.option("--drive-offload", is_flag=True, help="Mount Google Drive in the cell for compute-egress decoupling (GPU -> Drive -> stop GPU -> local browser pull).")
+@click.option("--drive-out-dir", default=COLAB_WEB_DEFAULT_DRIVE_OUT_DIR, show_default=True, help="Drive folder where exported audio bundles are written.")
+@click.option("--output", "out_path", default="", help="Optional file path to save the cell script instead of printing.")
+def cmd_colab_web_cell(tunnels: int, protocol: str, drive_offload: bool, drive_out_dir: str, out_path: str) -> None:
+    """Print (or save) the 1-cell Python launcher to paste into Google Colab Web."""
+    cell = generate_colab_web_cell(
+        tunnels=tunnels,
+        protocol=protocol,  # type: ignore[arg-type]
+        drive_offload=drive_offload,
+        drive_out_dir=drive_out_dir,
+    )
+    if out_path.strip():
+        Path(out_path).write_text(cell, encoding="utf-8")
+        click.echo(f"[ok] Saved Colab Web launcher cell to {out_path}")
+    else:
+        click.echo(cell)
+
+
+@grp_colab_web.command("probe")
+@click.option("--urls", required=True, help="Comma-separated COLAB_WEB_URLS printed by the Colab Web cell.")
+@click.option("--token", default="", envvar="COLAB_WEB_TOKEN", help="Bridge token (prefer COLAB_WEB_TOKEN env var).")
+def cmd_colab_web_probe(urls: str, token: str) -> None:
+    """Probe Colab Web bridge GPU, cached voices, and per-tunnel latency."""
+    _warn_secret_argv("token", "COLAB_WEB_TOKEN")
+    if not token:
+        token = click.prompt("COLAB_WEB_TOKEN", hide_input=True)
+    try:
+        res = probe_colab_web(urls=urls, token=token)
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok"):
+            raise click.ClickException("No healthy Colab Web tunnel responded.")
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@grp_colab_web.command("status")
+@click.argument("slug")
+def cmd_colab_web_status(slug: str) -> None:
+    """Show Colab Web synthesis job state and active SQLite leases for SLUG."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = get_colab_web_job_status(ws, db=db)
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+@grp_colab_web.command("pack")
+@click.argument("slug")
+@click.option("--shard-size", default=0, show_default=True, type=int, help="Lines to include (0 = all pending).")
+@click.option("--order", type=click.Choice(["asc", "desc"]), default="asc", show_default=True)
+@click.option("--audio-quality", type=click.Choice(["balanced", "high"]), default="balanced", show_default=True)
+@click.option("--tier", "tier_filter", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--output", "out_path", default="", help="Optional output .tar path.")
+def cmd_colab_web_pack(
+    slug: str,
+    shard_size: int,
+    order: str,
+    audio_quality: str,
+    tier_filter: str,
+    scene_filter: str,
+    out_path: str,
+) -> None:
+    """Pack a compact Opus+gzip browser-drop bundle to drag directly into Colab Web /content/rpgv_drop/."""
+    ws, _, db = _load_ws(slug)
+    try:
+        groups = db.get_pending_synth_groups(
+            limit=None,
+            require_locked_voice=True,
+            tier_filter=None if tier_filter == "all" else tier_filter,
+            scene_filter=scene_filter,
+        )
+        if order == "desc":
+            groups.reverse()
+        if shard_size > 0:
+            groups = groups[:shard_size]
+        if not groups:
+            raise click.ClickException("No pending lines ready for packing.")
+        speaker_ids = {str(g["speaker_id"]) for g in groups}
+        req_voices = _cw_collect_voices(db, ws, speaker_ids)
+        items = [
+            {
+                "dedup_key": str(g["dedup_key"]),
+                "speaker_id": str(g["speaker_id"]),
+                "voice_cache_key": req_voices[str(g["speaker_id"])][0],
+                "tts_text": str(g["tts_text"] or g["jp_text"] or ""),
+                "style_caption": str(g["style_caption"] or ""),
+            }
+            for g in groups
+        ]
+        info = pack_browser_drop_bundle(
+            db,
+            ws,
+            items=items,
+            required_voices=req_voices,
+            job_id=f"pack_{slug[:8]}",
+            audio_quality=audio_quality,
+            out_path=Path(out_path) if out_path.strip() else None,
+            log_fn=lambda m: click.echo(m, err=True),
+        )
+        click.echo(json.dumps(info, ensure_ascii=False, indent=2))
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        db.close()
+
+
+@grp_colab_web.command("synth")
+@click.argument("slug")
+@click.option("--urls", required=True, help="Comma-separated COLAB_WEB_URLS from the Colab Web cell.")
+@click.option("--token", default="", envvar="COLAB_WEB_TOKEN", help="Bridge token (prefer COLAB_WEB_TOKEN env var).")
+@click.option("--upload-mode", type=click.Choice(["tunnel", "browser-drop"]), default="tunnel", show_default=True)
+@click.option("--download-mode", type=click.Choice(["tunnel", "drive"]), default="tunnel", show_default=True, help="'drive' bundles output to Google Drive so you can disconnect GPU immediately and pull via browser.")
+@click.option("--drive-out-dir", default=COLAB_WEB_DEFAULT_DRIVE_OUT_DIR, show_default=True, help="Drive folder used when --download-mode drive.")
+@click.option("--shard-size", default=0, show_default=True, type=int, help="Lines to claim (0 = all unleased).")
+@click.option("--order", type=click.Choice(["asc", "desc"]), default="asc", show_default=True)
+@click.option("--checkpoint-lines", default=COLAB_WEB_DEFAULT_CHECKPOINT_LINES, show_default=True, type=int)
+@click.option("--chunk-mb", default=4, show_default=True, type=click.IntRange(1, 16))
+@click.option("--audio-quality", type=click.Choice(["balanced", "high"]), default="balanced", show_default=True)
+@click.option("--tier", "tier_filter", type=click.Choice(["all", "main", "supporting"]), default="all", show_default=True)
+@click.option("--scene-filter", type=click.Choice(["all", "r18", "non_r18"]), default="all", show_default=True)
+@click.option("--speaker", default="", help="Optional speaker_id filter.")
+def cmd_colab_web_synth(
+    slug: str,
+    urls: str,
+    token: str,
+    upload_mode: str,
+    download_mode: str,
+    drive_out_dir: str,
+    shard_size: int,
+    order: str,
+    checkpoint_lines: int,
+    chunk_mb: int,
+    audio_quality: str,
+    tier_filter: str,
+    scene_filter: str,
+    speaker: str,
+) -> None:
+    """Run high-speed streaming synthesis against a Colab Web GPU bridge (multi-tunnel HTTP/2, browser-drop, or Drive offload)."""
+    _warn_secret_argv("token", "COLAB_WEB_TOKEN")
+    if not token:
+        token = click.prompt("COLAB_WEB_TOKEN", hide_input=True)
+    ws, _, db = _load_ws(slug)
+    cancel_ev = threading.Event()
+
+    def _on_sig(_signum: int, _frame: object) -> None:
+        cancel_ev.set()
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
+    try:
+        try:
+            signal.signal(signal.SIGINT, _on_sig)
+            if hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, _on_sig)
+        except ValueError:
+            pass
+        res = run_colab_web_synthesis(
+            db,
+            ws,
+            urls=urls,
+            token=token,
+            upload_mode=upload_mode,  # type: ignore[arg-type]
+            download_mode=download_mode,  # type: ignore[arg-type]
+            drive_out_dir=drive_out_dir,
+            shard_size=shard_size,
+            order=order,  # type: ignore[arg-type]
+            checkpoint_lines=checkpoint_lines,
+            chunk_bytes=chunk_mb * 1024 * 1024,
+            audio_quality=audio_quality,  # type: ignore[arg-type]
+            tier_filter=tier_filter,
+            scene_filter=scene_filter,
+            speaker_filter=speaker.strip() or None,
+            cancel_event=cancel_ev,
+            log_fn=lambda m: click.echo(m, err=True),
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    except KeyboardInterrupt:
+        click.echo("[warn] Interrupted — stopping remote Colab Web worker & releasing leases...", err=True)
+        try:
+            stop_colab_web_worker(ws, db=db, urls=urls, token=token, release_leases=True)
+        except Exception as stop_exc:
+            click.echo(f"[warn] Best-effort stop_colab_web_worker failed: {stop_exc}", err=True)
+        raise SystemExit(130)
+    except click.ClickException:
+        raise
+    except SystemExit:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        try:
+            signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        except ValueError:
+            pass
+        db.close()
+
+
+@grp_colab_web.command("export-drive")
+@click.argument("slug")
+@click.option("--urls", default="", help="Optional COLAB_WEB_URLS (defaults to saved state).")
+@click.option("--token", default="", envvar="COLAB_WEB_TOKEN", help="Bridge token (prefer COLAB_WEB_TOKEN env var).")
+@click.option("--drive-out-dir", default=COLAB_WEB_DEFAULT_DRIVE_OUT_DIR, show_default=True)
+@click.option("--cleanup-parts", is_flag=True, help="Delete remote part_*.tar after Drive export succeeds.")
+def cmd_colab_web_export_drive(slug: str, urls: str, token: str, drive_out_dir: str, cleanup_parts: bool) -> None:
+    """Bundle completed remote parts directly onto Google Drive so you can stop GPU billing immediately."""
+    _warn_secret_argv("token", "COLAB_WEB_TOKEN")
+    if not token:
+        token = click.prompt("COLAB_WEB_TOKEN", hide_input=True)
+    ws, _, db = _load_ws(slug)
+    try:
+        res = export_colab_web_drive(
+            ws,
+            urls=urls or None,
+            token=token,
+            drive_out_dir=drive_out_dir,
+            cleanup_parts=cleanup_parts,
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        db.close()
+
+
+@grp_colab_web.command("import-bundle")
+@click.argument("slug")
+@click.argument("bundle_path", type=click.Path(exists=True, path_type=Path))
+@click.option("--sha256", "expected_sha256", default="", help="Optional SHA256 to verify before extracting.")
+@click.option("--keep-leases", is_flag=True, help="Keep remaining colab_web leases instead of releasing after import.")
+def cmd_colab_web_import_bundle(slug: str, bundle_path: Path, expected_sha256: str, keep_leases: bool) -> None:
+    """Import a downloaded Colab Web / Drive bundle .tar (or directory of part tars) into workspace audio + DB."""
+    ws, _, db = _load_ws(slug)
+    try:
+        res = import_colab_web_bundle(
+            db,
+            ws,
+            bundle_path,
+            expected_sha256=expected_sha256,
+            release_leases=not keep_leases,
+            log_fn=lambda m: click.echo(m, err=True),
+        )
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        db.close()
+
+
+@grp_colab_web.command("stop")
+@click.argument("slug")
+@click.option("--urls", default="", help="Optional COLAB_WEB_URLS (defaults to saved state).")
+@click.option("--token", default="", envvar="COLAB_WEB_TOKEN", help="Bridge token (prefer COLAB_WEB_TOKEN env var).")
+def cmd_colab_web_stop(slug: str, urls: str, token: str) -> None:
+    """Stop remote Colab Web synthesis worker and release SQLite leases after confirmed kill."""
+    _warn_secret_argv("token", "COLAB_WEB_TOKEN")
+    if not token:
+        token = click.prompt("COLAB_WEB_TOKEN", hide_input=True)
+    ws, _, db = _load_ws(slug)
+    try:
+        res = stop_colab_web_worker(ws, db=db, urls=urls or None, token=token, release_leases=True)
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res.get("ok"):
+            raise click.ClickException(str(res.get("error") or "Failed to stop Colab Web worker."))
     except click.ClickException:
         raise
     except Exception as exc:

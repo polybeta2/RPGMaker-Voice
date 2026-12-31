@@ -289,6 +289,89 @@ export interface AutoDLProbeResponse {
   };
 }
 
+export interface ColabWebStatusResponse {
+  ok: boolean;
+  job: {
+    state: string;
+    job_id: string;
+    worker_id: string;
+    upload_mode: "tunnel" | "browser-drop";
+    download_mode?: "tunnel" | "drive";
+    urls_count: number;
+    urls: string[];
+    gpu: string;
+    done: number;
+    ok: number;
+    fail: number;
+    total: number;
+    rate_lps: number;
+    rtf: number;
+    drop_bundle_path: string;
+    drive_out_dir?: string;
+    drive_export_path?: string;
+    drive_export_filename?: string;
+    drive_export_bytes?: number;
+    drive_export_sha256?: string;
+    error: string | null;
+    updated_at: string;
+    active_leases: number;
+  } | null;
+}
+
+export interface ColabWebProbeResponse {
+  ok: boolean;
+  healthy_tunnels: number;
+  total_tunnels: number;
+  tunnels: Array<{ url: string; ok: boolean; status_code: number; latency_ms: number; error?: string }>;
+  gpu: string;
+  vram_mib: number;
+  instances: number;
+  max_batch: number;
+  concurrency: number;
+  fast_batch_decode?: boolean;
+  ready: boolean;
+  cached_voices_count: number;
+  active_job: string;
+  job_state: string;
+  browser_drop_dir: string;
+  drive_mounted?: boolean;
+  drive_out_dir?: string;
+}
+
+export interface ColabWebExportDriveResponse {
+  ok: boolean;
+  job_id?: string;
+  drive_export_path?: string;
+  drive_export_filename?: string;
+  drive_export_bytes?: number;
+  drive_export_mb?: number;
+  drive_export_sha256?: string;
+  parts_exported?: number;
+  billing_reminder?: string;
+  error?: string;
+}
+
+export interface ColabWebPackResponse {
+  ok: boolean;
+  bundle_path: string;
+  filename: string;
+  size_bytes: number;
+  size_mb: number;
+  sha256: string;
+  voices_encoded: number;
+  voices_skipped_cached: number;
+  lines: number;
+}
+
+export interface ColabWebStopResponse {
+  ok?: boolean;
+  remote_killed?: boolean;
+  leases_released?: number;
+  worker_id?: string;
+  error?: string | null;
+  billing_reminder?: string;
+}
+
 export interface LLMSettings {
   provider: "openai_compat" | "gemini";
   base_url: string;

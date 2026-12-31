@@ -36,6 +36,19 @@ from rpgv.cloud.autodl_ctl import (
     stop_autodl_worker,
 )
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
+from rpgv.cloud.colab_web_ctl import (
+    DEFAULT_CHECKPOINT_LINES as COLAB_WEB_DEFAULT_CHECKPOINT_LINES,
+    DEFAULT_DRIVE_OUT_DIR as COLAB_WEB_DEFAULT_DRIVE_OUT_DIR,
+    _collect_required_voices as _cw_collect_voices,
+    export_colab_web_drive,
+    generate_colab_web_cell,
+    get_colab_web_job_status,
+    import_colab_web_bundle,
+    pack_browser_drop_bundle,
+    probe_colab_web,
+    run_colab_web_synthesis,
+    stop_colab_web_worker,
+)
 from rpgv.cloud.kaggle_ctl import (
     cleanup_kaggle_director,
     cleanup_kaggle_resources,
@@ -2023,6 +2036,368 @@ async def api_kaggle_director_cleanup(request: Request) -> JSONResponse:
     return JSONResponse(res)
 
 
+async def api_colab_web_cell(request: Request) -> JSONResponse:
+    try:
+        tunnels = _as_int(request.query_params.get("tunnels"), 3, name="tunnels", min_val=1, max_val=4)
+        drive_offload = _as_bool(request.query_params.get("drive_offload"), False, name="drive_offload")
+    except _BadRequestError as exc:
+        return _err(str(exc), status=400)
+    proto = str(request.query_params.get("protocol") or "http2").strip().lower()
+    if proto not in ("http2", "quic"):
+        return _err("Invalid protocol. Expected 'http2' or 'quic'.", status=400)
+    drive_out_dir = str(request.query_params.get("drive_out_dir") or COLAB_WEB_DEFAULT_DRIVE_OUT_DIR).strip()
+    cell = generate_colab_web_cell(
+        tunnels=tunnels,
+        protocol=proto,  # type: ignore[arg-type]
+        drive_offload=drive_offload,
+        drive_out_dir=drive_out_dir,
+    )
+    return JSONResponse(
+        {
+            "ok": True,
+            "tunnels": tunnels,
+            "protocol": proto,
+            "drive_offload": drive_offload,
+            "drive_out_dir": drive_out_dir,
+            "cell": cell,
+        }
+    )
+
+
+async def api_colab_web_status(request: Request) -> JSONResponse:
+    raw_slug = (request.query_params.get("slug") or "").strip()
+    job_info: dict[str, Any] | None = None
+    if raw_slug:
+        try:
+            slug, _ = _validate_ws_slug(raw_slug, _ws_root(request))
+        except ValueError as exc:
+            return _err(f"Invalid workspace slug: {exc}", status=400)
+        ws_root = _ws_root(request)
+
+        def _query() -> dict[str, Any] | None:
+            try:
+                ws, _, db = open_workspace(slug, ws_root)
+            except FileNotFoundError:
+                return None
+            try:
+                return get_colab_web_job_status(ws, db=db)
+            finally:
+                db.close()
+
+        job_info = await asyncio.to_thread(_query)
+    return JSONResponse({"ok": True, "job": job_info})
+
+
+async def api_colab_web_probe(request: Request) -> JSONResponse:
+    try:
+        body = await _json_body(request)
+    except _BadRequestError as exc:
+        return _err(str(exc), status=400)
+    urls = body.get("urls") or body.get("url") or ""
+    token = str(body.get("token") or "").strip()
+    try:
+        res = await asyncio.to_thread(probe_colab_web, urls=urls, token=token)
+        return JSONResponse(res, status_code=200 if res.get("ok") else 502)
+    except Exception as exc:
+        return _err(str(exc), status=400)
+
+
+async def api_colab_web_synth(request: Request) -> JSONResponse:
+    raw_slug = request.path_params["slug"]
+    try:
+        slug, _ = _validate_ws_slug(raw_slug, _ws_root(request))
+        body = await _json_body(request)
+        shard_size = _as_int(body.get("shard_size"), 0, name="shard_size", min_val=0)
+        checkpoint_lines = _as_int(
+            body.get("checkpoint_lines"),
+            COLAB_WEB_DEFAULT_CHECKPOINT_LINES,
+            name="checkpoint_lines",
+            min_val=50,
+        )
+        chunk_mb = _as_int(body.get("chunk_mb"), 4, name="chunk_mb", min_val=1, max_val=16)
+        require_locked_voice = _as_bool(body.get("require_locked_voice"), True, name="require_locked_voice")
+    except (ValueError, _BadRequestError) as exc:
+        return _err(str(exc), status=400)
+
+    order = str(body.get("order") or "asc").strip().lower()
+    if order not in _VALID_ORDERS:
+        return _err("Invalid order. Expected 'asc' or 'desc'.", status=400)
+    audio_quality = str(body.get("audio_quality") or "balanced").strip().lower()
+    if audio_quality not in _VALID_AUDIO_QUALITY:
+        return _err("Invalid audio_quality. Expected 'balanced' or 'high'.", status=400)
+    upload_mode = str(body.get("upload_mode") or "tunnel").strip().lower()
+    if upload_mode not in ("tunnel", "browser-drop"):
+        return _err("Invalid upload_mode. Expected 'tunnel' or 'browser-drop'.", status=400)
+    download_mode = str(body.get("download_mode") or "tunnel").strip().lower()
+    if download_mode not in ("tunnel", "drive"):
+        return _err("Invalid download_mode. Expected 'tunnel' or 'drive'.", status=400)
+    drive_out_dir = str(body.get("drive_out_dir") or COLAB_WEB_DEFAULT_DRIVE_OUT_DIR).strip()
+    tier_filter = str(body.get("tier_filter") or body.get("tier") or "all").strip().lower()
+    if tier_filter not in _VALID_TIERS:
+        return _err("Invalid tier_filter. Expected 'all', 'main', or 'supporting'.", status=400)
+    scene_filter = str(body.get("scene_filter") or "all").strip().lower()
+    if scene_filter not in _VALID_SCENE_FILTERS:
+        return _err("Invalid scene_filter. Expected 'all', 'r18', or 'non_r18'.", status=400)
+
+    urls = body.get("urls") or body.get("url") or ""
+    token = str(body.get("token") or "").strip()
+    speaker_filter = str(body.get("speaker_filter") or body.get("speaker") or "").strip() or None
+    if not urls or not token:
+        return _err("Both urls and token are required for Colab Web synthesis.", status=400)
+
+    def _open() -> Path:
+        ws_p, _, db_p = open_workspace(slug, _ws_root(request))
+        db_p.close()
+        return ws_p
+
+    try:
+        ws = await asyncio.to_thread(_open)
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        start_rev = await asyncio.to_thread(_bump_db_rev_safe, ws)
+        _hub(request).publish_threadsafe(
+            "workspace_changed",
+            {"slug": slug, **({"data_rev": start_rev} if start_rev is not None else {})},
+        )
+        try:
+            def _work() -> dict[str, Any]:
+                with ProjectDB(ws / "project.db") as d:
+                    d.init_schema()
+                    return run_colab_web_synthesis(
+                        d,
+                        ws,
+                        urls=urls,
+                        token=token,
+                        upload_mode=upload_mode,  # type: ignore[arg-type]
+                        download_mode=download_mode,  # type: ignore[arg-type]
+                        drive_out_dir=drive_out_dir,
+                        shard_size=shard_size,
+                        order=order,  # type: ignore[arg-type]
+                        checkpoint_lines=checkpoint_lines,
+                        chunk_bytes=chunk_mb * 1024 * 1024,
+                        audio_quality=audio_quality,  # type: ignore[arg-type]
+                        tier_filter=tier_filter,
+                        scene_filter=scene_filter,
+                        speaker_filter=speaker_filter,
+                        require_locked_voice=require_locked_voice,
+                        cancel_event=ctx.cancel_event,
+                        on_progress=lambda done, total, lbl: (
+                            ctx.progress(done, total, lbl),
+                            _hub(request).publish_threadsafe("workspace_changed", {"slug": slug}),
+                        ),
+                        log_fn=ctx.log,
+                    )
+
+            return await asyncio.to_thread(_work)
+        finally:
+            end_rev = await asyncio.to_thread(_bump_db_rev_safe, ws)
+            _hub(request).publish_threadsafe(
+                "workspace_changed",
+                {"slug": slug, **({"data_rev": end_rev} if end_rev is not None else {})},
+            )
+
+    return _start_job(request, kind="colab_web_synth", slug=slug, runner=_runner)
+
+
+async def api_colab_web_stop(request: Request) -> JSONResponse:
+    raw_slug = request.path_params["slug"]
+    try:
+        slug, _ = _validate_ws_slug(raw_slug, _ws_root(request))
+        body = await _json_body(request)
+    except (ValueError, _BadRequestError) as exc:
+        return _err(str(exc), status=400)
+
+    urls = body.get("urls") or body.get("url") or None
+    token = str(body.get("token") or "").strip()
+
+    # Cancel any active local colab_web_synth job for this slug first
+    jm = _jobs(request)
+    for j in jm.list_jobs(slug=slug):
+        if j.get("kind") == "colab_web_synth" and j.get("status") in ("running", "cancelling"):
+            jm.cancel_job(str(j["job_id"]))
+
+    ws_root = _ws_root(request)
+
+    def _stop() -> dict[str, Any]:
+        ws, _, db = open_workspace(slug, ws_root)
+        try:
+            return stop_colab_web_worker(ws, db=db, urls=urls, token=token, release_leases=True)
+        finally:
+            db.close()
+
+    try:
+        res = await asyncio.to_thread(_stop)
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    _hub(request).publish_threadsafe("workspace_changed", {"slug": slug})
+    status_code = 200 if res.get("ok") and res.get("remote_killed") else 400
+    return JSONResponse(res, status_code=status_code)
+
+
+async def api_colab_web_pack(request: Request) -> JSONResponse:
+    raw_slug = request.path_params["slug"]
+    try:
+        slug, _ = _validate_ws_slug(raw_slug, _ws_root(request))
+        body = await _json_body(request)
+        shard_size = _as_int(body.get("shard_size"), 0, name="shard_size", min_val=0)
+    except (ValueError, _BadRequestError) as exc:
+        return _err(str(exc), status=400)
+
+    order = str(body.get("order") or "asc").strip().lower()
+    if order not in _VALID_ORDERS:
+        return _err("Invalid order. Expected 'asc' or 'desc'.", status=400)
+    audio_quality = str(body.get("audio_quality") or "balanced").strip().lower()
+    if audio_quality not in _VALID_AUDIO_QUALITY:
+        return _err("Invalid audio_quality. Expected 'balanced' or 'high'.", status=400)
+    tier_filter = str(body.get("tier_filter") or body.get("tier") or "all").strip().lower()
+    if tier_filter not in _VALID_TIERS:
+        return _err("Invalid tier_filter.", status=400)
+    scene_filter = str(body.get("scene_filter") or "all").strip().lower()
+    if scene_filter not in _VALID_SCENE_FILTERS:
+        return _err("Invalid scene_filter.", status=400)
+
+    ws_root = _ws_root(request)
+
+    def _pack() -> dict[str, Any]:
+        ws, _, db = open_workspace(slug, ws_root)
+        try:
+            groups = db.get_pending_synth_groups(
+                limit=None,
+                require_locked_voice=True,
+                tier_filter=None if tier_filter == "all" else tier_filter,
+                scene_filter=scene_filter,
+            )
+            if order == "desc":
+                groups.reverse()
+            if shard_size > 0:
+                groups = groups[:shard_size]
+            if not groups:
+                raise ValueError("No pending lines ready for packing.")
+            speaker_ids = {str(g["speaker_id"]) for g in groups}
+            req_voices = _cw_collect_voices(db, ws, speaker_ids)
+            items = [
+                {
+                    "dedup_key": str(g["dedup_key"]),
+                    "speaker_id": str(g["speaker_id"]),
+                    "voice_cache_key": req_voices[str(g["speaker_id"])][0],
+                    "tts_text": str(g["tts_text"] or g["jp_text"] or ""),
+                    "style_caption": str(g["style_caption"] or ""),
+                }
+                for g in groups
+            ]
+            info = pack_browser_drop_bundle(
+                db,
+                ws,
+                items=items,
+                required_voices=req_voices,
+                job_id=f"pack_{slug[:8]}",
+                audio_quality=audio_quality,
+            )
+            return {"ok": True, **info}
+        finally:
+            db.close()
+
+    try:
+        res = await asyncio.to_thread(_pack)
+        return JSONResponse(res)
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+    except Exception as exc:
+        return _err(str(exc), status=400)
+
+
+async def api_colab_web_export_drive(request: Request) -> JSONResponse:
+    raw_slug = request.path_params["slug"]
+    try:
+        slug, _ = _validate_ws_slug(raw_slug, _ws_root(request))
+        body = await _json_body(request)
+        cleanup_parts = _as_bool(body.get("cleanup_parts"), False, name="cleanup_parts")
+    except (ValueError, _BadRequestError) as exc:
+        return _err(str(exc), status=400)
+
+    urls = body.get("urls") or body.get("url") or None
+    token = str(body.get("token") or "").strip()
+    drive_out_dir = str(body.get("drive_out_dir") or COLAB_WEB_DEFAULT_DRIVE_OUT_DIR).strip()
+    ws_root = _ws_root(request)
+
+    def _export() -> dict[str, Any]:
+        ws, _, db = open_workspace(slug, ws_root)
+        db.close()
+        return export_colab_web_drive(
+            ws,
+            urls=urls,
+            token=token,
+            drive_out_dir=drive_out_dir,
+            cleanup_parts=cleanup_parts,
+        )
+
+    try:
+        res = await asyncio.to_thread(_export)
+        _hub(request).publish_threadsafe("workspace_changed", {"slug": slug})
+        return JSONResponse(res)
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+    except Exception as exc:
+        return _err(str(exc), status=400)
+
+
+async def api_colab_web_import_bundle(request: Request) -> JSONResponse:
+    raw_slug = request.path_params["slug"]
+    try:
+        slug, _ = _validate_ws_slug(raw_slug, _ws_root(request))
+        body = await _json_body(request)
+        release_leases = _as_bool(body.get("release_leases"), True, name="release_leases")
+    except (ValueError, _BadRequestError) as exc:
+        return _err(str(exc), status=400)
+
+    bundle_path = str(body.get("bundle_path") or "").strip()
+    expected_sha256 = str(body.get("expected_sha256") or body.get("sha256") or "").strip()
+    if not bundle_path:
+        return _err("bundle_path is required.", status=400)
+    resolved = Path(bundle_path).expanduser().resolve()
+    if not resolved.exists():
+        return _err(f"Bundle path does not exist: {resolved}", status=404)
+
+    def _open() -> Path:
+        ws_p, _, db_p = open_workspace(slug, _ws_root(request))
+        db_p.close()
+        return ws_p
+
+    try:
+        ws = await asyncio.to_thread(_open)
+    except FileNotFoundError as exc:
+        return _err(str(exc), status=404)
+
+    async def _runner(ctx: JobContext) -> dict[str, Any]:
+        ctx.log(f"Importing Colab Web / Drive bundle: {resolved.name}...")
+        try:
+            def _work() -> dict[str, Any]:
+                with ProjectDB(ws / "project.db") as d:
+                    d.init_schema()
+                    return import_colab_web_bundle(
+                        d,
+                        ws,
+                        resolved,
+                        expected_sha256=expected_sha256,
+                        release_leases=release_leases,
+                        on_progress=lambda done, total, lbl: ctx.progress(done, total, lbl),
+                        log_fn=ctx.log,
+                    )
+
+            return await asyncio.to_thread(_work)
+        finally:
+            end_rev = await asyncio.to_thread(_bump_db_rev_safe, ws)
+            _hub(request).publish_threadsafe(
+                "workspace_changed",
+                {"slug": slug, **({"data_rev": end_rev} if end_rev is not None else {})},
+            )
+
+    return _start_job(request, kind="colab_web_import", slug=slug, runner=_runner)
+
+
 async def api_autodl_status(request: Request) -> JSONResponse:
     ssh_info = await asyncio.to_thread(detect_ssh_backend)
     raw_slug = (request.query_params.get("slug") or "").strip()
@@ -2424,6 +2799,14 @@ def build_api_routes() -> list[Route]:
         Route("/api/autodl/probe", api_autodl_probe, methods=["POST"]),
         Route("/api/workspaces/{slug}/autodl/synth", api_autodl_synth, methods=["POST"]),
         Route("/api/workspaces/{slug}/autodl/stop", api_autodl_stop, methods=["POST"]),
+        Route("/api/colab-web/cell", api_colab_web_cell, methods=["GET"]),
+        Route("/api/colab-web/status", api_colab_web_status, methods=["GET"]),
+        Route("/api/colab-web/probe", api_colab_web_probe, methods=["POST"]),
+        Route("/api/workspaces/{slug}/colab-web/pack", api_colab_web_pack, methods=["POST"]),
+        Route("/api/workspaces/{slug}/colab-web/synth", api_colab_web_synth, methods=["POST"]),
+        Route("/api/workspaces/{slug}/colab-web/export-drive", api_colab_web_export_drive, methods=["POST"]),
+        Route("/api/workspaces/{slug}/colab-web/import-bundle", api_colab_web_import_bundle, methods=["POST"]),
+        Route("/api/workspaces/{slug}/colab-web/stop", api_colab_web_stop, methods=["POST"]),
         Route("/api/style/local/status", api_local_style_status, methods=["GET"]),
         Route("/api/workspaces/{slug}/cast/generate", api_cast_generate, methods=["POST"]),
         Route("/api/workspaces/{slug}/cast/{speaker_id}/lock", api_cast_lock, methods=["POST"]),

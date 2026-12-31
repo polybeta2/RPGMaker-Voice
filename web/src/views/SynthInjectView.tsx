@@ -22,6 +22,8 @@ import type {
   AutoDLProbeResponse,
   AutoDLStatusResponse,
   CloudStatus,
+  ColabWebProbeResponse,
+  ColabWebStatusResponse,
   DialogueLine,
   JobRecord,
   KaggleDirectorStatusResponse,
@@ -42,10 +44,12 @@ interface SynthInjectViewProps {
   onRefresh: () => void;
 }
 
-const SYNTH_JOB_KINDS = new Set(["synth", "autodl_synth"]);
+const SYNTH_JOB_KINDS = new Set(["synth", "autodl_synth", "colab_web_synth", "colab_web_import"]);
 const WORKER_STATUS_JOB_KINDS = new Set([
   "synth",
   "autodl_synth",
+  "colab_web_synth",
+  "colab_web_import",
   "kaggle_submit",
   "kaggle_synth",
   "kaggle_pull",
@@ -108,6 +112,21 @@ export function SynthInjectView({
   const [autodlShardSize, setAutodlShardSize] = useState(0);
   const [autodlOrder, setAutodlOrder] = useState<"asc" | "desc">("asc");
 
+  // High-Speed Colab Web Bridge state (Plan E: Multi-Tunnel HTTP/2 + Browser-Drop + Drive Offload)
+  const [cwStatus, setCwStatus] = useState<ColabWebStatusResponse | null>(null);
+  const [cwStatusError, setCwStatusError] = useState("");
+  const [cwProbe, setCwProbe] = useState<ColabWebProbeResponse | null>(null);
+  const [cwUrls, setCwUrls] = useState("");
+  const [cwToken, setCwToken] = useState("");
+  const [cwTunnels, setCwTunnels] = useState(3);
+  const [cwDriveOffload, setCwDriveOffload] = useState(true);
+  const [cwUploadMode, setCwUploadMode] = useState<"tunnel" | "browser-drop">("tunnel");
+  const [cwDownloadMode, setCwDownloadMode] = useState<"tunnel" | "drive">("drive");
+  const [cwShardSize, setCwShardSize] = useState(0);
+  const [cwOrder, setCwOrder] = useState<"asc" | "desc">("asc");
+  const [cwCellPreview, setCwCellPreview] = useState("");
+  const [cwBundlePath, setCwBundlePath] = useState("");
+
   // Protagonist mute config for Stage 5C injection (preserved across overview refreshes when dirty)
   const [protagonistId, setProtagonistId] = useState<string>(
     (overview.config.protagonist_speakers && overview.config.protagonist_speakers[0]) || ""
@@ -144,7 +163,11 @@ export function SynthInjectView({
   const activeAutoDLJob =
     jobs.find((j) => j.kind === "autodl_synth" && j.slug === slug && isJobActive(j.status)) || null;
   const lastAutoDLJob = jobs.find((j) => j.kind === "autodl_synth" && j.slug === slug) || null;
+  const activeColabWebJob =
+    jobs.find((j) => j.kind === "colab_web_synth" && j.slug === slug && isJobActive(j.status)) || null;
+  const lastColabWebJob = jobs.find((j) => j.kind === "colab_web_synth" && j.slug === slug) || null;
   const canStopAutoDL = hasUsableSshCredentials(autodlSshCmd, autodlPassword);
+  const canUseColabWeb = Boolean(cwUrls.trim() && cwToken.trim());
   const s = overview.summary;
 
   // Compact signature of relevant jobs so status refreshes immediately on job transitions/progress.
@@ -173,6 +196,13 @@ export function SynthInjectView({
     setAutodlProbe(null);
     setAutodlSshCmd("");
     setAutodlPassword("");
+    setCwStatus(null);
+    setCwStatusError("");
+    setCwProbe(null);
+    setCwUrls("");
+    setCwToken("");
+    setCwCellPreview("");
+    setCwBundlePath("");
     autodlPollCountRef.current = 0;
     protagonistDirtyRef.current = false;
     setProtagonistId((overview.config.protagonist_speakers && overview.config.protagonist_speakers[0]) || "");
@@ -315,6 +345,18 @@ export function SynthInjectView({
         if (!isCurrent()) return;
         setAutodlStatusError(`AutoDL 状态刷新失败：${err instanceof Error ? err.message : String(err)}`);
       });
+
+    api
+      .getColabWebStatus(targetSlug, controller.signal)
+      .then((res) => {
+        if (!isCurrent()) return;
+        setCwStatus(res);
+        setCwStatusError("");
+      })
+      .catch((err) => {
+        if (!isCurrent()) return;
+        setCwStatusError(`Colab Web 状态刷新失败：${err instanceof Error ? err.message : String(err)}`);
+      });
   }, [slug]);
 
   useEffect(() => {
@@ -324,10 +366,14 @@ export function SynthInjectView({
     };
   }, [refreshWorkerStatuses, dataRev, workerJobsSig]);
 
-  // Bounded polling fallback while AutoDL worker or autodl_synth job is active.
+  // Bounded polling fallback while AutoDL or Colab Web worker is active.
   const isAutoDLActive = Boolean(autodlStatus?.job?.active || activeAutoDLJob);
+  const isColabWebActive = Boolean(
+    activeColabWebJob ||
+      (cwStatus?.job && ["uploading", "waiting_browser_drop", "running"].includes(cwStatus.job.state))
+  );
   useEffect(() => {
-    if (!isAutoDLActive) {
+    if (!isAutoDLActive && !isColabWebActive) {
       autodlPollCountRef.current = 0;
       return;
     }
@@ -337,20 +383,35 @@ export function SynthInjectView({
         return;
       }
       autodlPollCountRef.current += 1;
-      api
-        .getAutoDLStatus(slugRef.current)
-        .then((res) => {
-          if (slugRef.current !== slug) return;
-          setAutodlStatus(res);
-          setAutodlStatusError("");
-        })
-        .catch((err) => {
-          if (slugRef.current !== slug) return;
-          setAutodlStatusError(`AutoDL 轮询失败：${err instanceof Error ? err.message : String(err)}`);
-        });
+      if (isAutoDLActive) {
+        api
+          .getAutoDLStatus(slugRef.current)
+          .then((res) => {
+            if (slugRef.current !== slug) return;
+            setAutodlStatus(res);
+            setAutodlStatusError("");
+          })
+          .catch((err) => {
+            if (slugRef.current !== slug) return;
+            setAutodlStatusError(`AutoDL 轮询失败：${err instanceof Error ? err.message : String(err)}`);
+          });
+      }
+      if (isColabWebActive) {
+        api
+          .getColabWebStatus(slugRef.current)
+          .then((res) => {
+            if (slugRef.current !== slug) return;
+            setCwStatus(res);
+            setCwStatusError("");
+          })
+          .catch((err) => {
+            if (slugRef.current !== slug) return;
+            setCwStatusError(`Colab Web 轮询失败：${err instanceof Error ? err.message : String(err)}`);
+          });
+      }
     }, 5000);
     return () => window.clearInterval(id);
-  }, [isAutoDLActive, slug]);
+  }, [isAutoDLActive, isColabWebActive, slug]);
 
   const markReadyFromJp = async () => {
     setBusy("ready");
@@ -1278,6 +1339,375 @@ export function SynthInjectView({
           <div className="text-[11px] text-amber-300/90">
             ⚠️ <strong>计费提醒</strong>：AutoDL 等容器平台内关闭进程不会停止按时计费；全部合成完毕后请务必立即在 <strong>AutoDL 网页控制台点击【关机】</strong>（强烈建议搭配 AI Agent 托管值守防超时空转）。
           </div>
+        </div>
+
+        {/* Plan E: High-Speed Colab Web Bridge (Multi-Tunnel HTTP/2 + Browser-Drop + Drive Offload) */}
+        <div className="space-y-2.5 rounded-lg border border-violet-500/30 bg-violet-950/15 p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-violet-200">
+                  方案 E · Colab Web 高速桥接（高优抢 A100 / G4 · 8×32 BDec 满血 + Drive 算传解耦）
+                </span>
+                <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-300">
+                  4MB 分片断点续传 · Opus 5.6× 压缩 · 算传解耦省 CU
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-zinc-400">
+                网页端选 <code className="text-violet-300">G4</code> 常自动回退到 <code className="text-violet-300">A100</code>（80GB 自动启{" "}
+                <code className="text-violet-300">8×32 + BDec=1</code> 提速 +24%）。大任务强烈推荐开启{" "}
+                <strong className="text-violet-200">Google Drive 算传解耦</strong>：GPU 算完 15 秒打包进 Drive 立即关机停计费，再用浏览器高速拉回本地一键导入！
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-1 text-[11px] text-zinc-300">
+                隧道数
+                <select
+                  value={cwTunnels}
+                  onChange={(e) => setCwTunnels(Number(e.target.value) || 3)}
+                  className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-100"
+                >
+                  <option value={1}>1</option>
+                  <option value={2}>2</option>
+                  <option value={3}>3 (推荐)</option>
+                  <option value={4}>4</option>
+                </select>
+              </label>
+              <label className="flex cursor-pointer items-center gap-1 text-[11px] text-violet-200" title="在启动 Cell 中自动挂载 Google Drive 以支持算完即关机的离线导出">
+                <input
+                  type="checkbox"
+                  checked={cwDriveOffload}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setCwDriveOffload(checked);
+                    if (checked) setCwDownloadMode("drive");
+                  }}
+                  className="accent-violet-500"
+                />
+                挂载 Drive 解耦
+              </label>
+              <button
+                type="button"
+                disabled={busy !== ""}
+                onClick={async () => {
+                  setBusy("cw_cell");
+                  setMsg(null);
+                  try {
+                    const res = await api.getColabWebCell(cwTunnels, "http2", cwDriveOffload);
+                    setCwCellPreview(res.cell);
+                    if (navigator.clipboard?.writeText) {
+                      await navigator.clipboard.writeText(res.cell);
+                      setMsg({
+                        ok: true,
+                        text: `已复制 ${res.tunnels} 路 HTTP/2 Colab Web 启动单元格代码（Drive 解耦：${res.drive_offload ? "已开启" : "未开启"}）！`,
+                      });
+                    } else {
+                      setMsg({ ok: true, text: "已生成 Colab Web 启动单元格代码，请从下方复制运行。" });
+                    }
+                  } catch (err) {
+                    setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+                className="rounded-lg border border-violet-500/45 bg-violet-500/15 px-2.5 py-1 text-[11px] font-medium text-violet-200 hover:bg-violet-500/25 disabled:opacity-40"
+              >
+                一键复制 Colab Web 启动 Cell
+              </button>
+            </div>
+          </div>
+
+          {cwCellPreview && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span>在 Google Colab Web 选好 GPU 后粘贴运行下面这 1 个单元格：</span>
+                <button
+                  type="button"
+                  onClick={() => setCwCellPreview("")}
+                  className="text-zinc-500 hover:text-zinc-200"
+                >
+                  收起
+                </button>
+              </div>
+              <pre className="max-h-36 overflow-auto rounded border border-zinc-800 bg-zinc-950 p-2 font-mono text-[10px] text-violet-200">
+                {cwCellPreview}
+              </pre>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-12">
+            <input
+              type="text"
+              value={cwUrls}
+              onChange={(e) => setCwUrls(e.target.value)}
+              placeholder="粘贴 COLAB_WEB_URLS（支持 1-4 个逗号分隔的 trycloudflare URL）"
+              className="rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100 md:col-span-6"
+            />
+            <input
+              type="password"
+              value={cwToken}
+              onChange={(e) => setCwToken(e.target.value)}
+              placeholder="粘贴 COLAB_WEB_TOKEN（仅驻留内存，不落盘）"
+              className="rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-zinc-100 md:col-span-4"
+            />
+            <button
+              type="button"
+              disabled={busy !== "" || !canUseColabWeb}
+              onClick={async () => {
+                setBusy("cw_probe");
+                setMsg(null);
+                try {
+                  const res = await api.probeColabWeb({ urls: cwUrls, token: cwToken });
+                  setCwProbe(res);
+                  setMsg({
+                    ok: res.ok,
+                    text: res.ok
+                      ? `Colab Web 探测成功：${res.gpu} · ${res.healthy_tunnels}/${res.total_tunnels} 条隧道健康 · 缓存音色 ${res.cached_voices_count} 个`
+                      : "未探测到可用隧道，请检查 Colab 单元格仍在运行。",
+                  });
+                } catch (err) {
+                  setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+              className="rounded-lg border border-violet-500/45 bg-violet-500/15 px-3 py-1.5 font-medium text-violet-200 hover:bg-violet-500/25 disabled:opacity-40 md:col-span-2"
+            >
+              {busy === "cw_probe" ? "探测中..." : "探测隧道"}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              上传方式
+              <select
+                value={cwUploadMode}
+                onChange={(e) => setCwUploadMode(e.target.value as "tunnel" | "browser-drop")}
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-zinc-100"
+              >
+                <option value="tunnel">多路 HTTP/2 分片直传 (全自动)</option>
+                <option value="browser-drop">浏览器直传兜底 (/content/rpgv_drop)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              回传方式
+              <select
+                value={cwDownloadMode}
+                onChange={(e) => setCwDownloadMode(e.target.value as "tunnel" | "drive")}
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-zinc-100"
+              >
+                <option value="drive">Google Drive 算传解耦 (大任务推荐·省CU)</option>
+                <option value="tunnel">多路 HTTP/2 边算边拉 (小任务全自动)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              分片句数 (0=全量)
+              <input
+                type="number"
+                min={0}
+                max={300000}
+                step={2000}
+                value={cwShardSize}
+                onChange={(e) => setCwShardSize(Math.max(0, Number(e.target.value) || 0))}
+                className="w-24 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-center font-mono text-zinc-100"
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-zinc-300">
+              顺序
+              <select
+                value={cwOrder}
+                onChange={(e) => setCwOrder(e.target.value as "asc" | "desc")}
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-zinc-100"
+              >
+                <option value="asc">asc (正序)</option>
+                <option value="desc">desc (逆序)</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={busy !== "" || Boolean(activeSynthJob) || !canUseColabWeb || overview.estimate.unique_pending_synth === 0}
+              onClick={async () => {
+                setBusy("cw_synth");
+                setMsg(null);
+                try {
+                  const res = await api.runColabWebSynth(slug, {
+                    urls: cwUrls,
+                    token: cwToken,
+                    upload_mode: cwUploadMode,
+                    download_mode: cwDownloadMode,
+                    shard_size: cwShardSize,
+                    order: cwOrder,
+                    audio_quality: "balanced",
+                  });
+                  onJobStarted(res.job);
+                  refreshWorkerStatuses();
+                } catch (err) {
+                  setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-lg bg-violet-500 px-3.5 py-1.5 font-semibold text-zinc-950 hover:bg-violet-400 disabled:opacity-40"
+            >
+              <Zap className="h-3.5 w-3.5" /> 启动 Colab Web 合成
+            </button>
+            <button
+              type="button"
+              disabled={busy !== "" || !canUseColabWeb}
+              onClick={async () => {
+                setBusy("cw_export_drive");
+                setMsg(null);
+                try {
+                  const res = await api.exportColabWebDrive(slug, { urls: cwUrls, token: cwToken });
+                  setMsg({
+                    ok: Boolean(res.ok),
+                    text: res.ok
+                      ? `已将 ${res.parts_exported ?? 0} 个分片打包至 Drive：${res.drive_export_path} (${res.drive_export_mb ?? 0} MiB)。${res.billing_reminder || ""}`
+                      : `Drive 导出失败：${res.error || "未知错误"}`,
+                  });
+                  refreshWorkerStatuses();
+                } catch (err) {
+                  setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+              title="随时将远端已完成的分片一键打包保存到 Google Drive，便于立刻关闭 GPU 停计费"
+              className="rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+            >
+              {busy === "cw_export_drive" ? "正在转存..." : "转存至 Drive"}
+            </button>
+            {(isColabWebActive || (cwStatus?.job?.active_leases || 0) > 0) && (
+              <button
+                type="button"
+                disabled={busy !== "" || !canUseColabWeb}
+                onClick={async () => {
+                  setBusy("cw_stop");
+                  setMsg(null);
+                  try {
+                    const res = await api.stopColabWeb(slug, { urls: cwUrls, token: cwToken });
+                    if (res.ok && res.remote_killed) {
+                      setMsg({
+                        ok: true,
+                        text: `已确认停止 Colab Web 远端合成并释放 ${res.leases_released ?? 0} 条租约。${res.billing_reminder || ""}`,
+                      });
+                    } else {
+                      setMsg({
+                        ok: false,
+                        text: `未能确认停止 Colab Web：${res.error || "未知错误"}。${res.billing_reminder || ""}`,
+                      });
+                    }
+                    refreshWorkerStatuses();
+                    onRefresh();
+                  } catch (err) {
+                    setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+                className="rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+              >
+                {busy === "cw_stop" ? "正在停止..." : "停止并释放租约"}
+              </button>
+            )}
+          </div>
+
+          {cwStatusError && (
+            <div className="rounded bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">{cwStatusError}</div>
+          )}
+
+          {cwProbe && (
+            <div className="rounded bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-violet-200">
+              GPU: <strong>{cwProbe.gpu}</strong> ({Math.round((cwProbe.vram_mib || 0) / 1024)} GB) ·{" "}
+              <code>
+                {cwProbe.instances}×{cwProbe.max_batch}
+                {cwProbe.fast_batch_decode ? " BDec=1" : ""}
+              </code>{" "}
+              · 隧道 <strong>{cwProbe.healthy_tunnels}/{cwProbe.total_tunnels}</strong> 健康（
+              {cwProbe.tunnels.map((t, i) => `#${i + 1}:${t.ok ? `${t.latency_ms}ms` : "FAIL"}`).join(" / ")}）·
+              缓存音色 <strong>{cwProbe.cached_voices_count}</strong> 个 · Drive{" "}
+              <strong>{cwProbe.drive_mounted ? "✅ 已挂载" : "未挂载"}</strong>
+            </div>
+          )}
+
+          {cwStatus?.job?.state === "awaiting_bundle_import" && cwStatus.job.drive_export_path && (
+            <div className="rounded border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-2 text-[11px] text-emerald-100">
+              🎉 <strong>Drive 离线结果包已就绪</strong>：
+              <code className="text-amber-200">{cwStatus.job.drive_export_path}</code>
+              {cwStatus.job.drive_export_bytes
+                ? ` (${(cwStatus.job.drive_export_bytes / (1024 * 1024)).toFixed(1)} MiB)`
+                : ""}
+              。请<strong>立即在 Colab Web 点击「断开连接并删除运行时」停计费</strong>，从浏览器高速下载到本地后粘贴路径到下方一键导入！
+            </div>
+          )}
+
+          {/* Local offline Drive bundle / part tar importer */}
+          <div className="flex flex-wrap items-center gap-2 rounded border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-2">
+            <span className="text-[11px] text-zinc-400">离线包一键导入：</span>
+            <input
+              type="text"
+              value={cwBundlePath}
+              onChange={(e) => setCwBundlePath(e.target.value)}
+              placeholder="粘贴从 Google Drive 下载的 .tar（或含分片 .tar 的目录）路径，如 E:\Downloads\rpgv_export_xxx.tar"
+              className="min-w-[260px] flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-100"
+            />
+            <button
+              type="button"
+              disabled={busy !== "" || Boolean(activeSynthJob) || !cwBundlePath.trim()}
+              onClick={async () => {
+                setBusy("cw_import");
+                setMsg(null);
+                try {
+                  const res = await api.importColabWebBundle(slug, {
+                    bundle_path: cwBundlePath.trim(),
+                    release_leases: true,
+                  });
+                  onJobStarted(res.job);
+                  setMsg({ ok: true, text: `已启动离线音频包导入任务 #${res.job.job_id}，完成后将自动刷新数据库进度！` });
+                  refreshWorkerStatuses();
+                } catch (err) {
+                  setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                } finally {
+                  setBusy("");
+                }
+              }}
+              className="flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+            >
+              <Download className="h-3 w-3" /> 导入离线结果包
+            </button>
+          </div>
+
+          {cwStatus?.job?.state === "waiting_browser_drop" && cwStatus.job.drop_bundle_path && (
+            <div className="rounded border border-violet-400/40 bg-violet-500/15 px-2.5 py-2 text-[11px] text-violet-100">
+              📦 <strong>浏览器直传包已生成</strong>：请将{" "}
+              <code className="text-amber-200">{cwStatus.job.drop_bundle_path}</code>{" "}
+              直接拖入 Colab Web 左侧文件栏 <code className="text-violet-200">/content/rpgv_drop/</code>，上传完成后会自动解包并立即开跑！
+            </div>
+          )}
+
+          {(cwStatus?.job?.job_id || lastColabWebJob) && (
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
+              {cwStatus?.job?.job_id && (
+                <span>
+                  批次：<code className="text-zinc-200">{cwStatus.job.job_id}</code> ({cwStatus.job.upload_mode})
+                </span>
+              )}
+              <span>
+                状态：<strong className="uppercase text-violet-300">{cwStatus?.job?.state || lastColabWebJob?.status}</strong>
+              </span>
+              {cwStatus?.job && cwStatus.job.total > 0 && (
+                <span>
+                  已入库：{cwStatus.job.ok.toLocaleString()}/{cwStatus.job.total.toLocaleString()}
+                  {cwStatus.job.rate_lps > 0 ? ` · ${cwStatus.job.rate_lps} l/s (${cwStatus.job.rtf}× RTF)` : ""}
+                </span>
+              )}
+              {(cwStatus?.job?.active_leases || 0) > 0 && (
+                <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                  活跃租约：{cwStatus?.job?.active_leases.toLocaleString()} 句
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Live synthesis progress bar & recent audition strip */}

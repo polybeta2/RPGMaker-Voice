@@ -2,6 +2,11 @@ import type {
   AutoDLProbeResponse,
   AutoDLStatusResponse,
   AutoDLStopResponse,
+  ColabWebExportDriveResponse,
+  ColabWebPackResponse,
+  ColabWebProbeResponse,
+  ColabWebStatusResponse,
+  ColabWebStopResponse,
   CloudStatus,
   DialogueLine,
   DirEntry,
@@ -337,6 +342,68 @@ export const api = {
     req<AutoDLStopResponse>(`/api/workspaces/${encodeURIComponent(slug)}/autodl/stop`, {
       method: "POST",
       body: JSON.stringify(payload || {}),
+    }),
+  getColabWebCell: (tunnels = 3, protocol: "http2" | "quic" = "http2", driveOffload = false) =>
+    req<{ ok: boolean; tunnels: number; protocol: string; drive_offload: boolean; drive_out_dir: string; cell: string }>(
+      `/api/colab-web/cell?tunnels=${encodeURIComponent(String(tunnels))}&protocol=${encodeURIComponent(protocol)}&drive_offload=${driveOffload ? "1" : "0"}`
+    ),
+  getColabWebStatus: (slug?: string, signal?: AbortSignal) =>
+    req<ColabWebStatusResponse>(
+      slug ? `/api/colab-web/status?slug=${encodeURIComponent(slug)}` : "/api/colab-web/status",
+      { signal }
+    ),
+  probeColabWeb: (payload: { urls: string; token: string }) =>
+    req<ColabWebProbeResponse>("/api/colab-web/probe", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  packColabWebBundle: (
+    slug: string,
+    payload: { shard_size?: number; order?: "asc" | "desc"; audio_quality?: "balanced" | "high" }
+  ) =>
+    req<ColabWebPackResponse>(`/api/workspaces/${encodeURIComponent(slug)}/colab-web/pack`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  runColabWebSynth: (
+    slug: string,
+    payload: {
+      urls: string;
+      token: string;
+      upload_mode?: "tunnel" | "browser-drop";
+      download_mode?: "tunnel" | "drive";
+      drive_out_dir?: string;
+      shard_size?: number;
+      order?: "asc" | "desc";
+      checkpoint_lines?: number;
+      chunk_mb?: number;
+      audio_quality?: "balanced" | "high";
+    }
+  ) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/colab-web/synth`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  exportColabWebDrive: (
+    slug: string,
+    payload: { urls?: string; token?: string; drive_out_dir?: string; cleanup_parts?: boolean }
+  ) =>
+    req<ColabWebExportDriveResponse>(`/api/workspaces/${encodeURIComponent(slug)}/colab-web/export-drive`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importColabWebBundle: (
+    slug: string,
+    payload: { bundle_path: string; expected_sha256?: string; release_leases?: boolean }
+  ) =>
+    req<{ job: JobRecord }>(`/api/workspaces/${encodeURIComponent(slug)}/colab-web/import-bundle`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  stopColabWeb: (slug: string, payload: { urls?: string; token?: string }) =>
+    req<ColabWebStopResponse>(`/api/workspaces/${encodeURIComponent(slug)}/colab-web/stop`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   prepareScript: (
     slug: string,

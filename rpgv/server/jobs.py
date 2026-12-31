@@ -52,6 +52,8 @@ _KIND_FAMILY_MAP: dict[str, str] = {
     "cast_generate": "cast_generate",
     "synth": "synth",
     "autodl_synth": "synth",
+    "colab_web_synth": "synth",
+    "colab_web_import": "synth",
     "kaggle_synth": "synth",
     "kaggle_submit": "synth",
     "kaggle_pull": "synth",

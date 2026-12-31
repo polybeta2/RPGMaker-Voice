@@ -33,24 +33,27 @@ def test_gpu_profiles_and_normalization():
     p80 = get_gpu_profile("A100-80GB")
     assert p80["colab_gpu"] == "A100"
     assert p80["high_mem"] is True
-    assert p80["max_batch"] == 40
-    assert p80["server_instances"] == 2
+    assert p80["max_batch"] == 32
+    assert p80["server_instances"] == 8
     assert p80["dl_workers"] == 8
-    assert p80["synth_concurrency"] == 80
+    assert p80["synth_concurrency"] == 256
+    assert p80["fast_batch_decode"] is True
     assert p80["chunk_size"] == 1000
 
     p40 = get_gpu_profile("A100-40GB")
     assert p40["colab_gpu"] == "A100"
     assert p40["high_mem"] is False
-    assert p40["max_batch"] == 28
-    assert p40["server_instances"] == 2
+    assert p40["max_batch"] == 32
+    assert p40["server_instances"] == 4
+    assert p40["fast_batch_decode"] is True
 
     pg4 = get_gpu_profile("G4")
     assert pg4["colab_gpu"] == "G4"
     assert pg4["high_mem"] is False
-    assert pg4["max_batch"] == 36
-    assert pg4["server_instances"] == 3
+    assert pg4["max_batch"] == 32
+    assert pg4["server_instances"] == 8
     assert pg4["dl_workers"] == 8
+    assert pg4["fast_batch_decode"] is True
 
     assert parse_gpu_chain("G4, a100 80gb, a100-40gb") == ["G4", "A100-80GB", "A100-40GB"]
 

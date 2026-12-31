@@ -25,6 +25,17 @@ from rpgv.cloud.autodl_ctl import (
     stop_autodl_worker,
 )
 from rpgv.cloud.colab_ctl import load_cloud_state, start_gpu_server, stop_gpu_server
+from rpgv.cloud.colab_web_ctl import (
+    DEFAULT_DRIVE_OUT_DIR as COLAB_WEB_DEFAULT_DRIVE_OUT_DIR,
+    _collect_required_voices as _cw_collect_voices,
+    export_colab_web_drive,
+    generate_colab_web_cell,
+    get_colab_web_job_status,
+    import_colab_web_bundle,
+    pack_browser_drop_bundle,
+    probe_colab_web,
+    stop_colab_web_worker,
+)
 from rpgv.cloud.kaggle_ctl import (
     cleanup_kaggle_director,
     cleanup_kaggle_resources,
@@ -564,10 +575,24 @@ async def cloud_control(
     shard_size: int = 4000,
     order: str = "desc",
     cleanup_remote: bool = False,
+    urls: str = "",
+    tunnels: int = 3,
+    drive_offload: bool = False,
+    drive_out_dir: str = "",
+    bundle_path: str = "",
+    expected_sha256: str = "",
 ) -> str:
-    """Manage Google Colab GPU sessions, free Kaggle Dual-T4 (T4x2), and AutoDL/SSH GPU batch workers.
+    """Manage Google Colab GPU sessions, Plan E Colab Web Bridge (with Drive Offload), Kaggle Dual-T4 (T4x2), and AutoDL/SSH GPU workers.
 
-    Colab actions: `status` | `start` | `stop` (ALWAYS stop Colab GPU billing immediately when done).
+    Colab CLI actions: `status` | `start` | `stop` (ALWAYS stop Colab GPU billing immediately when done).
+    Plan E Colab Web Bridge actions (uses `COLAB_WEB_TOKEN` env var — never pass secrets in tool args):
+      `colab_web_cell` (generates 1-cell launcher; pass `drive_offload=True` for GPU->Drive decoupling)
+      `colab_web_probe` (requires `urls`; inspects GPU, BDec, tunnel latency, cached voices & Drive mount)
+      `colab_web_pack` (requires `slug`; packs compact Opus+gzip browser-drop tar)
+      `colab_web_status` (requires `slug`)
+      `colab_web_export_drive` (requires `slug`; bundles remote finished parts onto Google Drive so GPU can stop immediately)
+      `colab_web_import_bundle` (requires `slug` & `bundle_path`; imports downloaded Drive bundle/part tar into audio/ + DB)
+      `colab_web_stop` (requires `slug`; confirmed remote kill + lease release)
     Kaggle T4x2 TTS actions: `kaggle_detect` | `kaggle_status` | `kaggle_submit` | `kaggle_pull` | `kaggle_cleanup`.
     Kaggle T4x2 Scene Director actions: `kaggle_direct_status` | `kaggle_direct_submit` | `kaggle_direct_pull` | `kaggle_direct_cleanup`.
     AutoDL / SSH GPU actions: `autodl_detect` | `autodl_status` | `autodl_stop` (use `rpgv autodl synth` CLI or Web UI for live streaming synthesis).
@@ -656,11 +681,102 @@ async def cloud_control(
                 db.close()
 
         return _dump(await _to_thread_safe(_autodl_op))
+    if act == "colab_web_cell":
+        n_tunnels = max(1, min(4, int(tunnels)))
+        out_dir = (drive_out_dir or COLAB_WEB_DEFAULT_DRIVE_OUT_DIR).strip()
+        return _dump(
+            {
+                "ok": True,
+                "tunnels": n_tunnels,
+                "protocol": "http2",
+                "drive_offload": bool(drive_offload),
+                "drive_out_dir": out_dir,
+                "cell": generate_colab_web_cell(
+                    tunnels=n_tunnels,
+                    protocol="http2",
+                    drive_offload=bool(drive_offload),
+                    drive_out_dir=out_dir,
+                ),
+            }
+        )
+    if act == "colab_web_probe":
+        if not urls.strip():
+            raise ValueError("'urls' is required for action 'colab_web_probe'.")
+        return _dump(await _to_thread_safe(probe_colab_web, urls=urls, token=""))
+    if act in (
+        "colab_web_status",
+        "colab_web_pack",
+        "colab_web_export_drive",
+        "colab_web_import_bundle",
+        "colab_web_stop",
+    ):
+        clean_slug = _require_slug(slug, act)
+
+        def _cw_op() -> dict[str, Any]:
+            ws, _, db = _open(clean_slug)
+            try:
+                if act == "colab_web_status":
+                    return {"ok": True, "job": get_colab_web_job_status(ws, db=db)}
+                if act == "colab_web_pack":
+                    groups = db.get_pending_synth_groups(limit=None, require_locked_voice=True)
+                    if order == "desc":
+                        groups.reverse()
+                    if shard_size > 0:
+                        groups = groups[:shard_size]
+                    if not groups:
+                        raise ValueError("No pending lines ready for packing.")
+                    speaker_ids = {str(g["speaker_id"]) for g in groups}
+                    req_voices = _cw_collect_voices(db, ws, speaker_ids)
+                    items = [
+                        {
+                            "dedup_key": str(g["dedup_key"]),
+                            "speaker_id": str(g["speaker_id"]),
+                            "voice_cache_key": req_voices[str(g["speaker_id"])][0],
+                            "tts_text": str(g["tts_text"] or g["jp_text"] or ""),
+                            "style_caption": str(g["style_caption"] or ""),
+                        }
+                        for g in groups
+                    ]
+                    return {
+                        "ok": True,
+                        **pack_browser_drop_bundle(
+                            db,
+                            ws,
+                            items=items,
+                            required_voices=req_voices,
+                            job_id=f"pack_{clean_slug[:8]}",
+                        ),
+                    }
+                if act == "colab_web_export_drive":
+                    return export_colab_web_drive(
+                        ws,
+                        urls=urls.strip() or None,
+                        token="",
+                        drive_out_dir=(drive_out_dir or COLAB_WEB_DEFAULT_DRIVE_OUT_DIR).strip(),
+                        cleanup_parts=cleanup_remote,
+                    )
+                if act == "colab_web_import_bundle":
+                    if not bundle_path.strip():
+                        raise ValueError("'bundle_path' is required for action 'colab_web_import_bundle'.")
+                    return import_colab_web_bundle(
+                        db,
+                        ws,
+                        bundle_path.strip(),
+                        expected_sha256=expected_sha256.strip(),
+                        release_leases=True,
+                    )
+                return stop_colab_web_worker(ws, db=db, urls=urls.strip() or None, release_leases=True)
+            finally:
+                db.close()
+
+        return _dump(await _to_thread_safe(_cw_op))
     raise ValueError(
         f"Unknown action '{action}'. Expected status|start|stop|kaggle_detect|"
         "kaggle_status|kaggle_submit|kaggle_pull|kaggle_cleanup|"
         "kaggle_direct_status|kaggle_direct_submit|kaggle_direct_pull|kaggle_direct_cleanup|"
-        "autodl_detect|autodl_status|autodl_stop."
+        "autodl_detect|autodl_status|autodl_stop|"
+        "colab_web_cell|colab_web_probe|colab_web_pack|colab_web_status|"
+        "colab_web_export_drive|colab_web_import_bundle|colab_web_stop."
     )
 
 

@@ -668,6 +668,7 @@ def _start_servers(
     batch_wait_ms: int,
     empty_cache_interval: int,
     ref_pad_bucket: int,
+    fast_batch_decode: bool = False,
 ) -> list[int]:
     _kill_servers(work_link)
     use_model_fp16 = any(cc < 80 for _, _, cc, _ in gpus)
@@ -694,7 +695,7 @@ def _start_servers(
     base_env["IRODORI_FAST_RUNTIME"] = "1"
     base_env["IRODORI_FAST_BATCH_DP"] = "1"
     base_env["IRODORI_FAST_REUSE_COND"] = "1"
-    base_env["IRODORI_FAST_BATCH_DECODE"] = "0"
+    base_env["IRODORI_FAST_BATCH_DECODE"] = "1" if fast_batch_decode else "0"
     base_env["IRODORI_REF_PAD_BUCKET"] = str(ref_pad_bucket)
     base_env["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "1"
     base_env["NVIDIA_TF32_OVERRIDE"] = "1"
@@ -796,14 +797,27 @@ def _warmup_ports(ports: list[int], api_key: str, items: list[dict]) -> None:
 def _auto_profile(gpus: list[tuple[int, str, int, int]]) -> dict[str, int]:
     min_vram = min(v for _, _, _, v in gpus)
     n_gpu = len(gpus)
-    if min_vram >= 44000:
+    if min_vram >= 70000:
+        # A100-80GB / H100 / G4 96GB: empirically tuned 8x32 + fast_batch_decode=1 (~39.9GB VRAM, +24% vs 4x16)
         return {
-            "instances_per_gpu": 4,
-            "max_batch": 16,
+            "instances_per_gpu": 8,
+            "max_batch": 32,
             "batch_wait_ms": 20,
             "empty_cache_interval": 400,
-            "concurrency": 96 * n_gpu,
+            "concurrency": 256 * n_gpu,
             "ffmpeg_workers": min(16, max(8, (os.cpu_count() or 12) - 2)),
+            "fast_batch_decode": 1,
+        }
+    if min_vram >= 36000:
+        # A100-40GB / A6000 48GB: 4x32 + fast_batch_decode=1 (~20-24GB VRAM, +12-18% vs 4x16)
+        return {
+            "instances_per_gpu": 4,
+            "max_batch": 32,
+            "batch_wait_ms": 20,
+            "empty_cache_interval": 400,
+            "concurrency": 160 * n_gpu,
+            "ffmpeg_workers": min(16, max(8, (os.cpu_count() or 12) - 2)),
+            "fast_batch_decode": 1,
         }
     if min_vram >= 22000:
         # RTX 4090 / 5090 / 3090 / L4 (24GB-32GB): 4x12 ~18.4 GB VRAM -> 115x-169x RTF on 4090!
@@ -814,6 +828,7 @@ def _auto_profile(gpus: list[tuple[int, str, int, int]]) -> dict[str, int]:
             "empty_cache_interval": 400,
             "concurrency": 80 * n_gpu,
             "ffmpeg_workers": min(16, max(8, (os.cpu_count() or 12) - 2)),
+            "fast_batch_decode": 0,
         }
     if min_vram >= 15000:
         return {
@@ -823,6 +838,7 @@ def _auto_profile(gpus: list[tuple[int, str, int, int]]) -> dict[str, int]:
             "empty_cache_interval": 400,
             "concurrency": 48 * n_gpu,
             "ffmpeg_workers": min(12, max(6, (os.cpu_count() or 8) - 2)),
+            "fast_batch_decode": 0,
         }
     return {
         "instances_per_gpu": 2,
@@ -831,6 +847,7 @@ def _auto_profile(gpus: list[tuple[int, str, int, int]]) -> dict[str, int]:
         "empty_cache_interval": 400,
         "concurrency": 40 * n_gpu,
         "ffmpeg_workers": min(10, max(4, (os.cpu_count() or 8) - 2)),
+        "fast_batch_decode": 0,
     }
 
 
@@ -845,6 +862,7 @@ def main() -> None:
     ap.add_argument("--max-batch", type=int, default=0)
     ap.add_argument("--concurrency", type=int, default=0)
     ap.add_argument("--ffmpeg-workers", type=int, default=0)
+    ap.add_argument("--fast-batch-decode", type=int, default=-1, help="-1=auto by VRAM, 0=off, 1=on")
     ap.add_argument("--resume", action="store_true", help="Resume an interrupted shard preserving existing progress")
     args = ap.parse_args()
 
@@ -948,11 +966,12 @@ def main() -> None:
         max_batch = args.max_batch or int(payload.get("max_batch") or prof["max_batch"])
         conc = args.concurrency or int(payload.get("concurrency") or prof["concurrency"])
         ff = args.ffmpeg_workers or int(payload.get("ffmpeg_workers") or prof["ffmpeg_workers"])
+        bdec = bool(args.fast_batch_decode) if args.fast_batch_decode in (0, 1) else bool(payload.get("fast_batch_decode", prof.get("fast_batch_decode", 0)))
         ckpt_lines = max(200, int(args.checkpoint_lines or payload.get("checkpoint_lines") or 2000))
 
         print(
             f"[autodl-worker] shard={shard_id} worker={worker_id} items={len(items)} resume={args.resume} "
-            f"gpus={gpus} inst/gpu={inst} batch={max_batch} conc={conc} ffmpeg={ff} ckpt={ckpt_lines}",
+            f"gpus={gpus} inst/gpu={inst} batch={max_batch} conc={conc} bdec={int(bdec)} ffmpeg={ff} ckpt={ckpt_lines}",
             flush=True,
         )
 
@@ -971,6 +990,7 @@ def main() -> None:
             batch_wait_ms=prof["batch_wait_ms"],
             empty_cache_interval=prof["empty_cache_interval"],
             ref_pad_bucket=ref_pad_bucket,
+            fast_batch_decode=bdec,
         )
         _warmup_ports(ports, api_key, items)
 
