@@ -1331,14 +1331,21 @@ def run_colab_web_synthesis(
             log_fn,
         )
 
-        # 5. Poll progress & stream-download micro-parts with Range resume
+        # 5. Poll progress & stream-download micro-parts in parallel across all tunnels with Range resume
         def _drain_parts(parts_list: list[dict[str, Any]]) -> None:
             nonlocal imported_ok, imported_fail
+            pending: list[tuple[str, str]] = []
             for pmeta in parts_list:
                 pname = str(pmeta.get("name") or "")
                 psha = str(pmeta.get("sha256") or "")
-                if not pname or pname in imported_parts:
-                    continue
+                if pname and pname not in imported_parts:
+                    pending.append((pname, psha))
+            if not pending:
+                return
+            dl_workers = max(1, min(len(parsed_urls), len(pending)))
+
+            def _fetch_one(item: tuple[str, str]) -> tuple[str, Path]:
+                pname, psha = item
                 local_tar = stage_dir / pname
                 download_part_resumable(
                     pool,
@@ -1347,6 +1354,19 @@ def run_colab_web_synthesis(
                     expected_sha256=psha,
                     cancel_event=cancel_event,
                 )
+                return pname, local_tar
+
+            if dl_workers <= 1:
+                fetched = [_fetch_one(it) for it in pending]
+            else:
+                fetched = []
+                with ThreadPoolExecutor(max_workers=dl_workers) as dl_ex:
+                    futs = [dl_ex.submit(_fetch_one, it) for it in pending]
+                    for fut in as_completed(futs):
+                        fetched.append(fut.result())
+                fetched.sort(key=lambda x: x[0])
+
+            for pname, local_tar in fetched:
                 ok_c, fail_c = _import_part_tar(db, workspace_dir, local_tar, worker_id=wid)
                 imported_ok += ok_c
                 imported_fail += fail_c
