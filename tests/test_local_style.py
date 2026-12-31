@@ -49,6 +49,18 @@ def test_persona_differentiates_identical_sfw_lines():
     assert _RE_STRIP.sub("", tts2) == jp
 
 
+def test_r18_dignified_short_line_avoids_contradictory_tags_and_slow_pause():
+    """Regression: dignified persona on a short comma-split line must not emit conflicting
+    `[authoritative, alluring]` or wrap the whole short clause in `<slow>`."""
+    jp = "余の部屋で作ってもらおう、ほらほら……"
+    style, tts = generate_line_style(jp, is_r18=True, persona=PersonaProfile(dignified=True), ev_stage="mid")
+    assert "[authoritative, alluring]" not in tts
+    assert "[alluring, calm]" in tts
+    assert "<slow>" not in tts
+    assert _RE_STRIP.sub("", tts) == jp
+    assert validate_annotated_line(jp, style, tts) == []
+
+
 def test_r18_rules_cover_teasing_breathless_and_stutter():
     r18_cases = [
         ("ふふっ……どうかしら？　気持ちいいでしょう♡", PersonaProfile(seductive=True), "[soft breathy giggle]"),

@@ -152,10 +152,17 @@ def generate_colab_web_cell(
         f"{drive_lines}"
         f"BRIDGE_URL = {bridge_url!r}\n"
         "subprocess.run(['curl', '-fsSL', '--max-time', '60', '-o', '/tmp/colab_web_bridge.py', BRIDGE_URL], check=True)\n"
-        "subprocess.run([\n"
-        "    sys.executable, '-u', '/tmp/colab_web_bridge.py',\n"
-        f"    '--tunnels', '{n}', '--protocol', '{proto}', '--drive-out-dir', {out_dir!r},\n"
-        "], check=True)\n"
+        "_p = subprocess.Popen(\n"
+        "    [sys.executable, '-u', '/tmp/colab_web_bridge.py',\n"
+        f"     '--tunnels', '{n}', '--protocol', '{proto}', '--drive-out-dir', {out_dir!r}],\n"
+        "    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,\n"
+        ")\n"
+        "try:\n"
+        "    for _line in _p.stdout:\n"
+        "        print(_line, end='', flush=True)\n"
+        "finally:\n"
+        "    _p.terminate()\n"
+        "    _p.wait()\n"
     )
 
 

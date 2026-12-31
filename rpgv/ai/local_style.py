@@ -122,7 +122,7 @@ ARCHETYPE_MAP: dict[str, tuple[str, str]] = {
     # R18 archetypes (all strictly using Aratako docs/tags.csv Tier-1 delivery tags)
     "r18_tease_seductive": ("妖艶にからかうように甘く囁く", "alluring, teasing"),
     "r18_whisper_sweet": ("甘く誘うように艶やかに囁く", "affectionate, breathy"),
-    "r18_dignified_cold": ("余裕と威厳を保ち艶やかに見下ろす", "authoritative, alluring"),
+    "r18_dignified_cold": ("余裕と威厳を保ち艶やかに見下ろす", "alluring, calm"),
     "r18_pant_sweet": ("息を乱しながら甘く喘ぐ", "breathless, breathy"),
     "r18_shy_tremble": ("恥ずかしそうに震える声で", "bashful, trembling"),
     "r18_desperate_plead": ("切羽詰まった震える声で必死に訴える", "anxious, breathless"),
@@ -1431,14 +1431,15 @@ def generate_line_style(
         elif n >= 22 and (n_q >= 1 or _RE_TEASE_WORD.search(raw) or prof.seductive):
             arch = "r18_tease_seductive"
             event_prefix = "[soft breathy giggle]" if n_q >= 1 else ""
-            scoped_tag = "slow" if prof.dignified else "soft"
+            scoped_tag = "slow" if (prof.dignified and (has_newline or n >= 28)) else "soft"
             scoped_mode = "last_line" if has_newline else "full"
             add_mid_pause = True
         elif prof.dignified and n >= 18 and n_small == 0 and not has_stutter:
             arch = "r18_dignified_cold"
-            scoped_tag = "slow"
+            # Avoid wrapping short single-line comma clauses in <slow>, which triggers ~1s dead pauses & register jumps
+            scoped_tag = "slow" if (has_newline or n >= 28) else None
             scoped_mode = "last_line" if has_newline else "full"
-            add_mid_pause = True
+            add_mid_pause = n >= 24
         elif n_ell >= 3 or n <= 9:
             arch = "r18_weak_sigh" if (n <= 10 and n_excl == 0) else "r18_shy_tremble"
             event_prefix = "[breathy sigh]" if arch == "r18_weak_sigh" else "[trembling breath]"
@@ -1478,7 +1479,7 @@ def generate_line_style(
             elif neural_emotion in ("Angry", "Disgusted"):
                 arch = "r18_dignified_cold" if prof.dignified else "r18_flustered"
                 if arch == "r18_dignified_cold":
-                    scoped_tag = "slow"
+                    scoped_tag = "slow" if (has_newline or n >= 28) else None
             elif neural_emotion == "Happy":
                 arch = "r18_tease_seductive"
                 if not event_prefix and (n >= 14 or n_q >= 1):
@@ -1525,7 +1526,7 @@ def generate_line_style(
             elif arch == "r18_flustered" and not event_prefix:
                 event_prefix = "[breathy gasp]"
             elif arch == "r18_dignified_cold":
-                scoped_tag = "slow"
+                scoped_tag = "slow" if (has_newline or n >= 28) else None
             elif arch == "r18_whisper_sweet":
                 scoped_tag = "soft"
 

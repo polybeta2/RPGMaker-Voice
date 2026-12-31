@@ -66,6 +66,7 @@ ALLOWED_DELIVERY_CUES: frozenset[str] = frozenset({
     "tearful, trembling",
     "hushed, reflective",
     "exasperated, calm",
+    "alluring, calm",
     "alluring, teasing",
     "affectionate, breathy",
     "authoritative, alluring",

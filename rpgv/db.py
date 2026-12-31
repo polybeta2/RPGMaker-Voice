@@ -1409,7 +1409,7 @@ class ProjectDB:
 
     def get_done_lines_for_manifest(self) -> list[dict[str, Any]]:
         sql = """
-            SELECT loc_key, text_hash, alt_text_hash, audio_relpath
+            SELECT loc_key, face_name, text_hash, alt_text_hash, raw_text, clean_text, jp_text, audio_relpath
             FROM lines
             WHERE status = 'done' AND audio_relpath IS NOT NULL
             ORDER BY line_id ASC

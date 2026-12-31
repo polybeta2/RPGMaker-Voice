@@ -246,3 +246,38 @@ def test_extract_command_list_hashes_raw_text(tmp_path: Path):
     assert len(lines) == 1
     assert lines[0].clean_text == "ルカさん、個！"
     assert lines[0].text_hash == fnv1a_djb2_hash(raw)
+
+
+def test_common_events_keyed_by_array_index_even_with_duplicate_or_zero_ids(tmp_path: Path):
+    """CommonEvents with stale/duplicate/zero `id` fields must be keyed by runtime array index."""
+    ces = [
+        None,
+        {
+            "id": 0,  # stale zero id at slot 1
+            "list": [
+                {"code": 101, "parameters": ["alice_fc5", 0, 0, 2]},
+                {"code": 401, "parameters": ["スロット1のセリフ"]},
+                {"code": 0, "parameters": []},
+            ],
+        },
+        {
+            "id": 84,  # duplicated id at slot 2
+            "list": [
+                {"code": 101, "parameters": ["alice_fc5", 0, 0, 2]},
+                {"code": 401, "parameters": ["スロット2のセリフ"]},
+                {"code": 0, "parameters": []},
+            ],
+        },
+        {
+            "id": 84,  # same duplicated id at slot 3
+            "list": [
+                {"code": 101, "parameters": ["alice_fc7", 1, 0, 2]},
+                {"code": 401, "parameters": ["スロット3のセリフ"]},
+                {"code": 0, "parameters": []},
+            ],
+        },
+    ]
+    (tmp_path / "CommonEvents.json").write_text(json.dumps(ces), encoding="utf-8")
+    lines, _ = extract_mv_mz(tmp_path)
+    loc_keys = [ln.loc_key for ln in lines]
+    assert loc_keys == ["common:001:idx:0", "common:002:idx:0", "common:003:idx:0"]

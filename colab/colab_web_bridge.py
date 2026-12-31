@@ -785,14 +785,15 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 def _register_voice(ports: list[int], api_key: str, voice_id: str, wav_path: Path) -> None:
+    import urllib.parse
+    safe_vid = urllib.parse.quote(voice_id, safe="")
     for port in ports:
-        # Check if already registered or upload via curl -K - (keeps api_key off argv)
         cfg_lines = [
-            f'url = "http://127.0.0.1:{port}/v1/voices"',
+            f'url = "http://127.0.0.1:{port}/v1/audio/voices"',
             'request = "POST"',
             f'header = "Authorization: Bearer {api_key}"',
             f'form-string = "voice_id={voice_id}"',
-            f'form = "audio=@{wav_path}"',
+            f'form = "file=@\\"{wav_path}\\";type=audio/wav"',
             'max-time = 30',
         ]
         p = subprocess.run(
@@ -805,12 +806,11 @@ def _register_voice(ports: list[int], api_key: str, voice_id: str, wav_path: Pat
         code = (p.stdout or "").strip()
         if code in ("200", "201", "409"):
             continue
-        # Retry PUT
         cfg_put = [
-            f'url = "http://127.0.0.1:{port}/v1/voices/{voice_id}"',
+            f'url = "http://127.0.0.1:{port}/v1/audio/voices/{safe_vid}"',
             'request = "PUT"',
             f'header = "Authorization: Bearer {api_key}"',
-            f'form = "audio=@{wav_path}"',
+            f'form = "file=@\\"{wav_path}\\";type=audio/wav"',
             'max-time = 30',
         ]
         p2 = subprocess.run(
@@ -857,10 +857,24 @@ def main() -> None:
     conc = max(1, int(cfg.get("concurrency") or 32))
     job_id = str(cfg["job_id"])
 
-    # Register unique voices across all loopback TTS ports
+    # Register unique voices across all loopback TTS ports in parallel (inside error guard)
     unique_vkeys = sorted({str(it.get("voice_cache_key") or it.get("speaker_id") or "") for it in items if it.get("voice_cache_key") or it.get("speaker_id")})
-    for vk in unique_vkeys:
-        _register_voice(ports, api_key, vk, voices_dir / f"{vk}.wav")
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_vkeys)))) as vpool:
+            list(vpool.map(lambda vk: _register_voice(ports, api_key, vk, voices_dir / f"{vk}.wav"), unique_vkeys))
+    except Exception as exc:
+        _atomic_json(prog_path, {
+            "state": "failed",
+            "job_id": job_id,
+            "done": 0,
+            "ok": 0,
+            "fail": 0,
+            "total": len(items),
+            "rate_lps": 0.0,
+            "rtf": 0.0,
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+        raise
 
     lock = threading.Lock()
     buf_results: list[dict] = []
@@ -905,14 +919,19 @@ def main() -> None:
         sid = str(it["speaker_id"])
         vk = str(it.get("voice_cache_key") or sid)
         rel = f"{sid}/{dk}.ogg"
+        irodori_opts: dict = {}
+        sc = str(it.get("style_caption") or "").strip()
+        if sc:
+            irodori_opts["style_caption"] = sc
         body = json.dumps({
-            "text": it["tts_text"],
-            "voice_id": vk,
-            "style_caption": it.get("style_caption") or "",
+            "model": "irodori-tts",
+            "voice": vk,
+            "input": it["tts_text"],
             "response_format": "wav",
-        }).encode("utf-8")
+            "irodori": irodori_opts,
+        }, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/tts",
+            f"http://127.0.0.1:{port}/v1/audio/speech",
             data=body,
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
             method="POST",
@@ -1585,6 +1604,19 @@ def _bootstrap_irodori_servers(work_dir: Path, gpu_info: dict[str, Any], api_key
 
     instances = int(gpu_info.get("instances") or 2)
     ports = [8088 + i for i in range(instances)]
+    # Reuse already-running healthy loopback servers on restart (instant 0s boot!)
+    already_up: list[int] = []
+    for port in ports:
+        try:
+            r = subprocess.run(["curl", "-sS", "-m", "2", f"http://127.0.0.1:{port}/health"], capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip().startswith("{"):
+                already_up.append(port)
+        except Exception:
+            pass
+    if len(already_up) == len(ports):
+        print(f"[colab-web] Reusing {len(already_up)} live Irodori-TTS server(s) on ports {already_up}", flush=True)
+        return already_up
+
     log_dir = work_dir / "tts_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     procs: dict[int, tuple[subprocess.Popen[Any], Path]] = {}
@@ -1646,7 +1678,12 @@ def main() -> None:
 
     token = args.token.strip() or secrets.token_hex(20)
     gpu_info = _detect_gpu_info()
-    tts_api_key = secrets.token_hex(16)
+    key_file = work_dir / "tts_api_key.txt"
+    if key_file.exists():
+        tts_api_key = key_file.read_text(encoding="utf-8").strip() or secrets.token_hex(16)
+    else:
+        tts_api_key = secrets.token_hex(16)
+        key_file.write_text(tts_api_key, encoding="utf-8")
     tts_ports: list[int] = []
     if not args.no_gpu_setup:
         print(f"[colab-web] Detected GPU: {gpu_info['gpu']} ({gpu_info['vram_mib']} MiB) -> {gpu_info['instances']}x{gpu_info['max_batch']}", flush=True)

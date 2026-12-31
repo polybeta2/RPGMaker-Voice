@@ -89,15 +89,18 @@ def extract_mv_mz(
                     )
                 )
 
-    # 2. CommonEvents
+    # 2. CommonEvents (keyed by authoritative runtime array index arr_idx; falls back to ev["id"] only for slot 0)
     ce_path = data_dir / "CommonEvents.json"
     if ce_path.exists():
         ce_list = _read_json(ce_path)
         if isinstance(ce_list, list):
-            for ev in ce_list:
-                if not isinstance(ev, dict) or ev.get("id") is None:
+            for arr_idx, ev in enumerate(ce_list):
+                if not isinstance(ev, dict):
                     continue
-                ce_id = int(ev["id"])
+                raw_ce_id = ev.get("id")
+                ce_id = arr_idx if arr_idx > 0 else (int(raw_ce_id) if raw_ce_id is not None else 0)
+                if ce_id <= 0:
+                    continue
                 scope = f"common:{ce_id:03d}"
                 all_lines.extend(
                     extract_command_list(

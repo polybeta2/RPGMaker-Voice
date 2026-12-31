@@ -50,10 +50,21 @@ def test_js_and_python_hash_parity():
     assert "RE_WS_TRIM" in rb_text
     assert "push_pending_common_event" in rb_text
     assert "consume_pending_common_event" in rb_text
+    assert "resolve_common_event_id" in rb_text
+    assert "find_common_event_arr_idx" in rb_text
+    assert "loc_matches_hash?" in rb_text
+    assert "by_loc_h" in rb_text
+    assert "by_face_hash" in rb_text
+    assert "reserved_common_event" in rb_text
     assert "ce.list.equal?(list)" in rb_text
     m_cmd117 = re.search(r"def command_117\b(.*?)\n  end", rb_text, re.DOTALL)
     assert m_cmd117 is not None
     assert "@child_interpreter" not in m_cmd117.group(1)
+
+    js_text = js_path.read_text(encoding="utf-8")
+    assert "by_loc_h" in js_text
+    assert "by_face_hash" in js_text
+    assert "findCommonEventArrIdx" in js_text
 
 
 def _make_done_db(ws: Path) -> ProjectDB:
@@ -629,4 +640,73 @@ def test_audio_sync_recursive_scan_and_no_stdout_leak(tmp_path: Path, monkeypatc
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "[inject] synced" in captured.err
+
+
+def test_manifest_builds_by_loc_h_and_sparse_by_face_hash(tmp_path: Path):
+    from rpgv.inject.manifest import build_manifest
+
+    ws = tmp_path / "ws"
+    db = ProjectDB(ws / "project.db")
+    db.init_schema()
+    db.upsert_speaker("alice_s", "アリス(小)", enabled=True)
+    db.upsert_speaker("alice_e", "アリス(邪神)", enabled=True)
+    shared = "余の部屋で作ってもらおう、ほらほら……"
+    unique = "邪神だけのセリフ"
+    h_shared = fnv1a_djb2_hash(shared)
+    h_unique = fnv1a_djb2_hash(unique)
+    db.insert_lines([
+        {
+            "loc_key": "common:4001:idx:20",
+            "source_file": "CommonEvents.rvdata2",
+            "map_id": None, "event_id": 4001, "page_index": 0, "cmd_index": 20,
+            "face_name": "alice_fc5", "face_index": 1, "raw_speaker": "アリス",
+            "raw_text": shared, "clean_text": shared,
+            "text_hash": h_shared, "alt_text_hash": "",
+            "speaker_id": "alice_s", "jp_text": shared, "jp_source": "native",
+            "style_caption": "", "tts_text": shared,
+            "dedup_key": "1111111111111111", "status": "done",
+            "audio_relpath": "alice_s/1111111111111111.ogg", "duration_ms": 500, "model_used": "mock",
+        },
+        {
+            "loc_key": "common:4011:idx:8",
+            "source_file": "CommonEvents.rvdata2",
+            "map_id": None, "event_id": 4011, "page_index": 0, "cmd_index": 8,
+            "face_name": "alice_fc7", "face_index": 1, "raw_speaker": "アリス",
+            "raw_text": shared, "clean_text": shared,
+            "text_hash": h_shared, "alt_text_hash": "",
+            "speaker_id": "alice_e", "jp_text": shared, "jp_source": "native",
+            "style_caption": "", "tts_text": shared,
+            "dedup_key": "2222222222222222", "status": "done",
+            "audio_relpath": "alice_e/2222222222222222.ogg", "duration_ms": 500, "model_used": "mock",
+        },
+        {
+            "loc_key": "common:4011:idx:28",
+            "source_file": "CommonEvents.rvdata2",
+            "map_id": None, "event_id": 4011, "page_index": 0, "cmd_index": 28,
+            "face_name": "alice_fc7", "face_index": 1, "raw_speaker": "アリス",
+            "raw_text": unique, "clean_text": unique,
+            "text_hash": h_unique, "alt_text_hash": "",
+            "speaker_id": "alice_e", "jp_text": unique, "jp_source": "native",
+            "style_caption": "", "tts_text": unique,
+            "dedup_key": "3333333333333333", "status": "done",
+            "audio_relpath": "alice_e/3333333333333333.ogg", "duration_ms": 500, "model_used": "mock",
+        },
+    ])
+    cfg = WorkspaceConfig(
+        slug="t",
+        engine="vxace",
+        game_dir=str(tmp_path),
+        data_dir=str(tmp_path / "Data"),
+        audio_dir=str(tmp_path / "Audio"),
+    )
+    mf = build_manifest(db, cfg)
+    db.close()
+
+    assert mf["by_loc_h"]["common:4001:idx:20"] == h_shared[:8]
+    assert mf["by_loc_h"]["common:4011:idx:8"] == h_shared[:8]
+    assert mf["by_hash"][h_shared] == "alice_s/1111111111111111"
+    # Sparse override: alice_fc7 differs from global by_hash -> present; non-colliding entries omitted!
+    assert mf["by_face_hash"][f"alice_fc7:{h_shared}"] == "alice_e/2222222222222222"
+    assert f"alice_fc5:{h_shared}" not in mf["by_face_hash"]
+    assert f"alice_fc7:{h_unique}" not in mf["by_face_hash"]
     db.close()

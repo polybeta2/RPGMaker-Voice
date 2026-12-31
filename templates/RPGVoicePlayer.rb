@@ -27,7 +27,11 @@ module RPGVoicePlayer
   @stop_previous            = true
   @protagonist_set          = {}
   @by_loc                   = {}
+  @by_loc_h                 = {}
+  @by_face_hash             = {}
   @by_hash                  = {}
+  @ce_cache_oid             = nil
+  @ce_list_oid_to_idx       = {}
   @toast_sprite             = nil
   @toast_timer              = 0
 
@@ -61,11 +65,15 @@ module RPGVoicePlayer
               end
             end
             @by_loc = data["by_loc"] if data["by_loc"].is_a?(Hash)
+            @by_loc_h = data["by_loc_h"] if data["by_loc_h"].is_a?(Hash)
+            @by_face_hash = data["by_face_hash"] if data["by_face_hash"].is_a?(Hash)
             @by_hash = data["by_hash"] if data["by_hash"].is_a?(Hash)
             loaded_ok = true
           end
         rescue => _e
           @by_loc = {}
+          @by_loc_h = {}
+          @by_face_hash = {}
           @by_hash = {}
         end
       end
@@ -77,6 +85,8 @@ module RPGVoicePlayer
       load_prefs
     rescue => _e
       @by_loc = {}
+      @by_loc_h = {}
+      @by_face_hash = {}
       @by_hash = {}
     end
 
@@ -173,6 +183,12 @@ module RPGVoicePlayer
       if raw =~ /"by_loc"\s*:\s*\{(.*?)\}/m
         @by_loc = parse_flat_object($1)
       end
+      if raw =~ /"by_loc_h"\s*:\s*\{(.*?)\}/m
+        @by_loc_h = parse_flat_object($1)
+      end
+      if raw =~ /"by_face_hash"\s*:\s*\{(.*?)\}/m
+        @by_face_hash = parse_flat_object($1)
+      end
       if raw =~ /"by_hash"\s*:\s*\{(.*?)\}/m
         @by_hash = parse_flat_object($1)
       end
@@ -204,6 +220,34 @@ module RPGVoicePlayer
       sprintf("%08x%08x", fnv, djb)
     end
 
+    def resolve_common_event_id(cid)
+      i = cid.to_i
+      return 0 if i <= 0
+      if $data_common_events && (ce = $data_common_events[i])
+        if ce.respond_to?(:id) && ce.id && ce.id.to_i > 0
+          return ce.id.to_i
+        end
+      end
+      i
+    end
+
+    def find_common_event_arr_idx(list)
+      return 0 unless list && $data_common_events
+      if @ce_cache_oid != $data_common_events.object_id
+        @ce_cache_oid = $data_common_events.object_id
+        @ce_list_oid_to_idx = {}
+        $data_common_events.each_with_index do |ce, idx|
+          next unless ce && ce.list
+          @ce_list_oid_to_idx[ce.list.object_id] = idx
+        end
+      end
+      idx = @ce_list_oid_to_idx[list.object_id]
+      if idx && (ce = $data_common_events[idx]) && ce.list.equal?(list)
+        return idx
+      end
+      0
+    end
+
     def push_pending_common_event(cid)
       @pending_ce_stack ||= []
       @pending_ce_stack.push([cid.to_i, false])
@@ -223,13 +267,39 @@ module RPGVoicePlayer
       nil
     end
 
-    def play_for(loc_key, text)
+    def loc_matches_hash?(loc_key, h8)
+      return true if @by_loc_h.nil? || @by_loc_h.empty? || h8.nil? || h8.empty?
+      expected = @by_loc_h[loc_key]
+      return true if expected.nil? || expected.empty?
+      expected == h8 || expected.split(",").include?(h8)
+    end
+
+    def play_for(loc_key, text, alt_loc_keys = nil, face_name = nil)
       ensure_loaded
       return if @muted || @volume <= 0
+      h = (text && !text.empty?) ? fnv1a_djb2(text) : nil
+      h8 = h ? h[0, 8] : nil
       stem = nil
-      stem = @by_loc[loc_key] if loc_key && !@by_loc.empty?
-      if stem.nil? && text && !@by_hash.empty?
-        stem = @by_hash[fnv1a_djb2(text)]
+      if loc_key && !@by_loc.empty?
+        cand = @by_loc[loc_key]
+        stem = cand if cand && loc_matches_hash?(loc_key, h8)
+      end
+      if stem.nil? && alt_loc_keys && !@by_loc.empty?
+        Array(alt_loc_keys).each do |ak|
+          next unless ak
+          cand = @by_loc[ak]
+          if cand && loc_matches_hash?(ak, h8)
+            stem = cand
+            break
+          end
+        end
+      end
+      if stem.nil? && h && face_name && !@by_face_hash.empty?
+        fk = face_name.to_s.strip.downcase
+        stem = @by_face_hash["#{fk}:#{h}"] unless fk.empty?
+      end
+      if stem.nil? && h && !@by_hash.empty?
+        stem = @by_hash[h]
       end
       return if stem.nil? || stem.empty?
       if @mute_protagonist && !@protagonist_set.empty?
@@ -332,18 +402,19 @@ class Game_Interpreter
   def setup(list, event_id = 0)
     rpgv_orig_setup(list, event_id)
     @rpgv_scope = nil
-    pending_ce = RPGVoicePlayer.consume_pending_common_event
-    if pending_ce && pending_ce > 0
-      @rpgv_scope = sprintf("common:%03d", pending_ce)
-    elsif $data_common_events && list
-      $data_common_events.each_with_index do |ce, idx|
-        next unless ce
-        if ce.list.equal?(list)
-          ce_id = (ce.respond_to?(:id) && ce.id && ce.id > 0) ? ce.id : idx
-          @rpgv_scope = sprintf("common:%03d", ce_id)
-          break
-        end
-      end
+    @rpgv_alt_scope = nil
+    ce_arr_idx = RPGVoicePlayer.consume_pending_common_event
+    if !ce_arr_idx || ce_arr_idx <= 0
+      ce_arr_idx = RPGVoicePlayer.find_common_event_arr_idx(list)
+    end
+    if ce_arr_idx && ce_arr_idx > 0
+      @rpgv_scope = sprintf("common:%03d", ce_arr_idx)
+      ce_id = RPGVoicePlayer.resolve_common_event_id(ce_arr_idx)
+      @rpgv_alt_scope = sprintf("common:%03d", ce_id) if ce_id > 0 && ce_id != ce_arr_idx
+    end
+    if @rpgv_scope.nil? && list && list[0] && list[0].respond_to?(:code) && list[0].code == 999
+      p0 = list[0].parameters && list[0].parameters[0] ? list[0].parameters[0].to_i : 0
+      @rpgv_scope = sprintf("common:%03d", p0) if p0 > 0
     end
     if @rpgv_scope.nil? && event_id > 0 && $game_map && $game_map.events[event_id]
       ev = $game_map.events[event_id]
@@ -379,10 +450,10 @@ class Game_Interpreter
 
   alias rpgv_orig_command_117 command_117
   def command_117
-    cid = @params && @params[0] ? @params[0].to_i : 0
+    arr_idx = @params && @params[0] ? @params[0].to_i : 0
     pushed = false
-    if cid > 0
-      RPGVoicePlayer.push_pending_common_event(cid)
+    if arr_idx > 0
+      RPGVoicePlayer.push_pending_common_event(arr_idx)
       pushed = true
     end
     rpgv_orig_command_117
@@ -392,10 +463,21 @@ class Game_Interpreter
 
   alias rpgv_orig_setup_reserved_common_event setup_reserved_common_event
   def setup_reserved_common_event
-    cid = $game_temp.common_event_reserved? ? $game_temp.instance_variable_get(:@common_event_id) : 0
+    arr_idx = 0
+    if $game_temp && $game_temp.common_event_reserved?
+      ce = $game_temp.respond_to?(:reserved_common_event) ? $game_temp.reserved_common_event : nil
+      if ce && ce.respond_to?(:list) && ce.list
+        arr_idx = RPGVoicePlayer.find_common_event_arr_idx(ce.list)
+      end
+      if arr_idx <= 0
+        arr_idx = $game_temp.instance_variable_get(:@common_event_id).to_i
+      end
+    end
     res = rpgv_orig_setup_reserved_common_event
-    if res && cid && cid > 0
-      @rpgv_scope = sprintf("common:%03d", cid)
+    if res && arr_idx > 0
+      @rpgv_scope = sprintf("common:%03d", arr_idx)
+      ce_id = RPGVoicePlayer.resolve_common_event_id(arr_idx)
+      @rpgv_alt_scope = sprintf("common:%03d", ce_id) if ce_id > 0 && ce_id != arr_idx
     end
     res
   end
@@ -403,13 +485,23 @@ class Game_Interpreter
   alias rpgv_orig_command_101 command_101
   def command_101
     loc_key = @rpgv_scope ? "#{@rpgv_scope}:idx:#{@index}" : nil
+    alt_keys = []
+    has_lead_999 = @list && @list[0] && @list[0].respond_to?(:code) && @list[0].code == 999
+    if @rpgv_scope && @rpgv_scope.start_with?("common:") && has_lead_999 && @index > 0
+      alt_keys << "#{@rpgv_scope}:idx:#{@index - 1}"
+    end
+    if @rpgv_alt_scope
+      alt_keys << "#{@rpgv_alt_scope}:idx:#{@index}"
+      alt_keys << "#{@rpgv_alt_scope}:idx:#{@index - 1}" if has_lead_999 && @index > 0
+    end
+    face_name = (@params && @params[0]) ? @params[0].to_s : ""
     lines = []
     j = @index + 1
     while @list && @list[j] && @list[j].code == 401
       lines << @list[j].parameters[0].to_s
       j += 1
     end
-    RPGVoicePlayer.play_for(loc_key, lines.join("\n"))
+    RPGVoicePlayer.play_for(loc_key, lines.join("\n"), alt_keys.empty? ? nil : alt_keys, face_name)
     rpgv_orig_command_101
   end
 end
@@ -437,7 +529,7 @@ if defined?(Word)
     alias rpgv_orig_execute execute
     def execute
       if @words && !@words.empty?
-        RPGVoicePlayer.play_for(nil, @words.join("\n"))
+        RPGVoicePlayer.play_for(nil, @words.join("\n"), nil, @face_name)
       end
       rpgv_orig_execute
     end

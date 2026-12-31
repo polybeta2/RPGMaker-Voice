@@ -320,16 +320,17 @@ def extract_rgss(
                     )
                 )
 
-    # 2. CommonEvents
+    # 2. CommonEvents (keyed by authoritative runtime array index arr_idx; falls back to @id only for slot 0)
     ce_path = _find_single_data_file(data_dir, "CommonEvents")
     if ce_path is not None:
         ce_list = _load_marshal_tolerant(ce_path)
         if isinstance(ce_list, list):
-            for ev in ce_list:
+            for arr_idx, ev in enumerate(ce_list):
                 if ev is None:
                     continue
-                ce_id = _get_attr(ev, "@id")
-                if ce_id is None:
+                raw_ce_id = _get_attr(ev, "@id")
+                ce_id = arr_idx if arr_idx > 0 else (int(raw_ce_id) if raw_ce_id is not None else 0)
+                if ce_id <= 0:
                     continue
                 cmds = _extract_event_commands(_get_attr(ev, "@list"))
                 if not cmds:
